@@ -2,6 +2,59 @@
 
 var PROXY_URL = "http://192.168.100.73:7833";
 var LOG_URL = "http://192.168.100.73/log";
+var DEFAULT_PROXY_URL = PROXY_URL;
+var DEFAULT_LOG_URL = LOG_URL;
+
+function readPrefKey(key) {
+    try {
+        if (typeof localStorage !== "undefined" && localStorage && localStorage.getItem) {
+            var v = localStorage.getItem(key);
+            if (v) return String(v);
+        }
+    } catch (e1) {}
+    try {
+        if (typeof curWidget !== "undefined" && curWidget && curWidget.preferenceForKey) {
+            var wv = curWidget.preferenceForKey(key);
+            if (wv) return String(wv);
+        }
+    } catch (e2) {}
+    return "";
+}
+
+function writePrefKey(key, val) {
+    try {
+        if (typeof localStorage !== "undefined" && localStorage && localStorage.setItem) {
+            localStorage.setItem(key, String(val));
+        }
+    } catch (e1) {}
+    try {
+        if (typeof curWidget !== "undefined" && curWidget && curWidget.setPreference) {
+            curWidget.setPreference(key, String(val));
+        }
+    } catch (e2) {}
+}
+
+function extractProxyHost(url) {
+    if (!url) return "";
+    var m = String(url).match(/^https?:\/\/([^:\/]+)/i);
+    return m ? m[1] : "";
+}
+
+function extractSubnetPrefix(url) {
+    var host = extractProxyHost(url);
+    var m = host.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/);
+    return m ? (m[1] + ".") : "";
+}
+
+function parseHealthPayload(txt) {
+    if (!txt) return false;
+    try {
+        var d = JSON.parse(txt);
+        return !!(d && d.status === "ok" && (d.service === "meutv-proxy" || typeof d.active_stream_count === "number"));
+    } catch (e) {
+        return false;
+    }
+}
 
 var widgetAPI = null;
 var tvKey = null;
@@ -73,6 +126,10 @@ var Main = {
     reportedOk: false,
     reportedSlow: false,
     lastProxyStats: null,
+    proxyOnline: false,
+    isDiscovering: false,
+    lastDiscoveryTs: 0,
+    pollFailCount: 0,
     sideMenuOpen: false,
     sideMenuIdx: 0,
     sideMenuTimer: null,
@@ -96,7 +153,6 @@ var Main = {
     ],
 
     onLoad: function() {
-        logToPC("meutv_v2_onload");
         this.videoEl = document.getElementById("videoPlayer");
         this.initAudio();
         this.bindVideoEvents();
@@ -121,10 +177,24 @@ var Main = {
 
         this.focusAnchor();
         this.updateFocusUI();
-        this.checkHealth();
-        this.loadTab(0, "podcasts futebol noticias brasil");
-        this.pollStatus();
-        this.initEventStream();
+        this.updateRemoteHint();
+
+        var self = this;
+        this.resolveProxy(true, function(found) {
+            if (found) {
+                logToPC("meutv_v2_onload proxy=" + PROXY_URL);
+                var tabIdx = self.activeTab;
+                var initQ = (tabIdx === 0)
+                    ? ((self.tabQueries && self.tabQueries[0]) ? self.tabQueries[0] : "podcasts futebol noticias brasil")
+                    : ((self.tabQueries && self.tabQueries[tabIdx]) ? self.tabQueries[tabIdx] : "");
+                self.loadTab(tabIdx, initQ);
+                self.initEventStream();
+            } else {
+                self.setStatusText("YouTube - Desconectado", "Proxy offline");
+                self.setItems([], "Servidor MeuTV (:7833) nao encontrado na rede. Confira se o Zenfone/PC esta ligado e clique em Atualizar.");
+            }
+            self.pollStatus();
+        });
     },
 
     initEventStream: function() {
@@ -364,17 +434,270 @@ var Main = {
         try { xhr.send(JSON.stringify(payload || {})); } catch (e) { if (cb) cb(0, ""); }
     },
 
+    updateRemoteHint: function() {
+        var el = document.getElementById("remoteUrlHint");
+        if (el) {
+            el.innerHTML = this.esc(PROXY_URL + "/remote");
+        }
+    },
+
+    setProxyBadge: function(online, customText) {
+        var badge = document.getElementById("serverBadge");
+        if (!badge) return;
+        if (online) {
+            badge.className = "server-badge online";
+            if (customText) {
+                badge.innerHTML = this.esc(customText);
+            } else {
+                var host = extractProxyHost(PROXY_URL);
+                var parts = host.split(".");
+                var suffix = (parts.length === 4) ? (" ." + parts[3]) : "";
+                badge.innerHTML = "Online" + suffix;
+            }
+        } else {
+            badge.className = "server-badge offline";
+            badge.innerHTML = this.esc(customText || "Proxy Offline");
+        }
+    },
+
+    applyProxyUrl: function(url, persist) {
+        var cleanUrl = String(url || "").replace(/\/+$/, "");
+        if (!cleanUrl) return;
+        var changed = (cleanUrl !== PROXY_URL);
+        PROXY_URL = cleanUrl;
+        LOG_URL = (cleanUrl === DEFAULT_PROXY_URL && DEFAULT_LOG_URL) ? DEFAULT_LOG_URL : (cleanUrl + "/log");
+        this.proxyOnline = true;
+        this.pollFailCount = 0;
+        this.updateRemoteHint();
+        this.setProxyBadge(true, null);
+        if (persist) {
+            writePrefKey("meutv_proxy_url", cleanUrl);
+            writePrefKey("meutv_default_proxy", DEFAULT_PROXY_URL);
+        }
+        if (changed && this.evtSource) {
+            this.initEventStream();
+        }
+    },
+
+    probeProxyUrl: function(baseUrl, timeoutMs, cb) {
+        var xhr = new XMLHttpRequest();
+        var done = false;
+        var timer = null;
+        var cleanUrl = String(baseUrl || "").replace(/\/+$/, "");
+
+        function finish(ok) {
+            if (done) return;
+            done = true;
+            xhr._probeDone = true;
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            xhr.onreadystatechange = null;
+            xhr.ontimeout = null;
+            xhr.onerror = null;
+            if (!ok && xhr.readyState !== 4) {
+                try { xhr.abort(); } catch (ea) {}
+            }
+            cb(ok, cleanUrl, xhr);
+        }
+
+        try {
+            xhr.open("GET", cleanUrl + "/health?_t=" + (new Date().getTime()), true);
+            try { xhr.timeout = timeoutMs; } catch (et) {}
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState === 4) {
+                    finish(xhr.status === 200 && parseHealthPayload(xhr.responseText));
+                }
+            };
+            xhr.ontimeout = function() { finish(false); };
+            xhr.onerror = function() { finish(false); };
+            timer = setTimeout(function() { finish(false); }, timeoutMs + 150);
+            xhr.send(null);
+        } catch (e) {
+            finish(false);
+        }
+        return xhr;
+    },
+
+    buildPreferredCandidates: function() {
+        var saved = readPrefKey("meutv_proxy_url");
+        var savedDefault = readPrefKey("meutv_default_proxy");
+        var list = [];
+        function addUnique(u) {
+            var cu = String(u || "").replace(/\/+$/, "");
+            if (!cu || cu.indexOf("http") !== 0) return;
+            if (list.indexOf(cu) === -1) list.push(cu);
+        }
+        // If widget build default changed, prefer new DEFAULT_PROXY_URL before stale saved IP.
+        if (savedDefault && savedDefault === DEFAULT_PROXY_URL) {
+            addUnique(saved);
+            addUnique(PROXY_URL);
+            addUnique(DEFAULT_PROXY_URL);
+        } else {
+            addUnique(DEFAULT_PROXY_URL);
+            addUnique(PROXY_URL);
+            addUnique(saved);
+        }
+        return list;
+    },
+
+    probeCandidatesSequential: function(candidates, idx, cb) {
+        if (idx >= candidates.length) {
+            cb(false, "");
+            return;
+        }
+        var self = this;
+        this.probeProxyUrl(candidates[idx], 1500, function(ok, url) {
+            if (ok) {
+                cb(true, url);
+            } else {
+                self.probeCandidatesSequential(candidates, idx + 1, cb);
+            }
+        });
+    },
+
+    scanSubnetForProxy: function(skipHostsMap, cb) {
+        var self = this;
+        var prefixes = [];
+        function addPrefix(u) {
+            var p = extractSubnetPrefix(u);
+            if (p && prefixes.indexOf(p) === -1) prefixes.push(p);
+        }
+        addPrefix(DEFAULT_PROXY_URL);
+        addPrefix(PROXY_URL);
+        addPrefix(readPrefKey("meutv_proxy_url"));
+        if (prefixes.length === 0) prefixes.push("192.168.100.");
+
+        var targets = [];
+        var pi, octet;
+        for (pi = 0; pi < prefixes.length; pi++) {
+            var pfx = prefixes[pi];
+            for (octet = 2; octet <= 254; octet++) {
+                var host = pfx + octet;
+                if (!skipHostsMap[host]) targets.push("http://" + host + ":7833");
+            }
+            if (!skipHostsMap[pfx + "1"]) targets.push("http://" + pfx + "1:7833");
+        }
+
+        if (targets.length === 0) {
+            cb(false, "");
+            return;
+        }
+
+        var nextIdx = 0;
+        var activeCount = 0;
+        var completed = false;
+        var inFlight = [];
+        var maxWorkers = 18;
+
+        function abortRemaining() {
+            var k;
+            for (k = 0; k < inFlight.length; k++) {
+                var x = inFlight[k];
+                if (x) {
+                    x.onreadystatechange = null;
+                    x.ontimeout = null;
+                    x.onerror = null;
+                    try { x.abort(); } catch (ea) {}
+                }
+            }
+            inFlight = [];
+        }
+
+        function removeInFlight(xhr) {
+            var idx = inFlight.indexOf(xhr);
+            if (idx !== -1) inFlight.splice(idx, 1);
+        }
+
+        function launchNext() {
+            if (completed) return;
+            while (activeCount < maxWorkers && nextIdx < targets.length && !completed) {
+                startOne(targets[nextIdx++]);
+            }
+            if (activeCount === 0 && nextIdx >= targets.length && !completed) {
+                completed = true;
+                cb(false, "");
+            }
+        }
+
+        function startOne(targetUrl) {
+            activeCount++;
+            var xhrRef = self.probeProxyUrl(targetUrl, 800, function(ok, foundUrl, xhr) {
+                activeCount--;
+                removeInFlight(xhr);
+                if (completed) return;
+                if (ok) {
+                    completed = true;
+                    abortRemaining();
+                    cb(true, foundUrl);
+                    return;
+                }
+                launchNext();
+            });
+            if (xhrRef && !xhrRef._probeDone && !completed) inFlight.push(xhrRef);
+        }
+
+        launchNext();
+    },
+
+    resolveProxy: function(isBoot, cb) {
+        var self = this;
+        if (this.isDiscovering) {
+            if (cb) cb(this.proxyOnline, PROXY_URL);
+            return;
+        }
+        this.isDiscovering = true;
+        this.lastDiscoveryTs = new Date().getTime();
+
+        var candidates = this.buildPreferredCandidates();
+        var skipHosts = {};
+        var ci;
+        for (ci = 0; ci < candidates.length; ci++) {
+            var h = extractProxyHost(candidates[ci]);
+            if (h) skipHosts[h] = true;
+        }
+
+        this.probeCandidatesSequential(candidates, 0, function(ok, winnerUrl) {
+            if (ok) {
+                self.isDiscovering = false;
+                self.applyProxyUrl(winnerUrl, true);
+                if (cb) cb(true, winnerUrl);
+                return;
+            }
+
+            var pfx = extractSubnetPrefix(DEFAULT_PROXY_URL) || extractSubnetPrefix(PROXY_URL) || "192.168.100.";
+            self.setProxyBadge(false, "Buscando...");
+            if (isBoot) {
+                self.setStatusText("Rede local", "Buscando servidor...");
+                var grid = document.getElementById("cardsGrid");
+                if (grid) {
+                    grid.innerHTML = '<div class="empty-msg">Procurando servidor MeuTV na rede (' + self.esc(pfx) + 'x:7833)...</div>';
+                }
+            }
+
+            self.scanSubnetForProxy(skipHosts, function(scanOk, scannedUrl) {
+                self.isDiscovering = false;
+                if (scanOk) {
+                    self.applyProxyUrl(scannedUrl, true);
+                    if (cb) cb(true, scannedUrl);
+                } else {
+                    self.proxyOnline = false;
+                    self.setProxyBadge(false, "Proxy Offline");
+                    if (cb) cb(false, "");
+                }
+            });
+        });
+    },
+
     checkHealth: function() {
         var self = this;
-        this.xhrGet(PROXY_URL + "/health?_t=" + (new Date().getTime()), function(status) {
-            var badge = document.getElementById("serverBadge");
-            if (!badge) return;
-            if (status === 200) {
-                badge.className = "server-badge online";
-                badge.innerHTML = "Proxy Online";
+        this.xhrGet(PROXY_URL + "/health?_t=" + (new Date().getTime()), function(status, txt) {
+            if (status === 200 && parseHealthPayload(txt)) {
+                self.applyProxyUrl(PROXY_URL, false);
             } else {
-                badge.className = "server-badge offline";
-                badge.innerHTML = "Proxy Offline";
+                self.proxyOnline = false;
+                self.setProxyBadge(false, "Proxy Offline");
             }
         });
     },
@@ -398,6 +721,18 @@ var Main = {
         var q = qEl ? qEl.value.replace(/^\s+|\s+$/g, "") : "";
         if (this.tabQueries && this.activeTab >= 0 && this.activeTab < this.tabQueries.length) {
             this.tabQueries[this.activeTab] = q;
+        }
+        var self = this;
+        if (!this.proxyOnline && !this.isDiscovering) {
+            this.resolveProxy(true, function(found) {
+                if (found) {
+                    self.initEventStream();
+                    self.loadTab(self.activeTab, q);
+                } else {
+                    self.setItems([], "Servidor MeuTV (:7833) nao encontrado na rede. Tente Atualizar novamente.");
+                }
+            });
+            return;
         }
         this.loadTab(this.activeTab, q);
     },
@@ -564,7 +899,7 @@ var Main = {
                         }
                         var emptyIptvMsg = query
                             ? ('Nenhum canal para "' + query + '". Clique em Limpar na barra de busca acima.')
-                            : "Nenhum canal para este filtro. Use VERMELHO/VERDE p/ trocar filtro ou adicione em http://192.168.100.73:7833/remote";
+                            : ("Nenhum canal para este filtro. Use VERMELHO/VERDE p/ trocar filtro ou adicione em " + PROXY_URL + "/remote");
                         self.setItems(mapped, emptyIptvMsg);
                     } catch (e) { self.setItems([], "Erro ao ler canais IPTV."); }
                 } else {
@@ -1498,6 +1833,10 @@ var Main = {
         this.xhrGet(PROXY_URL + "/status?_t=" + (new Date().getTime()), function(st, txt) {
             if (mySeq !== self.pollSeq) return;
             if (st === 200) {
+                self.pollFailCount = 0;
+                if (!self.proxyOnline) {
+                    self.applyProxyUrl(PROXY_URL, false);
+                }
                 try {
                     var data = JSON.parse(txt);
                     if (data.stream_stats) {
@@ -1548,6 +1887,27 @@ var Main = {
                         self.stopPlayback(false);
                     }
                 } catch (e) {}
+            } else {
+                self.pollFailCount++;
+                if (self.pollFailCount >= 3) {
+                    self.proxyOnline = false;
+                    if (!self.isDiscovering) {
+                        self.setProxyBadge(false, "Proxy Offline");
+                    }
+                    var elapsed = new Date().getTime() - self.lastDiscoveryTs;
+                    var canAutoScan = (self.view === "browse" && self.pollFailCount >= 3)
+                        || (self.view === "player" && !self.isPlaying && self.pollFailCount >= 6);
+                    if (canAutoScan && !self.isDiscovering && elapsed > 30000) {
+                        self.resolveProxy(false, function(ok) {
+                            if (ok) {
+                                self.initEventStream();
+                                if (self.items.length === 0) {
+                                    self.reloadCurrentTab();
+                                }
+                            }
+                        });
+                    }
+                }
             }
             var nextDelay = (self.view === "player") ? 1000 : 2500;
             self.pollTimer = setTimeout(function() { self.pollStatus(); }, nextDelay);
