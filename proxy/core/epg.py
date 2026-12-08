@@ -23,8 +23,8 @@ SHORT_EPG_TTL_SEC = 600
 MAX_XMLTV_BYTES = 24 * 1024 * 1024  # 24MB safety cap per feed
 
 _XTREAM_STREAM_RE = re.compile(
-    r"^(https?://[^/\s]+)/(?:live/|movie/|series/)?([^/\s]+)/([^/\s]+)/(\d+)\.(?:ts|m3u8|mp4)(?:\?.*)?$",
-    re.I,
+    r"^(https?://[^/\r\n]+)/(?:live/|movie/|series/)?([^/\r\n]+)/([^/\r\n]+)/(\d+)\.(?:ts|m3u8|mp4)(?:\?[^\r\n]*)?\r?$",
+    re.I | re.M,
 )
 _XML_TAG_ATTR_RE = re.compile(r'([a-zA-Z0-9_:-]+)\s*=\s*"([^"]*)"')
 _CHANNEL_BLOCK_RE = re.compile(r"<channel\b([^>]*)>(.*?)</channel>", re.I | re.S)
