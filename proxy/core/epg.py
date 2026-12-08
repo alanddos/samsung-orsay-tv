@@ -1,5 +1,6 @@
 """Lightweight XMLTV & Xtream EPG Cache + On-Demand Short EPG Lookup."""
 import base64
+import concurrent.futures
 from datetime import datetime, timedelta, timezone
 import html
 import json
@@ -310,8 +311,90 @@ def _save_disk_cache(data: Dict[str, Any]) -> None:
         pass
 
 
+def _collect_short_epg_targets(max_targets: int = 120) -> List[Tuple[str, str, str, str, str, str]]:
+    """Collect deduplicated Xtream (priority_key, tvg_id, name, host, user, pwd, sid) targets."""
+    pdir = _playlists_dir()
+    candidates: List[Path] = []
+    cache_sub = pdir / "_cache"
+    if cache_sub.is_dir():
+        candidates.extend(sorted(cache_sub.glob("*.m3u*")))
+    if pdir.is_dir():
+        candidates.extend(sorted(pdir.glob("*.m3u*")))
+
+    try:
+        from core.iptv_profile import get_watch_map
+        from core.channel_health import channel_id_for_url
+        watch_map = get_watch_map()
+    except Exception:
+        watch_map = {}
+        channel_id_for_url = None
+
+    fav_names = {_norm_channel_name(v.get("name") or "") for v in watch_map.values() if v.get("name")}
+    core_kw = (
+        "globo", "sbt", "record", "band", "redetv", "cultura", "sportv", "espn",
+        "premiere", "telecine", "hbo", "cnn", "news", "discovery", "history",
+        "multishow", "gnt", "viva", "warner", "tnt", "axn", "space", "cartoon",
+        "canal do boi", "a&e", "amc", "bis", "universal", "paramount", "megapix",
+    )
+
+    seen_keys: set = set()
+    prioritized: List[Tuple[int, str, str, str, str, str, str]] = []
+    attr_re = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
+
+    for m3u in candidates:
+        try:
+            txt = m3u.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        pending_tid = ""
+        pending_name = ""
+        for raw_line in txt.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#EXTINF:"):
+                attrs = dict(attr_re.findall(line))
+                pending_tid = (attrs.get("tvg-id") or "").strip().lower()
+                cidx = line.find(",")
+                pending_name = line[cidx + 1:].strip() if cidx != -1 else ""
+            elif line.startswith("#"):
+                continue
+            else:
+                m = _XTREAM_STREAM_RE.match(line)
+                if not m:
+                    pending_tid = ""
+                    pending_name = ""
+                    continue
+                host, user, pwd, sid = m.groups()
+                dedup_key = pending_tid or _norm_channel_name(pending_name) or sid
+                if not dedup_key or dedup_key in seen_keys:
+                    pending_tid = ""
+                    pending_name = ""
+                    continue
+                seen_keys.add(dedup_key)
+
+                prio = 2
+                n_low = (pending_name or "").lower()
+                nn = _norm_channel_name(pending_name)
+                cid = channel_id_for_url(line) if channel_id_for_url else ""
+                if (cid and cid in watch_map) or (nn and nn in fav_names):
+                    prio = 0
+                elif pending_tid and any(k in n_low for k in core_kw):
+                    prio = 1
+                elif pending_tid:
+                    prio = 2
+                else:
+                    prio = 3
+                prioritized.append((prio, pending_tid, pending_name, host.rstrip("/"), user, pwd, sid))
+                pending_tid = ""
+                pending_name = ""
+
+    prioritized.sort(key=lambda item: item[0])
+    return [(tid, nm, h, u, p, s) for _, tid, nm, h, u, p, s in prioritized[:max_targets]]
+
+
 def refresh_epg_sync(force: bool = False) -> Dict[str, Any]:
-    """Refresh EPG cache from discovered Xtream XMLTV endpoints."""
+    """Refresh EPG cache cleanly via concurrent Xtream short-EPG batches (+ XMLTV fallback)."""
     global _refreshing, _epg_data, _last_error
     with _lock:
         if not _loaded_from_disk:
@@ -325,40 +408,75 @@ def refresh_epg_sync(force: bool = False) -> Dict[str, Any]:
 
     _refreshing = True
     try:
-        endpoints = _discover_xtream_endpoints()
         now_ts = time.time()
         channels_out: Dict[str, List[List[Any]]] = {}
         name_map_out: Dict[str, str] = {}
         last_err = ""
         sources_ok = 0
 
-        for host, user, pwd in endpoints:
-            try:
-                kept = _parse_xmltv_stream(host, user, pwd, now_ts, channels_out, name_map_out)
-                if kept > 0:
-                    sources_ok += 1
-            except Exception as exc:
-                # Never include full URL with credentials in error message
-                netloc = urllib.parse.urlsplit(host).netloc or "xtream"
-                last_err = f"{netloc}: {type(exc).__name__}"
+        targets = _collect_short_epg_targets(max_targets=120)
+        if targets:
+            t_batch = time.monotonic()
+
+            def _worker(tgt: Tuple[str, str, str, str, str, str]) -> Optional[Tuple[str, str, List[List[Any]]]]:
+                if (time.monotonic() - t_batch) > 15.0:
+                    return None
+                tid, nm, host, user, pwd, sid = tgt
+                slots = _fetch_short_epg_slots(host, user, pwd, sid, now_ts)
+                if not slots:
+                    return None
+                return (tid or f"sid:{sid}", nm, slots)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                for res in ex.map(_worker, targets):
+                    if not res:
+                        continue
+                    key, nm, slots = res
+                    channels_out[key] = slots
+                    nkey = _norm_channel_name(nm)
+                    if nkey:
+                        name_map_out.setdefault(nkey, key)
+                        ckey = nkey.replace(" ", "")
+                        if ckey:
+                            name_map_out.setdefault(ckey, key)
+            if channels_out:
+                sources_ok = 1
+
+        if not channels_out:
+            endpoints = _discover_xtream_endpoints()
+            for host, user, pwd in endpoints:
+                try:
+                    kept = _parse_xmltv_stream(host, user, pwd, now_ts, channels_out, name_map_out)
+                    if kept > 0:
+                        sources_ok += 1
+                except Exception as exc:
+                    netloc = urllib.parse.urlsplit(host).netloc or "xtream"
+                    last_err = f"{netloc}: {type(exc).__name__}"
 
         for arr in channels_out.values():
             arr.sort(key=lambda s: int(s[0]))
 
         if channels_out:
-            new_data = {
-                "channels": channels_out,
-                "name_map": name_map_out,
-                "updated_at": int(now_ts),
-                "sources": sources_ok,
-            }
+            # Merge with any on-demand slots already cached unless expired
             with _lock:
+                old_ch = _epg_data.get("channels") or {}
+                old_nm = _epg_data.get("name_map") or {}
+                merged_ch = dict(old_ch)
+                merged_ch.update(channels_out)
+                merged_nm = dict(old_nm)
+                merged_nm.update(name_map_out)
+                new_data = {
+                    "channels": merged_ch,
+                    "name_map": merged_nm,
+                    "updated_at": int(now_ts),
+                    "sources": max(1, sources_ok),
+                }
                 _epg_data = new_data
                 _last_error = last_err
             _save_disk_cache(new_data)
         else:
             with _lock:
-                _last_error = last_err or ("Nenhuma fonte Xtream com EPG encontrada" if not endpoints else "EPG vazio")
+                _last_error = last_err or ("Nenhuma fonte Xtream com EPG encontrada" if not targets else "EPG vazio")
     finally:
         _refreshing = False
         _refresh_lock.release()
@@ -440,6 +558,40 @@ def _decode_xtream_text(raw: str) -> str:
     return txt
 
 
+def _fetch_short_epg_slots(host: str, user: str, pwd: str, sid: str, now_ts: float) -> List[List[Any]]:
+    """Fetch upcoming & active EPG slots for one Xtream stream_id."""
+    api_url = (
+        f"{host.rstrip('/')}/player_api.php?"
+        f"username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}"
+        f"&action=get_short_epg&stream_id={sid}&limit=4"
+    )
+    req = urllib.request.Request(api_url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
+    slots: List[List[Any]] = []
+    try:
+        with urllib.request.urlopen(req, timeout=5.5, context=_SSL_CTX) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        listings = payload.get("epg_listings") or []
+        for item in listings:
+            if not isinstance(item, dict):
+                continue
+            try:
+                st = int(float(item.get("start_timestamp") or 0))
+                en = int(float(item.get("stop_timestamp") or 0))
+            except (TypeError, ValueError):
+                continue
+            if st <= 0 or en <= st or en < now_ts - 120:
+                continue
+            title = _decode_xtream_text(str(item.get("title") or ""))
+            if not title or _NO_PROG_RE.search(title):
+                continue
+            desc = _decode_xtream_text(str(item.get("description") or ""))
+            slots.append([st, en, title, desc[:160]])
+        slots.sort(key=lambda s: int(s[0]))
+    except Exception:
+        return []
+    return slots
+
+
 def get_epg_for_channel(url: str = "", tvg_id: str = "", name: str = "") -> Dict[str, Any]:
     """Lookup channel Now/Next EPG, falling back to Xtream get_short_epg if needed."""
     ensure_epg_loaded()
@@ -459,43 +611,28 @@ def get_epg_for_channel(url: str = "", tvg_id: str = "", name: str = "") -> Dict
         if hit and (now - hit[0]) < SHORT_EPG_TTL_SEC:
             return hit[1]
 
-    api_url = (
-        f"{host.rstrip('/')}/player_api.php?"
-        f"username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}"
-        f"&action=get_short_epg&stream_id={sid}&limit=4"
-    )
-    req = urllib.request.Request(api_url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
+    slots = _fetch_short_epg_slots(host, user, pwd, sid, now)
     res: Dict[str, Any] = {"now": None, "next": None}
-    try:
-        with urllib.request.urlopen(req, timeout=6.0, context=_SSL_CTX) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        listings = payload.get("epg_listings") or []
-        for item in listings:
-            if not isinstance(item, dict):
-                continue
-            try:
-                st = int(float(item.get("start_timestamp") or 0))
-                en = int(float(item.get("stop_timestamp") or 0))
-            except (TypeError, ValueError):
-                continue
-            if st <= 0 or en <= st or en < now - 120:
-                continue
-            title = _decode_xtream_text(str(item.get("title") or ""))
-            if not title or _NO_PROG_RE.search(title):
-                continue
-            desc = _decode_xtream_text(str(item.get("description") or ""))
-            slot = [st, en, title, desc]
-            if st <= now < en and res["now"] is None:
-                res["now"] = _format_slot(slot, now, is_now=True)
-            elif st >= now and res["next"] is None:
-                res["next"] = _format_slot(slot, now, is_now=False)
-    except Exception:
-        return res
+    for slot in slots:
+        st, en = int(slot[0]), int(slot[1])
+        if st <= now < en and res["now"] is None:
+            res["now"] = _format_slot(slot, now, is_now=True)
+        elif st >= now and res["next"] is None:
+            res["next"] = _format_slot(slot, now, is_now=False)
 
     with _lock:
         if len(_short_epg_cache) > 120:
             _short_epg_cache.clear()
         _short_epg_cache[cache_key] = (now, res)
+        if slots:
+            ch_key = (tvg_id or "").strip().lower() or f"sid:{sid}"
+            _epg_data.setdefault("channels", {})[ch_key] = slots
+            nkey = _norm_channel_name(name)
+            if nkey:
+                _epg_data.setdefault("name_map", {}).setdefault(nkey, ch_key)
+                ckey = nkey.replace(" ", "")
+                if ckey:
+                    _epg_data["name_map"].setdefault(ckey, ch_key)
     return res
 
 

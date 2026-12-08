@@ -402,7 +402,7 @@ class StreamRelay:
                             first_byte_ts = time.time()
                         else:
                             watched_now = time.time() - first_byte_ts
-                            if watched_now >= MIN_WATCH_SESSION_SEC and (watched_now - self._reported_watch_sec) >= 45.0:
+                            if watched_now >= MIN_WATCH_SESSION_SEC and (watched_now - self._reported_watch_sec) >= 15.0:
                                 delta = watched_now - self._reported_watch_sec
                                 self._reported_watch_sec = watched_now
                                 try:
