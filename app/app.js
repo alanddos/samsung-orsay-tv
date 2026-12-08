@@ -1,7 +1,7 @@
 /* MeuTV - App Unificado Samsung Orsay (Strict ES5 for Maple2012 / WebKit 537) */
 
-var PROXY_URL = "http://192.168.100.73:7833";
-var LOG_URL = "http://192.168.100.73/log";
+var PROXY_URL = "http://192.168.100.217:7833";
+var LOG_URL = "http://192.168.100.217:7833/log";
 var DEFAULT_PROXY_URL = PROXY_URL;
 var DEFAULT_LOG_URL = LOG_URL;
 var IS_WEB_PREVIEW = (typeof window !== "undefined" && window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0);

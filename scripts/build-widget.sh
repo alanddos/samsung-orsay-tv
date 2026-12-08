@@ -2,6 +2,7 @@
 set -euo pipefail
 
 # Atualiza o IP local do servidor nos arquivos do widget e gera www/Widget/MeuTV2.zip + www/widgetlist.xml
+# Uso: build-widget.sh [IP_SERVIDOR_WIDGET] [IP_PROXY_MEUTV]
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_IP="${1:-${HOST_IP:-}}"
 
@@ -14,12 +15,13 @@ if [[ -z "${TARGET_IP}" ]]; then
 fi
 
 if [[ -z "${TARGET_IP}" ]]; then
-  echo "Uso: $0 <IP_LOCAL_DO_SERVIDOR>"
-  echo "Exemplo: $0 192.168.1.50"
+  echo "Uso: $0 <IP_SERVIDOR_WIDGET> [IP_PROXY_MEUTV]"
+  echo "Exemplo: $0 192.168.100.73 192.168.100.217"
   exit 1
 fi
 
-export ROOT_DIR TARGET_IP
+PROXY_IP="${2:-${TARGET_IP}}"
+export ROOT_DIR TARGET_IP PROXY_IP
 
 python3 - <<'PY'
 import os, re, zipfile
@@ -27,6 +29,7 @@ from pathlib import Path
 
 root = Path(os.environ["ROOT_DIR"])
 ip = os.environ["TARGET_IP"]
+proxy_ip = os.environ["PROXY_IP"]
 
 def sub_file(rel_path: str, patterns):
     p = root / rel_path
@@ -36,15 +39,15 @@ def sub_file(rel_path: str, patterns):
     p.write_text(txt, encoding="utf-8")
 
 sub_file("app/app.js", [
-    (r'(var\s+PROXY_URL\s*=\s*")http://[^":]+(:7833")', rf'\g<1>http://{ip}\g<2>'),
-    (r'(var\s+LOG_URL\s*=\s*")http://[^"/]+(/log")', rf'\g<1>http://{ip}\g<2>'),
-    (r'http://[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:7833/remote', f'http://{ip}:7833/remote'),
+    (r'(var\s+PROXY_URL\s*=\s*")http://[^":]+(:7833")', rf'\g<1>http://{proxy_ip}\g<2>'),
+    (r'(var\s+LOG_URL\s*=\s*")http://[^"/]+(/log")', rf'\g<1>http://{proxy_ip}:7833\g<2>'),
+    (r'http://[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:7833/remote', f'http://{proxy_ip}:7833/remote'),
 ])
 sub_file("app/index.html", [
-    (r'http://[^"<:]+:7833/remote', f'http://{ip}:7833/remote'),
+    (r'http://[^"<:]+:7833/remote', f'http://{proxy_ip}:7833/remote'),
 ])
 sub_file("app/config.xml", [
-    (r'(<link itemtype="string">)http://[^<]+(</link>)', rf'\g<1>http://{ip}:7833\g<2>'),
+    (r'(<link itemtype="string">)http://[^<]+(</link>)', rf'\g<1>http://{proxy_ip}:7833\g<2>'),
 ])
 
 app_dir = root / "app"

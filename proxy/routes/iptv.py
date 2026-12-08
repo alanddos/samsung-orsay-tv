@@ -34,6 +34,15 @@ from core.iptv_profile import (
     remove_favorite_channel,
     update_channel_meta,
 )
+from core.playlist_sync import (
+    deduplicate_sources_list,
+    get_sync_status,
+    normalize_github_raw_url,
+    start_sync_background,
+    start_sync_scheduler,
+    sync_playlists_now,
+    update_sync_settings,
+)
 
 PLAYLISTS_DIR = Path(os.environ.get("PLAYLISTS_DIR", "/app/playlists"))
 CACHE_DIR = PLAYLISTS_DIR / "_cache"
@@ -47,12 +56,8 @@ _GIST_RE = re.compile(r'^https?://gist\.github\.com/([^/]+)/([0-9a-fA-F]+)(?:/.*
 
 
 def _normalize_playlist_url(url: str) -> str:
-    """Convert GitHub/Gist HTML URLs into direct raw download URLs."""
-    u = url.strip().split("#", 1)[0]
-    m_blob = _GH_BLOB_RE.match(u)
-    if m_blob:
-        owner, repo, rest = m_blob.groups()
-        return f"https://raw.githubusercontent.com/{owner}/{repo}/{rest}"
+    """Convert GitHub/Gist HTML and refs/heads URLs into canonical raw download URLs."""
+    u = normalize_github_raw_url(url)
     m_gist = _GIST_RE.match(u)
     if m_gist:
         user, gist_id = m_gist.groups()
@@ -66,13 +71,18 @@ def _cache_file_for_url(url: str) -> Path:
 
 
 def _load_sources() -> List[Dict[str, str]]:
-    """Load saved remote M3U sources from sources.json."""
+    """Load saved remote M3U sources from sources.json (auto-deduplicating URLs)."""
     PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
     if not SOURCES_FILE.is_file():
         return []
     try:
         data = json.loads(SOURCES_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        deduped, changed = deduplicate_sources_list(data)
+        if changed:
+            _save_sources(deduped)
+        return deduped
     except Exception:
         return []
 
@@ -211,10 +221,12 @@ def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
         PLAYLISTS_DIR.glob("*.m3u*"),
         key=lambda p: (1 if p.name == "br_gratis.m3u" else 0, p.name.lower()),
     )
+    synced_org = CACHE_DIR / "iptv_org_br.m3u"
     for m3u_file in local_files:
         prio = 2 if m3u_file.name == "br_gratis.m3u" else 1
+        src_file = synced_org if (m3u_file.name == "br_gratis.m3u" and synced_org.is_file() and synced_org.stat().st_size > 30) else m3u_file
         try:
-            content = m3u_file.read_text(encoding="utf-8", errors="ignore")
+            content = src_file.read_text(encoding="utf-8", errors="ignore")
             all_channels.extend(_parse_m3u(content, m3u_file.stem, priority=prio))
         except Exception as exc:
             errors.append(f"{m3u_file.name}: {exc}")
@@ -639,4 +651,28 @@ def iptv_events_sse():
     return resp
 
 
+@iptv_bp.route("/sync", methods=["GET", "POST"])
+def iptv_git_sync():
+    """Inspect or trigger GitHub commit-based M3U playlist updates."""
+    if request.method == "GET":
+        return jsonify(get_sync_status()), 200
+
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    if "auto_sync_enabled" in payload or "iptv_org_enabled" in payload:
+        update_sync_settings(
+            auto_sync_enabled=payload.get("auto_sync_enabled"),
+            iptv_org_enabled=payload.get("iptv_org_enabled"),
+        )
+    if payload.get("settings_only"):
+        return jsonify({"ok": True, **get_sync_status()}), 200
+
+    force_dl = bool(payload.get("force") or request.args.get("force") == "1")
+    if payload.get("background"):
+        started = start_sync_background(force_download=force_dl)
+        return jsonify({"ok": True, "started": started, **get_sync_status()}), 200
+    st = sync_playlists_now(force_download=force_dl)
+    return jsonify({"ok": True, **st}), 200
+
+
 health_registry.start_auto_scheduler(_collect_all_channels)
+start_sync_scheduler()

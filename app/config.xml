@@ -9,7 +9,7 @@
 	<BigListIcon itemtype="string">icons/icon_95.png</BigListIcon>
 	<category itemtype="Video">Videos</category>
 	<autoUpdate itemtype="boolean">n</autoUpdate>
-	<ver itemtype="string">2.0.0</ver>
+	<ver itemtype="string">2.1.0</ver>
 	<mgrver itemtype="string"/>
 	<fullwidget itemtype="boolean">y</fullwidget>
 	<type itemtype="string">user</type>
@@ -25,7 +25,7 @@
 	<author itemtype="group">
 		<name itemtype="String">Alan</name>
 		<email itemtype="string">local@localhost</email>
-		<link itemtype="string">http://192.168.100.73:7833</link>
+		<link itemtype="string">http://192.168.100.217:7833</link>
 		<organization itemtype="string"/>
 	</author>
 </widget>

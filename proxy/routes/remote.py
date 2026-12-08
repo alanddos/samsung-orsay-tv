@@ -128,6 +128,23 @@ REMOTE_HTML = r"""<!DOCTYPE html>
         <div id="iptvFavBox" class="meta" style="margin-top:8px;"></div>
       </div>
 
+      <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
+        <div class="toolbar">
+          <div class="meta" style="color:#cbd5e1;font-weight:bold;">Atualizacao via GitHub (Commits)</div>
+          <button class="sec" style="margin:0; padding:6px 12px; font-size:12px;" onclick="runGitSync(false)">Verificar Atualizacoes</button>
+        </div>
+        <label class="chk-row" style="margin-top:6px;">
+          <input id="chkAutoGitSync" type="checkbox" checked onchange="saveGitSyncOpts()" />
+          <span>Atualizar listas GitHub automaticamente (a cada 2h)</span>
+        </label>
+        <label class="chk-row" style="margin-bottom:6px;">
+          <input id="chkIptvOrgSync" type="checkbox" checked onchange="saveGitSyncOpts()" />
+          <span>Sincronizar canais abertos iptv-org (streams/br.m3u)</span>
+        </label>
+        <div id="gitSyncSummary" class="meta"></div>
+        <div id="gitSyncList" class="meta" style="margin-top:4px;"></div>
+      </div>
+
       <div id="m3uSources" style="margin-top:8px;"></div>
     </div>
   </div>
@@ -397,6 +414,63 @@ function loadM3uInfo() {
   }).catch(() => {});
   refreshCleanup();
   loadIptvFavorites();
+  loadPlaylistSync();
+}
+
+function renderGitSyncData(s) {
+  var cAuto = document.getElementById('chkAutoGitSync');
+  var cOrg = document.getElementById('chkIptvOrgSync');
+  if (cAuto) cAuto.checked = !!s.auto_sync_enabled;
+  if (cOrg) cOrg.checked = !!s.iptv_org_enabled;
+  var sum = document.getElementById('gitSyncSummary');
+  if (sum) {
+    sum.style.color = s.syncing ? '#38bdf8' : '#34d399';
+    sum.textContent = s.syncing ? 'Verificando commits no GitHub...' : (s.last_summary || 'Aguardando primeira verificacao.');
+  }
+  var lst = document.getElementById('gitSyncList');
+  if (!lst) return;
+  var entries = s.entries || [];
+  if (!entries.length) {
+    lst.innerHTML = '<span style="color:#64748b;">Nenhuma lista GitHub rastreada ainda — clique em Verificar Atualizacoes.</span>';
+    return;
+  }
+  lst.innerHTML = entries.map(e => {
+    var sha = e.sha ? e.sha.substring(0, 7) : '---';
+    var stColor = (e.last_status === 'updated') ? '#34d399' : ((e.last_status === 'error') ? '#f87171' : '#94a3b8');
+    var dt = e.commit_date ? e.commit_date.replace('T', ' ').replace('Z', '') : '';
+    var msg = e.commit_msg ? (' • ' + esc(e.commit_msg)) : '';
+    return '<div style="margin:4px 0;padding:4px 8px;background:#0b1220;border-radius:6px;border:1px solid #1e293b;">' +
+      '<strong>' + esc(e.label || e.path) + '</strong> (' + (e.channels_count || 0) + ' canais) ' +
+      '<span style="color:' + stColor + ';">[' + esc(sha) + (dt ? (' ' + esc(dt)) : '') + ']</span>' + msg +
+      '</div>';
+  }).join('');
+}
+
+function loadPlaylistSync() {
+  fetch('/api/iptv/sync').then(r => r.json()).then(s => renderGitSyncData(s)).catch(() => {});
+}
+
+function saveGitSyncOpts() {
+  var autoEn = document.getElementById('chkAutoGitSync').checked;
+  var orgEn = document.getElementById('chkIptvOrgSync').checked;
+  fetch('/api/iptv/sync', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({settings_only: true, auto_sync_enabled: autoEn, iptv_org_enabled: orgEn})
+  }).then(r => r.json()).then(s => renderGitSyncData(s)).catch(() => {});
+}
+
+function runGitSync(forceDl) {
+  var sum = document.getElementById('gitSyncSummary');
+  if (sum) { sum.style.color = '#38bdf8'; sum.textContent = 'Consultando commits no GitHub...'; }
+  fetch('/api/iptv/sync', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({force: !!forceDl})
+  }).then(r => r.json()).then(s => {
+    renderGitSyncData(s);
+    loadM3uInfo();
+  }).catch(() => {});
 }
 
 function loadIptvFavorites() {
