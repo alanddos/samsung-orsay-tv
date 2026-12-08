@@ -132,14 +132,19 @@ class LiveStreamTracker:
         self._counter = 0
         self._streams: Dict[int, Dict[str, Any]] = {}
         self._latest_id: Optional[int] = None
+        self._last_offline: Dict[str, Any] = {}
 
     def begin_stream(self, title: str, kind: str, url: str = "") -> int:
         now = time.time()
         with self._lock:
             self._counter += 1
             sid = self._counter
+            cid = channel_id_for_url(url) if url else ""
+            if self._last_offline.get("cid") == cid:
+                self._last_offline = {}
             self._streams[sid] = {
                 "id": sid,
+                "cid": cid,
                 "title": title or kind.upper(),
                 "kind": kind,
                 "url": url,
@@ -195,6 +200,7 @@ class LiveStreamTracker:
             elapsed = max(0.1, time.time() - st["start_ts"])
             avg_kbps = round((st["bytes_sent"] * 8.0) / elapsed / 1000.0, 1) if st["bytes_sent"] > 0 else 0.0
             return {
+                "cid": st.get("cid") or "",
                 "url": st["url"],
                 "kind": st["kind"],
                 "bytes_sent": st["bytes_sent"],
@@ -204,9 +210,27 @@ class LiveStreamTracker:
                 "avg_kbps": avg_kbps,
             }
 
+    def mark_offline(self, cid: str = "", url: str = "", reason: str = "") -> None:
+        """Record latest failed/offline channel so TV loading panel can fail fast cleanly."""
+        target_cid = (cid or (channel_id_for_url(url) if url else "")).strip()
+        if not target_cid:
+            return
+        with self._lock:
+            self._last_offline = {
+                "cid": target_cid,
+                "reason": (reason or "Canal sem sinal").strip()[:120],
+                "ts": time.time(),
+            }
+
     def get_active_stats(self) -> Dict[str, Any]:
         now = time.time()
         with self._lock:
+            off_cid = ""
+            off_reason = ""
+            if self._last_offline and (now - float(self._last_offline.get("ts") or 0)) <= 15.0:
+                off_cid = self._last_offline.get("cid") or ""
+                off_reason = self._last_offline.get("reason") or ""
+
             st = self._streams.get(self._latest_id) if self._latest_id is not None else None
             if not st:
                 return {
@@ -219,6 +243,8 @@ class LiveStreamTracker:
                     "ttfb_ms": 0,
                     "elapsed_s": 0.0,
                     "buffer_pct": 0,
+                    "offline_cid": off_cid,
+                    "offline_reason": off_reason,
                 }
             elapsed = max(0.0, now - st["start_ts"])
             # If no chunk arrived in last 2s during active stream, mark as stalled upstream
@@ -248,6 +274,8 @@ class LiveStreamTracker:
                 "stalls": st.get("stalls", 0),
                 "elapsed_s": round(elapsed, 1),
                 "buffer_pct": buf_pct,
+                "offline_cid": off_cid,
+                "offline_reason": off_reason,
             }
 
 

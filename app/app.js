@@ -126,6 +126,7 @@ var Main = {
     knownIptvVersion: 0,
     pendingUpdate: false,
     currentChannelMeta: null,
+    offlinePromptOpen: false,
     playStartTs: 0,
     hasStartedPlaying: false,
     stallCount: 0,
@@ -1381,23 +1382,42 @@ var Main = {
         }
     },
 
-    sendChannelFeedback: function(evtName, kbpsVal) {
+    sendChannelFeedback: function(evtName, kbpsVal, notifyVal) {
         if (!this.currentChannelMeta || !this.currentChannelMeta.url) return;
         this.xhrPost(PROXY_URL + "/api/iptv/feedback", {
             id: this.currentChannelMeta.id || "",
             url: this.currentChannelMeta.url || "",
             name: this.currentChannelMeta.title || "",
             event: evtName,
-            kbps: kbpsVal || 0
+            kbps: kbpsVal || 0,
+            notify: (typeof notifyVal === "boolean") ? notifyVal : true
         });
     },
 
     markCurrentChannelBad: function() {
-        if (this.currentChannelMeta && this.currentChannelMeta.url) {
-            this.sendChannelFeedback("mark_bad", 0);
+        var rmUrl = (this.currentChannelMeta && this.currentChannelMeta.url) ? this.currentChannelMeta.url : "";
+        var rmId = (this.currentChannelMeta && this.currentChannelMeta.id) ? this.currentChannelMeta.id : "";
+        if (rmUrl) {
+            this.sendChannelFeedback("mark_bad", 0, false);
         }
+        this.offlinePromptOpen = false;
         this.stopPlayback(true);
-        if (this.activeTab === 1) {
+        // Remove channel immediately from active browse grid so it vanishes instantly
+        if (this.activeTab === 1 && this.items && this.items.length > 0 && (rmId || rmUrl)) {
+            var kept = [];
+            for (var i = 0; i < this.items.length; i++) {
+                var it = this.items[i];
+                if ((rmId && it.id === rmId) || (rmUrl && it.url === rmUrl)) continue;
+                kept.push(it);
+            }
+            if (kept.length !== this.items.length) {
+                var nextIdx = Math.min(this.cardIdx, Math.max(0, kept.length - 1));
+                this.items = kept;
+                this.cardIdx = nextIdx;
+                this.currentPage = -1;
+                this.renderGridPage();
+                return;
+            }
             this.reloadCurrentTab();
         }
     },
@@ -1591,27 +1611,96 @@ var Main = {
     showLoadingPanel: function(badge, title, qual, stateMsg) {
         var panel = document.getElementById("playerLoadingPanel");
         if (!panel) return;
+        this.offlinePromptOpen = false;
+        panel.className = "loading-panel";
         panel.style.display = "block";
-        document.getElementById("loadBadge").innerHTML = this.esc(badge || "VIDEO");
+        var bEl = document.getElementById("loadBadge");
+        if (bEl) {
+            bEl.className = "osd-badge";
+            bEl.innerHTML = this.esc(badge || "VIDEO");
+        }
+        var offAct = document.getElementById("loadOfflineActions");
+        if (offAct) offAct.style.display = "none";
+        var sEl = document.getElementById("loadState");
+        if (sEl) sEl.style.color = "#38bdf8";
         document.getElementById("loadQual").innerHTML = this.esc(qual || "AUTO");
         document.getElementById("loadTitle").innerHTML = this.esc(title || "Stream");
-        document.getElementById("loadState").innerHTML = this.esc(stateMsg || "CONECTANDO...");
+        if (sEl) sEl.innerHTML = this.esc(stateMsg || "CONECTANDO...");
         this.updateLoadingMetrics(this.lastProxyStats);
     },
 
-    hideLoadingPanel: function() {
+    showOfflinePrompt: function(reasonMsg) {
+        if (this.castMode || !this.currentChannelMeta) return;
+        if (this.offlinePromptOpen) return;
+        this.offlinePromptOpen = true;
+        if (this.liveRetryTimer) {
+            clearTimeout(this.liveRetryTimer);
+            this.liveRetryTimer = null;
+        }
+        this.liveRetryCount = 99;
+        if (this.videoEl) {
+            try { this.videoEl.pause(); this.videoEl.src = ""; this.videoEl.removeAttribute("src"); this.videoEl.load(); } catch (evOff) {}
+        }
         var panel = document.getElementById("playerLoadingPanel");
-        if (panel) panel.style.display = "none";
+        if (panel) {
+            panel.className = "loading-panel offline";
+            panel.style.display = "block";
+        }
+        var bEl = document.getElementById("loadBadge");
+        if (bEl) {
+            bEl.className = "osd-badge offline";
+            bEl.innerHTML = "OFFLINE";
+        }
+        var sEl = document.getElementById("loadState");
+        if (sEl) {
+            sEl.style.color = "#f87171";
+            sEl.innerHTML = "CANAL OFFLINE / SEM SINAL";
+        }
+        document.getElementById("loadTitle").innerHTML = this.esc(this.currentStreamTitle || "Canal");
+        var fill = document.getElementById("loadBarFill");
+        if (fill) fill.style.width = "0%";
+        var met = document.getElementById("loadMetrics");
+        if (met) met.innerHTML = this.esc(reasonMsg || "Este canal nao respondeu.");
+        var hint = document.getElementById("loadHint");
+        if (hint) hint.innerHTML = "Aperte OK para tirar da lista, ou CH+/- para o proximo canal.";
+        var offAct = document.getElementById("loadOfflineActions");
+        if (offAct) offAct.style.display = "block";
+        var osdSt = document.getElementById("osdState");
+        if (osdSt) osdSt.innerHTML = "OFFLINE";
+        this.showOsd();
+    },
+
+    hideLoadingPanel: function() {
+        this.offlinePromptOpen = false;
+        var panel = document.getElementById("playerLoadingPanel");
+        if (panel) {
+            panel.className = "loading-panel";
+            panel.style.display = "none";
+        }
+        var offAct = document.getElementById("loadOfflineActions");
+        if (offAct) offAct.style.display = "none";
     },
 
     updateLoadingMetrics: function(stats) {
         var panel = document.getElementById("playerLoadingPanel");
         if (!panel || panel.style.display === "none") return;
+        if (this.offlinePromptOpen) return;
 
         var bufPct = 0;
         var speedTxt = "--";
         var elapsed = ((new Date().getTime()) - (this.playStartTs || new Date().getTime())) / 1000.0;
         if (elapsed < 0) elapsed = 0;
+
+        if (!this.hasStartedPlaying && !this.castMode && this.currentChannelMeta) {
+            if (stats && stats.offline_cid && stats.offline_cid === this.currentChannelMeta.id) {
+                this.showOfflinePrompt(stats.offline_reason || "Canal offline ou fora do ar.");
+                return;
+            }
+            if (elapsed >= 11.5 && (!stats || !stats.active || stats.bytes_sent === 0)) {
+                this.showOfflinePrompt("Tempo esgotado sem sinal do servidor.");
+                return;
+            }
+        }
 
         if (stats && stats.active) {
             bufPct = stats.buffer_pct || 0;
@@ -1619,13 +1708,17 @@ var Main = {
                 var kbSec = Math.round(stats.kbps / 8);
                 speedTxt = (stats.mbps >= 1 ? (stats.mbps + " Mbps") : (Math.round(stats.kbps) + " kbps")) + " (" + kbSec + " KB/s)";
             } else {
-                speedTxt = "0 kbps (aguardando dados)";
+                speedTxt = "0 kbps";
             }
             if (stats.state === "stalled") {
-                document.getElementById("loadState").innerHTML = "ORIGEM LENTA / TRAVANDO...";
+                document.getElementById("loadState").innerHTML = "CONEXAO INSTAVEL...";
             } else if (stats.state === "streaming" && !this.hasStartedPlaying) {
                 document.getElementById("loadState").innerHTML = "PREENCHENDO BUFFER NA TV...";
+            } else if (!this.hasStartedPlaying && stats.bytes_sent === 0) {
+                document.getElementById("loadState").innerHTML = (elapsed >= 4) ? ("CONECTANDO AO SERVIDOR (" + Math.round(elapsed) + "s)...") : "ABRINDO CANAL...";
             }
+        } else if (!this.hasStartedPlaying) {
+            document.getElementById("loadState").innerHTML = "ABRINDO CANAL...";
         }
 
         if (this.videoEl && this.videoEl.buffered) {
@@ -1648,10 +1741,8 @@ var Main = {
 
         var hint = document.getElementById("loadHint");
         if (hint) {
-            if (elapsed > 10 && !this.hasStartedPlaying) {
-                hint.innerHTML = "Canal demorando muito ou travando — aperte VERMELHO p/ marcar como ruim ou VOLTAR.";
-            } else if (this.currentChannelMeta) {
-                hint.innerHTML = "VERMELHO: Marcar canal ruim (ocultar) | VOLTAR: Fechar player";
+            if (this.currentChannelMeta) {
+                hint.innerHTML = "VERMELHO: Tirar da lista (OFF) | VOLTAR: Fechar player";
             } else {
                 hint.innerHTML = "Aguardando video iniciar... | VOLTAR: Fechar player";
             }
@@ -2446,6 +2537,11 @@ var Main = {
         this.videoEl.addEventListener("error", function() {
             var code = self.videoEl.error ? self.videoEl.error.code : "?";
             logToPC("video_err=" + code);
+            var gotBytes = (self.lastProxyStats && self.lastProxyStats.bytes_sent > 0);
+            if (!self.castMode && (!gotBytes || !IS_WEB_PREVIEW)) {
+                self.showOfflinePrompt("Canal offline ou sem resposta (" + code + ").");
+                return;
+            }
             if (IS_WEB_PREVIEW) {
                 document.getElementById("osdState").innerHTML = "CODEC NAO SUPORTADO NO PC";
                 self.showLoadingPanel(
@@ -2457,15 +2553,7 @@ var Main = {
                 self.showOsd();
                 return;
             }
-            document.getElementById("osdState").innerHTML = "ERRO VIDEO (" + code + ")";
-            self.showLoadingPanel(
-                document.getElementById("loadBadge").innerHTML,
-                document.getElementById("osdTitle").innerHTML,
-                document.getElementById("loadQual").innerHTML,
-                "ERRO AO REPRODUZIR (" + code + ") - CANAL MARCADO COMO RUIM"
-            );
-            self.sendChannelFeedback("error", 0);
-            self.showOsd();
+            self.showOfflinePrompt("Erro de reproducao (" + code + ").");
         });
         this.videoEl.addEventListener("timeupdate", function() {
             var rawCur = self.videoEl.currentTime || 0;
@@ -2498,6 +2586,10 @@ var Main = {
                 return;
             }
             if (self.isPlaying && self.currentStreamUrl) {
+                if (!self.hasStartedPlaying && (!self.lastProxyStats || self.lastProxyStats.bytes_sent === 0)) {
+                    self.showOfflinePrompt("Canal offline ou fora do ar.");
+                    return;
+                }
                 var playedSec = ((new Date().getTime()) - (self.playStartTs || 0)) / 1000.0;
                 var maxAutoRetries = (self.hasStartedPlaying && playedSec >= 12) ? 3 : 1;
                 if (self.liveRetryCount < maxAutoRetries) {
@@ -2790,6 +2882,10 @@ var Main = {
             }
             if (isReturn || code === KEY_STOP || code === 413) {
                 this.stopPlayback(true);
+                return false;
+            }
+            if (this.offlinePromptOpen && isEnter) {
+                this.markCurrentChannelBad();
                 return false;
             }
             if (isEnter || code === KEY_PLAY || code === KEY_PAUSE || code === KEY_PLAY_PAUSE || code === 32 || code === 415) {

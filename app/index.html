@@ -93,6 +93,10 @@
             </div>
             <div class="loading-metrics" id="loadMetrics">Buffer: 0% | Velocidade: -- | 0.0s</div>
             <div class="loading-hint" id="loadHint">VERMELHO: Marcar canal ruim | VOLTAR: Fechar player</div>
+            <div id="loadOfflineActions" class="load-offline-actions" style="display:none;">
+                <span id="btnOfflineOk" class="offline-ok-btn" onclick="Main.markCurrentChannelBad();">[ OK ] Marcar OFF e tirar da lista</span>
+                <span class="offline-sec-btn" onclick="Main.stopPlayback(true);">VOLTAR: Sair</span>
+            </div>
         </div>
 
         <div id="bottomTray" class="bottom-tray" style="display:none;">

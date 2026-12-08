@@ -657,6 +657,45 @@ html, body {
     color: #94a3b8;
 }
 
+.loading-panel.offline {
+    border-color: #ef4444;
+    background-color: #160c12;
+}
+
+.osd-badge.offline {
+    background-color: #dc2626;
+}
+
+.load-offline-actions {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid #334155;
+    overflow: hidden;
+}
+
+.offline-ok-btn {
+    display: inline-block;
+    padding: 8px 16px;
+    margin-right: 12px;
+    font-size: 15px;
+    font-weight: bold;
+    border-radius: 6px;
+    background-color: #dc2626;
+    border: 2px solid #fde68a;
+    color: #ffffff;
+}
+
+.offline-sec-btn {
+    display: inline-block;
+    padding: 8px 14px;
+    font-size: 14px;
+    font-weight: bold;
+    border-radius: 6px;
+    background-color: #1e293b;
+    border: 2px solid #475569;
+    color: #cbd5e1;
+}
+
 .bottom-tray {
     position: absolute;
     left: 0;

@@ -3,7 +3,7 @@
     <list>
         <widget id="MeuTV2">
             <title>MeuTV2</title>
-            <compression type="zip" size="32044"/>
+            <compression type="zip" size="33117"/>
             <description>YouTube, IPTV e Videos do PC - Samsung Orsay</description>
             <download>http://192.168.100.73/Widget/MeuTV2.zip</download>
         </widget>

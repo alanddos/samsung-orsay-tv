@@ -147,6 +147,8 @@ class StreamRelay:
         self.sid: int = 0
         self.err_lines: deque = deque(maxlen=6)
         self._stop_flag = False
+        self._offline_timeout = False
+        self._start_wall = time.time()
         self._reported_watch_sec: float = 0.0
         self._watch_session_counted: bool = False
         self._start_process()
@@ -175,7 +177,8 @@ class StreamRelay:
             ffmpeg_cmd.extend([
                 '-readrate', '1.0',
                 '-readrate_initial_burst', '8',
-                '-rw_timeout', '12000000',
+                '-timeout', '6000000',
+                '-rw_timeout', '6000000',
             ])
             # Avoid -reconnect_streamed on direct .ts endpoints so bursty servers don't loop 2s forever
             if is_hls:
@@ -369,7 +372,7 @@ class StreamRelay:
                 proc = None
                 if _is_hls_url(target_url):
                     try:
-                        init_base, init_text = _fetch_text_follow_redirect(target_url, timeout=6.0)
+                        init_base, init_text = _fetch_text_follow_redirect(target_url, timeout=4.0)
                         use_native, _, sub_variant, _, segs = _parse_media_playlist(init_text, init_base)
                         if not use_native and (sub_variant or segs):
                             proc = self._launch_ffmpeg(target_url, stdin_pipe=True)
@@ -441,10 +444,16 @@ class StreamRelay:
                 if self.subscribers <= 0 and self.empty_since is not None:
                     if (time.time() - self.empty_since) >= 2.5:
                         should_stop = True
+                elif self.seq == 0 and (time.time() - self._start_wall) >= 10.0:
+                    # Hard 10s first-byte watchdog so dead IPTV servers fail fast cleanly
+                    self._offline_timeout = True
+                    should_stop = True
             if should_stop:
                 self._stop_flag = True
                 if self.proc:
                     unregister_stream(self.proc)
+                    if self._offline_timeout:
+                        kill_process(self.proc)
                 break
 
     def _finish(self) -> None:
@@ -483,9 +492,11 @@ class StreamRelay:
                     except Exception:
                         pass
 
-            if bytes_sent == 0 and not self._stop_flag:
+            if bytes_sent == 0 and (not self._stop_flag or self._offline_timeout):
                 if self.err_lines:
                     print(f"[IPTV Stream Error] {self.url[:80]} -> {' | '.join(self.err_lines)}")
+                reason = "Canal nao respondeu em 10s (offline)" if self._offline_timeout else "Canal offline ou fora do ar"
+                stream_tracker.mark_offline(cid=stats.get("cid") or "", url=self.url, reason=reason)
                 health_registry.record_feedback(url=self.url, event="error")
             elif not self._stop_flag and (stalls >= 2 or ttfb_ms > 4500 or (elapsed >= 6.0 and avg_kbps < 450.0)):
                 health_registry.record_feedback(
