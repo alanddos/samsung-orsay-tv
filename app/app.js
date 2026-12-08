@@ -112,6 +112,9 @@ var Main = {
     liveRetryCount: 0,
     liveRetryTimer: null,
     activeCastKey: "",
+    dismissedCastKey: "",
+    castStopPending: false,
+    castStopTimer: null,
     castMode: false,
     iptvCategories: ["Todas"],
     iptvCatIdx: 0,
@@ -1476,6 +1479,10 @@ var Main = {
         if (!it) return;
         if (it.kind === "direct_ts") {
             var wasCast = this.castMode;
+        if (this.activeCastKey) {
+            this.dismissedCastKey = this.activeCastKey;
+        }
+        this.pollSeq++;
         this.castMode = false;
             this.relatedItems = [];
             this.activeCastItem = null;
@@ -1487,6 +1494,14 @@ var Main = {
                 if (this.castHistory.length > 15) this.castHistory.shift();
             }
             this.activeCastItem = it;
+            this.activeCastKey = "";
+            this.dismissedCastKey = "";
+            this.castStopPending = false;
+            if (this.castStopTimer) {
+                clearTimeout(this.castStopTimer);
+                this.castStopTimer = null;
+            }
+            this.pollSeq++;
             this.castMode = true;
             this.castSeekOffset = 0;
             this.castDuration = 0;
@@ -1719,6 +1734,9 @@ var Main = {
         this.streamEnded = false;
         this.liveRetryCount = 0;
         this.currentStreamUrl = "";
+        if (this.activeCastKey) {
+            this.dismissedCastKey = this.activeCastKey;
+        }
         this.activeCastKey = "";
         this.relatedForKey = "";
         this.activeCastItem = null;
@@ -1727,6 +1745,7 @@ var Main = {
         this.castDuration = 0;
         this.pendingSeekTarget = null;
         var wasCast = this.castMode;
+        this.pollSeq++;
         this.castMode = false;
         this.castHasNext = false;
         this.castQueueCount = 0;
@@ -1742,7 +1761,20 @@ var Main = {
             try { this.videoEl.load(); } catch (e3) {}
         }
         if (notifyServer) {
-            this.xhrPost(PROXY_URL + "/stop", {});
+            this.castStopPending = true;
+            if (this.castStopTimer) clearTimeout(this.castStopTimer);
+            var selfStop = this;
+            this.castStopTimer = setTimeout(function() {
+                selfStop.castStopPending = false;
+                selfStop.castStopTimer = null;
+            }, 4000);
+            this.xhrPost(PROXY_URL + "/stop", {}, function() {
+                if (selfStop.castStopTimer) {
+                    clearTimeout(selfStop.castStopTimer);
+                    selfStop.castStopTimer = null;
+                }
+                selfStop.castStopPending = false;
+            });
         }
         this.view = "browse";
         document.getElementById("playerView").style.display = "none";
@@ -2484,39 +2516,45 @@ var Main = {
                         document.getElementById("loadState").innerHTML = "ERRO: " + self.esc(data.error || "falha");
                         self.showOsd();
                     } else if (data.status === "ready" || data.status === "playing") {
-                        self.castHasNext = !!data.has_next;
-                        var prevQc = self.castQueueCount;
-                        self.castQueueCount = data.queue_count || 0;
-                        self.castQueueIndex = (typeof data.queue_index === "number") ? data.queue_index : -1;
-                        if (self.castQueueCount > 1 && self.castQueueCount !== prevQc) {
-                            self.fetchCastQueue();
-                        }
-                        if (data.duration && data.duration > 0) {
-                            self.castDuration = data.duration;
-                        }
-                        var key = (data.original_url || "") + "::" + (data.title || "");
-                        if (key && key !== self.activeCastKey) {
-                            self.activeCastKey = key;
-                            self.castMode = true;
-                            self.castSeekOffset = 0;
-                            self.castDuration = data.duration || 0;
-                            self.pendingSeekTarget = null;
-                            if (!self.activeCastItem || self.activeCastItem.url !== (data.original_url || "")) {
-                                self.activeCastItem = {
-                                    kind: (data.media_type === "music") ? "cast_music" : "cast_video",
-                                    url: data.original_url || "",
-                                    title: data.title || ""
-                                };
+                        if (self.castStopPending) {
+                            // Wait for in-flight /stop confirmation before reacting to server status
+                        } else if (self.view === "player" && !self.castMode && self.isPlaying) {
+                            // Never hijack active live IPTV / local file playback
+                        } else {
+                            self.castHasNext = !!data.has_next;
+                            var prevQc = self.castQueueCount;
+                            self.castQueueCount = data.queue_count || 0;
+                            self.castQueueIndex = (typeof data.queue_index === "number") ? data.queue_index : -1;
+                            if (self.castQueueCount > 1 && self.castQueueCount !== prevQc) {
+                                self.fetchCastQueue();
                             }
-                            if (self.castQueueCount > 1) self.fetchCastQueue();
-                            if (self.relatedForKey !== key || !self.relatedItems || self.relatedItems.length === 0) {
-                                self.fetchRelatedFor({
-                                    kind: (data.media_type === "music") ? "cast_music" : "cast_video",
-                                    url: data.original_url || "",
-                                    title: data.title || ""
-                                }, key);
+                            if (data.duration && data.duration > 0) {
+                                self.castDuration = data.duration;
                             }
-                            self.openPlayer((data.media_type || "video").toUpperCase(), data.title || "Cast", PROXY_URL + "/cast_stream.ts", null);
+                            var key = String(data.cast_epoch || 0) + "::" + (data.original_url || "") + "::" + (data.title || "");
+                            if (key && key !== self.activeCastKey && key !== self.dismissedCastKey) {
+                                self.activeCastKey = key;
+                                self.castMode = true;
+                                self.castSeekOffset = 0;
+                                self.castDuration = data.duration || 0;
+                                self.pendingSeekTarget = null;
+                                if (!self.activeCastItem || self.activeCastItem.url !== (data.original_url || "")) {
+                                    self.activeCastItem = {
+                                        kind: (data.media_type === "music") ? "cast_music" : "cast_video",
+                                        url: data.original_url || "",
+                                        title: data.title || ""
+                                    };
+                                }
+                                if (self.castQueueCount > 1) self.fetchCastQueue();
+                                if (self.relatedForKey !== key || !self.relatedItems || self.relatedItems.length === 0) {
+                                    self.fetchRelatedFor({
+                                        kind: (data.media_type === "music") ? "cast_music" : "cast_video",
+                                        url: data.original_url || "",
+                                        title: data.title || ""
+                                    }, key);
+                                }
+                                self.openPlayer((data.media_type || "video").toUpperCase(), data.title || "Cast", PROXY_URL + "/cast_stream.ts", null);
+                            }
                         }
                     } else if (data.status === "idle" && self.castMode && self.view === "player") {
                         self.stopPlayback(false);

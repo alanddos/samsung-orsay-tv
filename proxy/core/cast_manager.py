@@ -118,6 +118,7 @@ class CastManager:
         self.queue: List[QueueItem] = []
         self.queue_index: int = -1
         self.item_counter: int = 0
+        self._cast_epoch: int = 0
         self.status: str = 'idle'  # 'idle' | 'extracting' | 'ready' | 'playing' | 'error'
         self.playback_state: str = 'playing'  # 'playing' | 'paused'
         self.active_process: Optional[Any] = None
@@ -142,6 +143,7 @@ class CastManager:
             state: Dict[str, Any] = {
                 "status": self.status,
                 "playback_state": self.playback_state,
+                "cast_epoch": self._cast_epoch,
                 "media_type": curr.media_type if curr else "video",
                 "original_url": curr.url if curr else None,
                 "title": curr.title if curr else None,
@@ -188,14 +190,17 @@ class CastManager:
             curr = self.current_item()
             return bool(curr and (curr.direct_stream_url or curr.direct_audio_url))
 
-    def set_active_process(self, proc: Any) -> None:
-        """Set the active FFmpeg process and update status to 'playing'."""
+    def set_active_process(self, proc: Any) -> bool:
+        """Set the active FFmpeg process and update status to 'playing' unless stopped."""
         with self.lock:
+            if self.status == 'idle':
+                return False
             self.active_process = proc
             self.status = 'playing'
             curr = self.current_item()
             if curr:
                 curr.status = 'playing'
+            return True
 
     def stop_active_stream(self, target_proc: Optional[Any] = None) -> None:
         """Terminate target FFmpeg process (or active process if None) safely."""
@@ -215,22 +220,36 @@ class CastManager:
         release_os_memory()
 
     def stop_cast(self) -> None:
-        """Completely stop current playback and reset state to 'idle'."""
-        self.stop_active_stream()
+        """Completely stop current playback, invalidate stale workers, and reset state to 'idle'."""
+        proc = None
         with self.lock:
+            self._cast_epoch += 1
             self.status = 'idle'
             self.playback_state = 'playing'
             self.error_message = None
+            if self.active_process is not None:
+                proc = self.active_process
+                self.active_process = None
+        if proc is not None:
+            kill_process(proc)
+        release_os_memory()
 
     def clear_queue(self) -> None:
         """Clear the entire queue and stop any running streams."""
-        self.stop_active_stream()
+        proc = None
         with self.lock:
+            self._cast_epoch += 1
             self.queue.clear()
             self.queue_index = -1
             self.status = 'idle'
             self.playback_state = 'playing'
             self.error_message = None
+            if self.active_process is not None:
+                proc = self.active_process
+                self.active_process = None
+        if proc is not None:
+            kill_process(proc)
+        release_os_memory()
 
     def remove_queue_item(self, item_id: int) -> bool:
         """Remove an item from the queue by its ID."""
@@ -347,6 +366,8 @@ class CastManager:
         start_first_as_replace: bool,
     ) -> None:
         """Fetch playlist items via yt-dlp flat extraction and populate queue."""
+        with self.lock:
+            expected_epoch = self._cast_epoch
         try:
             import yt_dlp
             ydl_opts = {
@@ -549,8 +570,10 @@ class CastManager:
         if old_proc is not None:
             kill_process(old_proc)
 
+        self._cast_epoch += 1
         self.queue_index = index
         item = self.queue[index]
+        setattr(item, '_play_epoch', self._cast_epoch)
 
         if item.status == 'ready' and item.direct_stream_url:
             self.status = 'ready'
@@ -567,6 +590,8 @@ class CastManager:
 
     def _extract_worker(self, item_id: int, url: str, media_type: str) -> None:
         """Background worker executing yt-dlp metadata extraction and LRCLIB lyrics lookup."""
+        with self.lock:
+            expected_epoch = self._cast_epoch
         try:
             import yt_dlp
 
@@ -674,12 +699,16 @@ class CastManager:
                         target_item.error = None
 
                     curr = self.current_item()
-                    if curr and curr.id == item_id:
+                    item_epoch = getattr(target_item, '_play_epoch', None) if target_item else None
+                    if self.status != 'idle' and curr and curr.id == item_id and (item_epoch is None or item_epoch == self._cast_epoch):
                         self.status = 'ready'
                         self.error_message = None
                         print(f"[OrsayCast] #{item_id} ready ({media_type}): {title} by {artist} (lyrics={bool(lyrics)})")
 
-                if media_type == 'video' and (info.get('id') or artist or info.get('channel_id')):
+                should_record = (media_type == 'video' and (info.get('id') or artist or info.get('channel_id')))
+                with self.lock:
+                    still_valid = (self.status != 'idle' and self._cast_epoch == expected_epoch)
+                if should_record and still_valid:
                     try:
                         from core.yt_profile import record_watch
                         record_watch(
@@ -706,7 +735,7 @@ class CastManager:
                     target_item.error = str(e)
 
                 curr = self.current_item()
-                if curr and curr.id == item_id:
+                if self.status != 'idle' and curr and curr.id == item_id and self._cast_epoch == expected_epoch:
                     self.status = 'error'
                     self.error_message = str(e)
         finally:

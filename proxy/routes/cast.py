@@ -21,7 +21,7 @@ from flask import Blueprint, Response, jsonify, request
 
 from core.cast_manager import cast_manager
 from core.channel_health import health_registry, stream_tracker
-from core.process import get_ffmpeg_binary
+from core.process import get_ffmpeg_binary, kill_process
 
 cast_bp = Blueprint('cast', __name__)
 
@@ -251,14 +251,17 @@ def cast_stream():
     import time
 
     curr = cast_manager.current_item()
-    if not curr:
-        return "No stream ready to cast", 400
+    if not curr or cast_manager.status == 'idle':
+        return "Cast stopped", 409
 
     for _ in range(50):
         if cast_manager.status == 'extracting' or (curr and curr.status == 'extracting'):
             time.sleep(0.2)
         else:
             break
+
+    if cast_manager.status == 'idle':
+        return "Cast stopped", 409
 
     inputs = cast_manager.get_stream_inputs()
     if not inputs:
@@ -373,7 +376,9 @@ def cast_stream():
         popen_kwargs['start_new_session'] = True
 
     proc = subprocess.Popen(ffmpeg_cmd, **popen_kwargs)
-    cast_manager.set_active_process(proc)
+    if not cast_manager.set_active_process(proc):
+        kill_process(proc)
+        return "Cast stopped", 409
     sid = stream_tracker.begin_stream(
         title=getattr(curr, 'title', 'Cast') or 'Cast',
         kind=media_type,
