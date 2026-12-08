@@ -119,6 +119,15 @@ REMOTE_HTML = r"""<!DOCTYPE html>
         <div id="cleanupStatus" class="meta" style="margin-top:4px;"></div>
         <div id="reviewSlowStatus" class="meta" style="margin-top:4px;"></div>
       </div>
+
+      <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
+        <div class="toolbar">
+          <div class="meta" id="epgStatusBox">Guia EPG: verificando...</div>
+          <button class="sec" style="margin:0; padding:6px 12px; font-size:12px;" onclick="refreshEpgNow()">Atualizar Guia EPG</button>
+        </div>
+        <div id="iptvFavBox" class="meta" style="margin-top:8px;"></div>
+      </div>
+
       <div id="m3uSources" style="margin-top:8px;"></div>
     </div>
   </div>
@@ -387,6 +396,55 @@ function loadM3uInfo() {
     box.innerHTML = html;
   }).catch(() => {});
   refreshCleanup();
+  loadIptvFavorites();
+}
+
+function loadIptvFavorites() {
+  fetch('/api/iptv/favorites?limit=15').then(r => r.json()).then(d => {
+    var box = document.getElementById('iptvFavBox');
+    if (!box) return;
+    var favs = (d && d.favorites) || [];
+    if (!favs.length) {
+      box.innerHTML = 'Canais IPTV Favoritos (tempo assistido): <span style="color:#64748b;">nenhum canal assistido por mais de 8s ainda.</span>';
+      return;
+    }
+    var pills = favs.map(f => {
+      var pg = f.nowProgram ? (' • Agora: ' + esc(f.nowProgram)) : '';
+      return '<span class="hist-pill"><strong>' + esc(f.name) + '</strong> <span style="color:#fde68a;">(' + esc(f.watch_label || '') + ')</span>' + pg +
+        ' <a href="#" onclick="removeIptvFav(\'' + esc(f.cid).replace(/'/g, '') + '\');return false;">&times;</a></span>';
+    }).join('');
+    box.innerHTML = 'Favoritos IPTV (por tempo):<br>' + pills +
+      ' <a href="#" style="color:#94a3b8;font-size:11px;margin-left:6px;" onclick="clearIptvFavs();return false;">limpar</a>';
+  }).catch(() => {});
+  fetch('/api/iptv/epg/refresh').then(r => r.json()).then(e => {
+    var eb = document.getElementById('epgStatusBox');
+    if (!eb || !e) return;
+    if (e.refreshing) {
+      eb.style.color = '#38bdf8';
+      eb.textContent = 'Guia EPG: baixando programacao... (' + (e.channels_cached || 0) + ' em cache)';
+      setTimeout(loadIptvFavorites, 2500);
+    } else if (e.channels_cached > 0) {
+      eb.style.color = '#34d399';
+      eb.textContent = 'Guia EPG: ' + e.channels_cached + ' canais com programacao (' + (e.sources || 0) + ' fonte(s)).';
+    } else {
+      eb.style.color = '#94a3b8';
+      eb.textContent = 'Guia EPG: ' + (e.last_error || 'aguardando atualizacao');
+    }
+  }).catch(() => {});
+}
+
+function removeIptvFav(cid) {
+  fetch('/api/iptv/favorites?cid=' + encodeURIComponent(cid), {method: 'DELETE'}).then(() => loadIptvFavorites());
+}
+
+function clearIptvFavs() {
+  fetch('/api/iptv/favorites?clear=1', {method: 'DELETE'}).then(() => loadIptvFavorites());
+}
+
+function refreshEpgNow() {
+  var eb = document.getElementById('epgStatusBox');
+  if (eb) { eb.style.color = '#38bdf8'; eb.textContent = 'Guia EPG: atualizando programacao em segundo plano...'; }
+  fetch('/api/iptv/epg/refresh', {method: 'POST'}).then(() => setTimeout(loadIptvFavorites, 1500));
 }
 
 function refreshCleanup() {

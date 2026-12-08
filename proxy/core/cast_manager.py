@@ -10,6 +10,7 @@ Handles:
 - FFmpeg subprocess lifecycle management optimized for 512MB RAM VPS environments.
 """
 import json
+import os
 import re
 import ssl
 import threading
@@ -594,11 +595,16 @@ class CastManager:
                     'best'
                 )
 
+            deno_bin = os.path.expanduser("~/.deno/bin")
+            if os.path.isdir(deno_bin) and deno_bin not in (os.environ.get("PATH") or ""):
+                os.environ["PATH"] = deno_bin + os.pathsep + (os.environ.get("PATH") or "")
+
             ydl_opts = {
                 'format': format_selector,
                 'quiet': True,
                 'no_warnings': True,
                 'noplaylist': True,
+                'remote_components': ['ejs:github'],
             }
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:

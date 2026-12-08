@@ -286,19 +286,23 @@ def cast_stream():
         get_ffmpeg_binary(),
         '-hide_banner',
         '-loglevel', 'error',
-        '-probesize', '1000000',
-        '-analyzeduration', '1500000',
+        '-probesize', '400000',
+        '-analyzeduration', '600000',
     ]
 
     def _http_input_opts(inp: str) -> list:
         opts = [
             '-rw_timeout', '15000000',
-            '-reconnect', '1',
-            '-reconnect_streamed', '1',
-            '-reconnect_delay_max', '4',
-            '-reconnect_on_http_error', '4xx,5xx',
-            '-user_agent', user_agent,
         ]
+        # Omitting -reconnect_streamed during HTTP Range seek prevents ffmpeg abort/partial-atom stalls.
+        if start_sec <= 0.5:
+            opts.extend([
+                '-reconnect', '1',
+                '-reconnect_streamed', '1',
+                '-reconnect_delay_max', '4',
+                '-reconnect_on_http_error', '4xx,5xx',
+            ])
+        opts.extend(['-user_agent', user_agent])
         if start_sec > 0.5:
             opts.extend(['-ss', f'{start_sec:.2f}'])
         opts.extend(['-i', inp])
@@ -345,6 +349,7 @@ def cast_stream():
         ffmpeg_cmd.extend([
             '-f', 'mp4',
             '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+            '-frag_duration', '1000000',
             'pipe:1'
         ])
         out_mime = 'video/mp4'

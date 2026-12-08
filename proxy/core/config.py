@@ -3,7 +3,7 @@ from pathlib import Path
 
 # Paths
 BASE_DIR = Path(__file__).resolve().parent.parent
-CACHE_DIR = BASE_DIR / "cache"
+CACHE_DIR = Path(os.environ.get("CACHE_DIR", str(BASE_DIR / "cache")))
 LOGOS_CACHE_DIR = CACHE_DIR / "logos"
 
 # Ensure cache directories exist

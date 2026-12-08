@@ -50,7 +50,8 @@
         <div id="iptvFilters" class="iptv-filters" style="display:none;">
             <span id="filterBtn-0" class="filter-chip" onclick="Main.cycleCategory();"><span class="dot red"></span> Cat: Todas</span>
             <span id="filterBtn-1" class="filter-chip" onclick="Main.cycleQuality();"><span class="dot green"></span> Qual: Todas</span>
-            <span id="filterBtn-2" class="filter-chip" onclick="Main.toggleHideUnstable();"><span class="dot yellow"></span> Ocultar lentos: NAO</span>
+            <span id="filterBtn-2" class="filter-chip" onclick="Main.toggleHideUnstable();"><span class="dot yellow"></span> Lentos: Ver</span>
+            <span id="filterBtn-3" class="filter-chip" onclick="Main.toggleIptvFavorites();"><span class="dot blue"></span> Favoritos</span>
             <span id="filterStats" class="filter-stats"></span>
         </div>
 
@@ -115,6 +116,7 @@
                 <span class="osd-badge" id="osdType">VIDEO</span>
                 <span class="osd-title" id="osdTitle">Carregando...</span>
                 <span class="osd-state" id="osdState">CONECTANDO...</span>
+                <div id="osdEpg" class="osd-epg"></div>
             </div>
             <div class="osd-bottom">
                 <div class="progress-track">

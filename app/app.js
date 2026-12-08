@@ -117,6 +117,7 @@ var Main = {
     iptvCatIdx: 0,
     iptvQualities: ["Todas", "1080p", "720p", "480p", "SD", "estaveis"],
     iptvQualIdx: 0,
+    iptvFavoritesCount: 0,
     hideUnstable: false,
     knownIptvVersion: 0,
     pendingUpdate: false,
@@ -140,6 +141,7 @@ var Main = {
     traySections: [],
     traySectionIdx: 0,
     trayQueryCache: {},
+    trayIptvCatCache: {},
     trayFeedItems: null,
     trayLoading: false,
     evtSource: null,
@@ -1012,7 +1014,13 @@ var Main = {
                             cats.push(rawCats[ci].name);
                         }
                         self.iptvCategories = cats;
-                        if (self.iptvCatIdx >= cats.length) self.iptvCatIdx = 0;
+                        self.iptvFavoritesCount = data.favorites_count || 0;
+                        if (catName === "Favoritos") {
+                            var favPos = self.iptvCategories.indexOf("Favoritos");
+                            self.iptvCatIdx = (favPos !== -1) ? favPos : 0;
+                        } else if (self.iptvCatIdx >= cats.length) {
+                            self.iptvCatIdx = 0;
+                        }
 
                         var stats = data.stats || {};
                         if (stats.iptv_version) {
@@ -1023,35 +1031,17 @@ var Main = {
                         }
                         var fStats = document.getElementById("filterStats");
                         if (fStats) {
-                            fStats.innerHTML = (data.total || 0) + " visiveis | " + (stats.unstable || 0) + " lentos | " + (stats.hidden_bad || 0) + " ruins ocultos";
+                            var epgCnt = (data.epg && data.epg.channels_cached) ? data.epg.channels_cached : 0;
+                            var epgStr = epgCnt > 0 ? (" | Guia: " + epgCnt) : "";
+                            fStats.innerHTML = (data.total || 0) + " visiveis | " + (stats.unstable || 0) + " lentos" + epgStr;
                         }
 
-                        var list = data.channels || [];
-                        var mapped = [];
-                        for (var i = 0; i < list.length; i++) {
-                            var ch = list[i];
-                            var hBadge = "";
-                            if (ch.health === "ok") hBadge = "OK";
-                            else if (ch.health === "unstable") hBadge = "LENTO";
-                            else if (ch.health === "bad") hBadge = "RUIM";
-                            var subParts = [ch.group || "IPTV", ch.quality || "Auto"];
-                            if (hBadge) subParts.push(hBadge);
-                            if (ch.avgKbps && ch.avgKbps > 0) subParts.push(Math.round(ch.avgKbps) + "kbps");
-                            mapped.push({
-                                kind: "direct_ts",
-                                id: ch.id || "",
-                                url: ch.url || "",
-                                title: ch.name,
-                                quality: ch.quality || "Auto",
-                                health: ch.health || "unknown",
-                                sub: subParts.join(" • "),
-                                thumb: ch.logo ? (PROXY_URL + ch.logo) : "",
-                                streamUrl: PROXY_URL + ch.streamPath
-                            });
-                        }
+                        var mapped = self.mapIptvArray(data.channels || []);
                         var emptyIptvMsg = query
                             ? ('Nenhum canal para "' + query + '". Clique em Limpar na barra de busca acima.')
-                            : ("Nenhum canal para este filtro. Use VERMELHO/VERDE p/ trocar filtro ou adicione em " + PROXY_URL + "/remote");
+                            : ((catName === "Favoritos")
+                                ? "Nenhum canal favorito ainda. Assista um canal IPTV e ele aparecera aqui por tempo."
+                                : ("Nenhum canal para este filtro. Use VERMELHO/VERDE p/ trocar filtro ou adicione em " + PROXY_URL + "/remote"));
                         self.setItems(mapped, emptyIptvMsg);
                     } catch (e) { self.setItems([], "Erro ao ler canais IPTV."); }
                 } else {
@@ -1083,6 +1073,47 @@ var Main = {
                 }
             });
         }
+    },
+
+    mapIptvArray: function(list) {
+        var mapped = [];
+        for (var i = 0; i < list.length; i++) {
+            var ch = list[i];
+            var hBadge = "";
+            if (ch.health === "ok") hBadge = "OK";
+            else if (ch.health === "unstable") hBadge = "LENTO";
+            else if (ch.health === "bad") hBadge = "RUIM";
+            var subParts = [ch.group || "IPTV", ch.quality || "Auto"];
+            if (ch.nextProgram) {
+                subParts.push("Prox: " + ch.nextProgram);
+            } else {
+                if (hBadge) subParts.push(hBadge);
+                if (ch.avgKbps && ch.avgKbps > 0) subParts.push(Math.round(ch.avgKbps) + "kbps");
+            }
+            var epgLine = "";
+            if (ch.nowProgram) {
+                epgLine = "Agora" + (ch.nowTimeRange ? (" " + ch.nowTimeRange) : "") + ": " + ch.nowProgram;
+            }
+            mapped.push({
+                kind: "direct_ts",
+                id: ch.id || "",
+                url: ch.url || "",
+                tvgId: ch.tvgId || "",
+                title: ch.name,
+                quality: ch.quality || "Auto",
+                health: ch.health || "unknown",
+                watchSec: ch.watchSec || 0,
+                watchLabel: ch.watchLabel || "",
+                nowProgram: ch.nowProgram || "",
+                nowTimeRange: ch.nowTimeRange || "",
+                nextProgram: ch.nextProgram || "",
+                epgBadge: epgLine,
+                sub: subParts.join(" • "),
+                thumb: ch.logo ? (PROXY_URL + ch.logo) : "",
+                streamUrl: PROXY_URL + ch.streamPath
+            });
+        }
+        return mapped;
     },
 
     setItems: function(list, emptyMsg) {
@@ -1121,9 +1152,14 @@ var Main = {
                 : '<div class="card-tag">PLAY</div>';
             if (it.published) {
                 mediaHtml += '<span class="badge-date">' + this.esc(it.published) + '</span>';
+            } else if (it.epgBadge) {
+                mediaHtml += '<span class="badge-epg">' + this.esc(it.epgBadge) + '</span>';
             }
             if (it.duration) {
                 mediaHtml += '<span class="badge-dur">' + this.esc(it.duration) + '</span>';
+            }
+            if (it.watchLabel) {
+                mediaHtml += '<span class="badge-fav">&#9733; ' + this.esc(it.watchLabel) + '</span>';
             }
             if (it.watched) {
                 mediaHtml += '<span class="badge-watched">VISTO</span>';
@@ -1177,8 +1213,10 @@ var Main = {
                 var fb0 = document.getElementById("filterBtn-0");
                 var fb1 = document.getElementById("filterBtn-1");
                 var fb2 = document.getElementById("filterBtn-2");
+                var fb3 = document.getElementById("filterBtn-3");
+                var curCatLabel = this.iptvCategories[this.iptvCatIdx] || "Todas";
                 if (fb0) {
-                    fb0.innerHTML = '<span class="dot red"></span> Cat: ' + this.esc(this.iptvCategories[this.iptvCatIdx] || "Todas");
+                    fb0.innerHTML = '<span class="dot red"></span> Cat: ' + this.esc(curCatLabel);
                     fb0.className = (this.focusZone === "filters" && this.filterFocusIdx === 0) ? "filter-chip focused" : "filter-chip";
                 }
                 if (fb1) {
@@ -1186,8 +1224,16 @@ var Main = {
                     fb1.className = (this.focusZone === "filters" && this.filterFocusIdx === 1) ? "filter-chip focused" : "filter-chip";
                 }
                 if (fb2) {
-                    fb2.innerHTML = '<span class="dot yellow"></span> Ocultar lentos: ' + (this.hideUnstable ? "SIM" : "NAO");
+                    fb2.innerHTML = '<span class="dot yellow"></span> Lentos: ' + (this.hideUnstable ? "Ocultos" : "Ver");
                     fb2.className = (this.focusZone === "filters" && this.filterFocusIdx === 2) ? "filter-chip focused" : "filter-chip";
+                }
+                if (fb3) {
+                    var favTxt = this.iptvFavoritesCount > 0 ? ("Favoritos (" + this.iptvFavoritesCount + ")") : "Favoritos";
+                    fb3.innerHTML = '<span class="dot blue"></span> ' + favTxt;
+                    var favCls = "filter-chip";
+                    if (curCatLabel === "Favoritos") favCls += " fav-active";
+                    if (this.focusZone === "filters" && this.filterFocusIdx === 3) favCls += " focused";
+                    fb3.className = favCls;
                 }
             } else if (this.activeTab === 0 && ytBar) {
                 fBar.style.display = "none";
@@ -1240,6 +1286,22 @@ var Main = {
 
     toggleHideUnstable: function() {
         this.hideUnstable = !this.hideUnstable;
+        this.updateFocusUI();
+        if (this.activeTab === 2) this.reloadCurrentTab();
+    },
+
+    toggleIptvFavorites: function() {
+        var curCat = this.iptvCategories[this.iptvCatIdx] || "Todas";
+        if (curCat === "Favoritos") {
+            this.iptvCatIdx = 0;
+        } else {
+            var favIdx = this.iptvCategories.indexOf("Favoritos");
+            if (favIdx === -1) {
+                this.iptvCategories.splice(1, 0, "Favoritos");
+                favIdx = 1;
+            }
+            this.iptvCatIdx = favIdx;
+        }
         this.updateFocusUI();
         if (this.activeTab === 2) this.reloadCurrentTab();
     },
@@ -1526,7 +1588,56 @@ var Main = {
         document.getElementById("osdType").innerHTML = this.esc(badge || "VIDEO");
         document.getElementById("osdTitle").innerHTML = this.esc(title || "Reproduzindo");
         document.getElementById("osdState").innerHTML = this.esc(stateLabel || "");
+        var epgEl = document.getElementById("osdEpg");
+        if (epgEl) epgEl.innerHTML = "";
         this.showOsd();
+    },
+
+    renderOsdEpg: function(nowTitle, nowRange, nextStr) {
+        var epgEl = document.getElementById("osdEpg");
+        if (!epgEl) return;
+        if (this.castMode) {
+            epgEl.innerHTML = "";
+            return;
+        }
+        var parts = [];
+        if (nowTitle) {
+            parts.push("Agora" + (nowRange ? (" (" + nowRange + ")") : "") + ": " + nowTitle);
+        }
+        if (nextStr) {
+            parts.push("A seguir: " + nextStr);
+        }
+        epgEl.innerHTML = parts.length ? this.esc(parts.join("  •  ")) : "";
+    },
+
+    fetchIptvEpg: function(meta) {
+        if (!meta || this.castMode) return;
+        this.renderOsdEpg(meta.nowProgram || "", meta.nowTimeRange || "", meta.nextProgram || "");
+        var urlParam = meta.url || "";
+        var tvgParam = meta.tvgId || "";
+        var nameParam = meta.title || "";
+        if (!urlParam && !tvgParam && !nameParam) return;
+        var targetUrl = urlParam;
+        var self = this;
+        var reqUrl = PROXY_URL + "/api/iptv/epg?url=" + encodeURIComponent(urlParam) +
+            "&tvg_id=" + encodeURIComponent(tvgParam) +
+            "&name=" + encodeURIComponent(nameParam);
+        this.xhrGet(reqUrl, function(st, txt) {
+            if (self.castMode || !self.currentChannelMeta || self.currentChannelMeta.url !== targetUrl) return;
+            if (st === 200) {
+                try {
+                    var res = JSON.parse(txt);
+                    var nObj = res.now || null;
+                    var nxObj = res.next || null;
+                    var nowT = nObj ? (nObj.title || "") : "";
+                    var nowR = nObj ? (nObj.time_range || "") : "";
+                    var nextT = (nxObj && nxObj.title) ? (nxObj.title + (nxObj.start_hm ? (" (" + nxObj.start_hm + ")") : "")) : "";
+                    if (nowT || nextT) {
+                        self.renderOsdEpg(nowT, nowR, nextT);
+                    }
+                } catch (e) {}
+            }
+        });
     },
 
     openPlayer: function(badge, title, streamUrl, meta, keepRetries) {
@@ -1550,6 +1661,12 @@ var Main = {
         this.lastProxyStats = null;
         var qual = (meta && meta.quality) ? meta.quality : "AUTO";
         this.showPlayerShell(badge, title, "CARREGANDO...", qual);
+        if (meta && !this.castMode) {
+            if (this.trayIptvCatCache && this.trayIptvCatCache["Favoritos"]) {
+                delete this.trayIptvCatCache["Favoritos"];
+            }
+            this.fetchIptvEpg(meta);
+        }
         this.showLoadingPanel(badge, title, qual, "CONECTANDO AO STREAM...");
         this.isPlaying = true;
         this.isPaused = false;
@@ -1834,26 +1951,41 @@ var Main = {
             if (this.castQueueItems && this.castQueueItems.length > 1) {
                 secs.push({ id: "playlist", label: "Playlist (" + this.castQueueItems.length + ")", kind: "playlist", query: "" });
             }
+            var added = 0;
+            for (var i = 0; i < this.ytHistory.length && added < 5; i++) {
+                var q = String(this.ytHistory[i] || "");
+                if (!q) continue;
+                var shortQ = (q.length > 15) ? (q.substring(0, 13) + "..") : q;
+                secs.push({
+                    id: "ytq:" + q,
+                    label: shortQ,
+                    kind: "yt_search",
+                    query: q
+                });
+                added++;
+            }
         } else {
-            var lbl = (this.activeTab === 3) ? "Arquivos PC" : "Canais IPTV";
+            var lbl = (this.activeTab === 3) ? "Arquivos PC" : "Lista Atual";
             secs.push({ id: "current", label: lbl, kind: "current", query: "" });
-            secs.push({ id: "feed", label: "YT Para Voce", kind: "feed", query: "" });
+            if (this.activeTab !== 3) {
+                secs.push({ id: "iptv_fav", label: "Favoritos", kind: "iptv_fav", query: "Favoritos" });
+                var addedCats = 0;
+                var cats = this.iptvCategories || [];
+                for (var ci = 0; ci < cats.length && addedCats < 5; ci++) {
+                    var cname = String(cats[ci] || "");
+                    if (!cname || cname === "Todas" || cname === "Favoritos") continue;
+                    var shortC = (cname.length > 15) ? (cname.substring(0, 13) + "..") : cname;
+                    secs.push({
+                        id: "iptv_cat:" + cname,
+                        label: shortC,
+                        kind: "iptv_cat",
+                        query: cname
+                    });
+                    addedCats++;
+                }
+            }
         }
 
-        var maxHist = this.castMode ? 5 : 3;
-        var added = 0;
-        for (var i = 0; i < this.ytHistory.length && added < maxHist; i++) {
-            var q = String(this.ytHistory[i] || "");
-            if (!q) continue;
-            var shortQ = (q.length > 15) ? (q.substring(0, 13) + "..") : q;
-            secs.push({
-                id: "ytq:" + q,
-                label: (this.castMode ? "" : "YT: ") + shortQ,
-                kind: "yt_search",
-                query: q
-            });
-            added++;
-        }
         this.traySections = secs;
         if (curId) {
             for (var k = 0; k < secs.length; k++) {
@@ -1890,6 +2022,9 @@ var Main = {
         }
         if (sec.kind === "yt_search") {
             return (this.trayQueryCache && this.trayQueryCache[sec.query]) ? this.trayQueryCache[sec.query] : [];
+        }
+        if (sec.kind === "iptv_fav" || sec.kind === "iptv_cat") {
+            return (this.trayIptvCatCache && this.trayIptvCatCache[sec.query]) ? this.trayIptvCatCache[sec.query] : [];
         }
         return this.items || [];
     },
@@ -1943,6 +2078,27 @@ var Main = {
                         try {
                             var arr = JSON.parse(txt);
                             self.trayQueryCache[qStr] = self.mapYtArray(arr, true);
+                        } catch (e) {}
+                    }
+                    if (self.sideMenuOpen) self.renderSideMenu();
+                });
+                return;
+            }
+        }
+
+        if (sec.kind === "iptv_fav" || sec.kind === "iptv_cat") {
+            var catKey = sec.query;
+            if (!this.trayIptvCatCache[catKey]) {
+                this.trayLoading = true;
+                if (dropToCards) this.trayFocusArea = "cards";
+                this.renderSideMenu();
+                this.resetSideMenuTimer();
+                this.xhrGet(PROXY_URL + "/api/iptv/channels?limit=40&cat=" + encodeURIComponent(catKey), function(st, txt) {
+                    self.trayLoading = false;
+                    if (st === 200) {
+                        try {
+                            var res = JSON.parse(txt);
+                            self.trayIptvCatCache[catKey] = self.mapIptvArray(res.channels || []);
                         } catch (e) {}
                     }
                     if (self.sideMenuOpen) self.renderSideMenu();
@@ -2027,13 +2183,17 @@ var Main = {
         }
 
         if (this.trayLoading && total === 0) {
-            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:16px;">Buscando videos no YouTube...</div>';
+            var waitMsg = this.castMode ? "Buscando videos no YouTube..." : "Carregando canais IPTV...";
+            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:16px;">' + waitMsg + '</div>';
             if (countEl) countEl.innerHTML = "...";
             return;
         }
 
         if (total === 0) {
-            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:15px;">Sem itens aqui ainda. Use CIMA para trocar de pesquisa ou VOLTAR.</div>';
+            var emptyTray = (activeSec.kind === "iptv_fav")
+                ? "Nenhum canal favorito ainda. Assista um canal para marcar o tempo!"
+                : "Sem itens aqui ainda. Use CIMA para trocar de secao ou VOLTAR.";
+            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:15px;">' + emptyTray + '</div>';
             if (countEl) countEl.innerHTML = "0 / 0";
             return;
         }
@@ -2056,9 +2216,14 @@ var Main = {
                 : '<div class="tray-tag">' + (it.kind === "direct_ts" ? "TV" : "PLAY") + '</div>';
             if (it.published) {
                 thumbHtml += '<span class="badge-date">' + this.esc(it.published) + '</span>';
+            } else if (it.epgBadge) {
+                thumbHtml += '<span class="badge-epg">' + this.esc(it.epgBadge) + '</span>';
             }
             if (it.duration) {
                 thumbHtml += '<span class="badge-dur">' + this.esc(it.duration) + '</span>';
+            }
+            if (it.watchLabel) {
+                thumbHtml += '<span class="badge-fav">&#9733; ' + this.esc(it.watchLabel) + '</span>';
             }
             if (it.watched) {
                 thumbHtml += '<span class="badge-watched">VISTO</span>';
@@ -2655,8 +2820,14 @@ var Main = {
             return false;
         }
         if (isBlue) {
-            this.applyPendingUpdate();
-            return false;
+            if (this.pendingUpdate) {
+                this.applyPendingUpdate();
+                return false;
+            }
+            if (this.activeTab === 2) {
+                this.toggleIptvFavorites();
+                return false;
+            }
         }
         if (this.activeTab === 2) {
             if (isRed) { this.cycleCategory(); return false; }
@@ -2826,7 +2997,7 @@ var Main = {
                 this.filterFocusIdx = Math.max(0, this.filterFocusIdx - 1);
                 this.updateFocusUI();
             } else if (isRight) {
-                this.filterFocusIdx = Math.min(2, this.filterFocusIdx + 1);
+                this.filterFocusIdx = Math.min(3, this.filterFocusIdx + 1);
                 this.updateFocusUI();
             } else if (isUp) {
                 this.focusZone = "search";
@@ -2841,6 +3012,7 @@ var Main = {
                 if (this.filterFocusIdx === 0) this.cycleCategory();
                 else if (this.filterFocusIdx === 1) this.cycleQuality();
                 else if (this.filterFocusIdx === 2) this.toggleHideUnstable();
+                else if (this.filterFocusIdx === 3) this.toggleIptvFavorites();
             }
             return false;
         }

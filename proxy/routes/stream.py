@@ -13,6 +13,7 @@ import urllib.request
 from flask import Blueprint, Response, request
 
 from core.channel_health import health_registry, stream_tracker
+from core.iptv_profile import MIN_WATCH_SESSION_SEC, record_iptv_watch
 from core.process import (
     get_ffmpeg_binary,
     kill_process,
@@ -146,6 +147,8 @@ class StreamRelay:
         self.sid: int = 0
         self.err_lines: deque = deque(maxlen=6)
         self._stop_flag = False
+        self._reported_watch_sec: float = 0.0
+        self._watch_session_counted: bool = False
         self._start_process()
 
     def _build_ffmpeg_cmd(self, target_url: str, stdin_pipe: bool = False) -> List[str]:
@@ -388,12 +391,29 @@ class StreamRelay:
                     continue
                 read_chunk = getattr(proc.stdout, 'read1', proc.stdout.read)
                 bytes_from_target = 0
+                first_byte_ts: Optional[float] = None
                 try:
                     while not self._stop_flag:
                         data = read_chunk(32768)
                         if not data:
                             break
                         bytes_from_target += len(data)
+                        if first_byte_ts is None:
+                            first_byte_ts = time.time()
+                        else:
+                            watched_now = time.time() - first_byte_ts
+                            if watched_now >= MIN_WATCH_SESSION_SEC and (watched_now - self._reported_watch_sec) >= 45.0:
+                                delta = watched_now - self._reported_watch_sec
+                                self._reported_watch_sec = watched_now
+                                try:
+                                    record_iptv_watch(
+                                        self.url,
+                                        delta,
+                                        new_session=not self._watch_session_counted,
+                                    )
+                                    self._watch_session_counted = True
+                                except Exception:
+                                    pass
                         stream_tracker.record_chunk(self.sid, len(data))
                         with self.cond:
                             self.chunks.append((self.seq, data))
@@ -448,6 +468,20 @@ class StreamRelay:
             avg_kbps = stats.get("avg_kbps", 0.0)
             ttfb_ms = stats.get("ttfb_ms", 0)
             stalls = stats.get("stalls", 0)
+            if bytes_sent > 0 and elapsed >= MIN_WATCH_SESSION_SEC:
+                rem_watch = float(elapsed) - self._reported_watch_sec
+                if rem_watch >= 1.0:
+                    try:
+                        record_iptv_watch(
+                            self.url,
+                            rem_watch,
+                            new_session=not self._watch_session_counted,
+                        )
+                        self._watch_session_counted = True
+                        self._reported_watch_sec = float(elapsed)
+                    except Exception:
+                        pass
+
             if bytes_sent == 0 and not self._stop_flag:
                 if self.err_lines:
                     print(f"[IPTV Stream Error] {self.url[:80]} -> {' | '.join(self.err_lines)}")

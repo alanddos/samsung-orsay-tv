@@ -16,6 +16,22 @@ from core.channel_health import (
     normalize_category,
     parse_quality_from_name,
 )
+from core.epg import (
+    ensure_epg_loaded,
+    get_epg_for_channel,
+    get_epg_status,
+    lookup_now_next,
+    refresh_epg_sync,
+    start_epg_refresh,
+)
+from core.iptv_profile import (
+    clear_favorites,
+    fmt_watch_time,
+    get_favorites_summary,
+    get_watch_map,
+    remove_favorite_channel,
+    update_channel_meta,
+)
 
 PLAYLISTS_DIR = Path(os.environ.get("PLAYLISTS_DIR", "/app/playlists"))
 CACHE_DIR = PLAYLISTS_DIR / "_cache"
@@ -71,6 +87,7 @@ def _parse_m3u(text: str, source_name: str, max_items: int = 2000, priority: int
     pending_name = ""
     pending_group = source_name
     pending_logo = ""
+    pending_tvg_id = ""
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -80,6 +97,7 @@ def _parse_m3u(text: str, source_name: str, max_items: int = 2000, priority: int
             attrs = dict(_ATTR_RE.findall(line))
             pending_group = attrs.get("group-title") or source_name
             pending_logo = attrs.get("tvg-logo") or ""
+            pending_tvg_id = attrs.get("tvg-id") or ""
             comma_idx = line.find(",")
             pending_name = line[comma_idx + 1:].strip() if comma_idx != -1 else "Canal"
         elif line.startswith("#"):
@@ -109,12 +127,14 @@ def _parse_m3u(text: str, source_name: str, max_items: int = 2000, priority: int
                 "ttfbMs": rec.get("ttfb_ms") or 0,
                 "priority": priority,
                 "logo": logo_proxy,
+                "tvgId": pending_tvg_id,
                 "url": line,
                 "streamPath": f"/stream.ts?b64={b64_stream}",
             })
             pending_name = ""
             pending_group = source_name
             pending_logo = ""
+            pending_tvg_id = ""
             if len(channels) >= max_items:
                 break
 
@@ -203,7 +223,9 @@ def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
 @iptv_bp.route("/channels", methods=["GET"])
 def list_channels():
     """Return channels filtered by category, quality, search query, and health qualification."""
+    ensure_epg_loaded()
     all_channels, errors = _collect_all_channels()
+    watch_map = get_watch_map()
 
     hide_bad = request.args.get("hide_bad", "1") != "0"
     hide_unstable = request.args.get("hide_unstable", "0") == "1"
@@ -232,19 +254,41 @@ def list_channels():
                 continue
         elif h == "ok":
             ok_count += 1
+        w_entry = watch_map.get(ch["id"])
+        w_sec = int(w_entry.get("watch_sec") or 0) if w_entry else 0
+        ch["watchSec"] = w_sec
+        ch["watchLabel"] = fmt_watch_time(w_sec) if w_sec > 0 else ""
+
+        epg = lookup_now_next(ch.get("tvgId") or "", ch.get("name") or "")
+        now_epg = epg.get("now")
+        next_epg = epg.get("next")
+        ch["nowProgram"] = now_epg.get("title") if now_epg else ""
+        ch["nowTimeRange"] = now_epg.get("time_range") if now_epg else ""
+        ch["nextProgram"] = (
+            f"{next_epg.get('title')} ({next_epg.get('start_hm')})"
+            if next_epg and next_epg.get("title") else ""
+        )
+        ch["epgProgress"] = int(now_epg.get("progress_pct") or 0) if now_epg else 0
         visible_base.append(ch)
 
     # Category & quality facets derived from active non-bad channels
     cat_counts: Dict[str, int] = {}
     qual_counts: Dict[str, int] = {}
+    fav_count = 0
     for ch in visible_base:
+        if ch.get("watchSec", 0) > 0:
+            fav_count += 1
         cat_counts[ch["group"]] = cat_counts.get(ch["group"], 0) + 1
         qual_counts[ch["quality"]] = qual_counts.get(ch["quality"], 0) + 1
 
     filtered = visible_base
+    is_fav_filter = category_filter.lower() == "favoritos"
     if category_filter and category_filter.lower() != "todas":
-        cf = category_filter.lower()
-        filtered = [c for c in filtered if c["group"].lower() == cf]
+        if is_fav_filter:
+            filtered = [c for c in filtered if c.get("watchSec", 0) > 0]
+        else:
+            cf = category_filter.lower()
+            filtered = [c for c in filtered if c["group"].lower() == cf]
 
     if quality_filter and quality_filter != "todas":
         if quality_filter == "estaveis":
@@ -260,11 +304,18 @@ def list_channels():
     if query:
         filtered = [
             c for c in filtered
-            if query in c["name"].lower() or query in c["group"].lower() or query in c["quality"].lower()
+            if query in c["name"].lower()
+            or query in c["group"].lower()
+            or query in c["quality"].lower()
+            or query in (c.get("nowProgram") or "").lower()
         ]
 
-    # When reviewing unstable/bad specifically, prioritize unstable first; otherwise ok > unknown > unstable
-    if allowed_health and "unstable" in allowed_health:
+    # When reviewing unstable/bad specifically, prioritize unstable first;
+    # in Favoritos, rank by cumulative playback time DESC; otherwise ok > unknown > unstable
+    if is_fav_filter:
+        health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
+        filtered.sort(key=lambda c: (-c.get("watchSec", 0), health_rank.get(c["health"], 1), c["priority"]))
+    elif allowed_health and "unstable" in allowed_health:
         review_rank = {"unstable": 0, "bad": 1, "unknown": 2, "ok": 3}
         filtered.sort(key=lambda c: (review_rank.get(c["health"], 2), c["priority"]))
     else:
@@ -272,10 +323,13 @@ def list_channels():
         filtered.sort(key=lambda c: (c["priority"], health_rank.get(c["health"], 1)))
 
     limit = min(500, max(1, int(request.args.get("limit", "300") or 300)))
-    categories_list = [
+    categories_list: List[Dict[str, Any]] = []
+    if fav_count > 0:
+        categories_list.append({"name": "Favoritos", "count": fav_count})
+    categories_list.extend([
         {"name": k, "count": v}
         for k, v in sorted(cat_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
-    ]
+    ])
     qual_order = ["4K", "1080p", "720p", "480p", "SD", "Auto"]
     qualities_list = [
         {"name": qn, "count": qual_counts[qn]}
@@ -283,11 +337,14 @@ def list_channels():
     ]
 
     summary = health_registry.get_summary()
+    epg_stat = get_epg_status()
     return jsonify({
         "channels": filtered[:limit],
         "total": len(filtered),
+        "favorites_count": fav_count,
         "categories": categories_list,
         "qualities": qualities_list,
+        "epg": epg_stat,
         "stats": {
             "raw_total": len(all_channels),
             "hidden_bad": hidden_bad,
@@ -387,7 +444,76 @@ def channel_feedback():
     )
     if not rec:
         return jsonify({"error": "Informe 'id' ou 'url' do canal"}), 400
+    update_channel_meta(
+        url=(payload.get("url") or rec.get("url") or "").strip(),
+        name=(payload.get("name") or rec.get("name") or "").strip(),
+        group=(payload.get("group") or rec.get("group") or "").strip(),
+    )
     return jsonify({"ok": True, "record": rec, **health_registry.get_event_info()}), 200
+
+
+@iptv_bp.route("/favorites", methods=["GET", "DELETE"])
+def iptv_favorites():
+    """List or remove favorite IPTV channels ranked by watch duration."""
+    if request.method == "DELETE":
+        if request.args.get("clear") == "1":
+            clear_favorites()
+            return jsonify({"ok": True, "favorites": []}), 200
+        cid = (request.args.get("cid") or "").strip()
+        removed = remove_favorite_channel(cid)
+        return jsonify({"ok": True, "removed": removed, "favorites": get_favorites_summary()}), 200
+
+    limit = min(50, max(1, int(request.args.get("limit", "25") or 25)))
+    favs = get_favorites_summary(limit=limit)
+    # Enrich missing display names / live EPG from active playlists cleanly
+    if favs:
+        ensure_epg_loaded()
+        all_channels, _ = _collect_all_channels()
+        by_cid = {c["id"]: c for c in all_channels}
+        for fav in favs:
+            ch = by_cid.get(fav["cid"])
+            if ch:
+                if ch.get("name"):
+                    fav["name"] = ch["name"]
+                if ch.get("group"):
+                    fav["group"] = ch["group"]
+                fav["tvgId"] = ch.get("tvgId") or ""
+                fav["streamPath"] = ch.get("streamPath") or ""
+            epg = lookup_now_next(fav.get("tvgId") or "", fav.get("name") or "")
+            fav["nowProgram"] = epg["now"]["title"] if epg.get("now") else ""
+            fav["nowTimeRange"] = epg["now"]["time_range"] if epg.get("now") else ""
+    return jsonify({"favorites": favs, "total": len(favs)}), 200
+
+
+@iptv_bp.route("/epg", methods=["GET"])
+def iptv_epg_lookup():
+    """Return Now/Next EPG info for a specific channel (with Xtream short-EPG fallback)."""
+    url = (request.args.get("url") or "").strip()
+    if not url:
+        b64 = (request.args.get("b64") or "").strip()
+        if b64:
+            try:
+                url = base64.b64decode(b64).decode("utf-8", errors="ignore")
+            except Exception:
+                url = ""
+    tvg_id = (request.args.get("tvg_id") or "").strip()
+    name = (request.args.get("name") or "").strip()
+    res = get_epg_for_channel(url=url, tvg_id=tvg_id, name=name)
+    return jsonify({**res, "status": get_epg_status()}), 200
+
+
+@iptv_bp.route("/epg/refresh", methods=["GET", "POST"])
+def iptv_epg_refresh():
+    """Inspect EPG cache status or trigger background/sync refresh."""
+    if request.method == "GET":
+        ensure_epg_loaded()
+        return jsonify(get_epg_status()), 200
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    if request.args.get("sync") == "1" or payload.get("sync"):
+        st = refresh_epg_sync(force=True)
+        return jsonify({"ok": True, "mode": "sync", **st}), 200
+    started = start_epg_refresh(force=True)
+    return jsonify({"ok": True, "started": started, **get_epg_status()}), 200
 
 
 @iptv_bp.route("/review-slow", methods=["GET", "POST"])

@@ -213,15 +213,16 @@ html, body {
     height: 34px;
     margin: 0 24px 4px 24px;
     overflow: hidden;
+    white-space: nowrap;
 }
 
 .filter-chip {
     display: inline-block;
     height: 28px;
     line-height: 24px;
-    padding: 0 10px;
-    margin-right: 8px;
-    font-size: 13px;
+    padding: 0 8px;
+    margin-right: 6px;
+    font-size: 12px;
     font-weight: bold;
     border-radius: 5px;
     background-color: #161e2e;
@@ -236,6 +237,12 @@ html, body {
     color: #ffffff;
 }
 
+.filter-chip.fav-active {
+    background-color: #1e3a8a;
+    border-color: #93c5fd;
+    color: #fde68a;
+}
+
 .dot {
     display: inline-block;
     width: 8px;
@@ -246,6 +253,7 @@ html, body {
 .dot.red { background-color: #ef4444; }
 .dot.green { background-color: #22c55e; }
 .dot.yellow { background-color: #eab308; }
+.dot.blue { background-color: #3b82f6; }
 
 .filter-stats {
     float: right;
@@ -326,6 +334,38 @@ html, body {
     color: #94a3b8;
     border: 1px solid #475569;
     line-height: 12px;
+}
+
+.badge-fav {
+    position: absolute;
+    left: 4px;
+    top: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: bold;
+    background-color: rgba(120, 53, 15, 0.92);
+    color: #fde68a;
+    border: 1px solid #f59e0b;
+    line-height: 12px;
+}
+
+.badge-epg {
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    bottom: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: bold;
+    background-color: rgba(8, 15, 30, 0.92);
+    color: #7dd3fc;
+    border: 1px solid #0284c7;
+    line-height: 14px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-align: left;
 }
 
 .yt-hist-lbl {
@@ -454,6 +494,15 @@ html, body {
     font-size: 14px;
     color: #34d399;
     font-weight: bold;
+}
+
+.osd-epg {
+    margin-top: 6px;
+    font-size: 13px;
+    font-weight: bold;
+    color: #7dd3fc;
+    white-space: nowrap;
+    overflow: hidden;
 }
 
 .osd-bottom {
