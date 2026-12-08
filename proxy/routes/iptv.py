@@ -27,8 +27,10 @@ from core.epg import (
 from core.iptv_profile import (
     clear_favorites,
     fmt_watch_time,
+    get_category_scores,
     get_favorites_summary,
     get_watch_map,
+    record_category_access,
     remove_favorite_channel,
     update_channel_meta,
 )
@@ -322,13 +324,39 @@ def list_channels():
         health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
         filtered.sort(key=lambda c: (c["priority"], health_rank.get(c["health"], 1)))
 
+    if category_filter and not is_fav_filter and category_filter.lower() != "todas" and not query:
+        record_category_access(category_filter, 1.0)
+
+    cat_scores = get_category_scores()
+    # Keep Premiere pinned near the front + rank other categories by user access, then core live TV over radio/VOD
+    def _cat_sort_key(kv: Tuple[str, int]) -> Tuple[int, float, int, int, str]:
+        cname, ccount = kv
+        low = cname.strip().lower()
+        usage = cat_scores.get(low, 0.0)
+        is_premiere = 1 if "premiere" in low else 0
+        has_usage = 1 if usage > 0 else 0
+        if "radios" in low or "rádios" in low:
+            base_tier = 3
+        elif low in ("filmes", "series", "séries"):
+            base_tier = 2
+        elif is_premiere:
+            base_tier = 0
+        elif any(k in low for k in ("globo", "abertos", "sportv", "espn", "brasileir", "esportes", "discovery", "telecine", "hbo", "record", "sbt", "band", "notic", "disney", "ufc", "nba", "champions", "prime")):
+            base_tier = 1
+        else:
+            base_tier = 2
+        # Order: (usage > 0 or premiere), exact usage/premiere priority, live-TV tier, count desc
+        pinned = 1 if (has_usage or is_premiere) else 0
+        eff_usage = usage + (1000.0 if (is_premiere and usage == 0) else (25.0 if is_premiere else 0.0))
+        return (-pinned, -eff_usage, base_tier, -ccount, low)
+
     limit = min(500, max(1, int(request.args.get("limit", "300") or 300)))
     categories_list: List[Dict[str, Any]] = []
     if fav_count > 0:
         categories_list.append({"name": "Favoritos", "count": fav_count})
     categories_list.extend([
         {"name": k, "count": v}
-        for k, v in sorted(cat_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        for k, v in sorted(cat_counts.items(), key=_cat_sort_key)
     ])
     qual_order = ["4K", "1080p", "720p", "480p", "SD", "Auto"]
     qualities_list = [

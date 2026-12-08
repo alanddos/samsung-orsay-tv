@@ -38,7 +38,7 @@ def fmt_watch_time(watch_sec: float) -> str:
 
 
 def _default_profile() -> Dict[str, Any]:
-    return {"channels": {}, "updated_at": 0}
+    return {"channels": {}, "cat_scores": {}, "updated_at": 0}
 
 
 def _load_profile_locked() -> Dict[str, Any]:
@@ -47,6 +47,8 @@ def _load_profile_locked() -> Dict[str, Any]:
         if pfile.is_file():
             data = json.loads(pfile.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(data, dict) and isinstance(data.get("channels"), dict):
+                if not isinstance(data.get("cat_scores"), dict):
+                    data["cat_scores"] = {}
                 return data
     except Exception:
         pass
@@ -134,8 +136,35 @@ def record_iptv_watch(
         if new_session:
             cur["sessions"] = int(cur.get("sessions") or 0) + 1
         cur["last_watched"] = now_ts
+        if resolved_group and resolved_group.lower() not in ("todas", "favoritos", "iptv"):
+            cscores = data.setdefault("cat_scores", {})
+            gkey = resolved_group.strip().lower()
+            cscores[gkey] = round(float(cscores.get(gkey) or 0.0) + max(0.5, delta / 12.0), 2)
         _trim_channels_locked(channels)
         _save_profile_locked(data)
+
+
+def record_category_access(category_name: str, weight: float = 1.0) -> None:
+    """Increment usage affinity when user browses or selects an IPTV category."""
+    clean = (category_name or "").strip().lower()
+    if not clean or clean in ("todas", "favoritos", "geral"):
+        return
+    with _lock:
+        data = _load_profile_locked()
+        cscores = data.setdefault("cat_scores", {})
+        cscores[clean] = round(float(cscores.get(clean) or 0.0) + float(weight), 2)
+        if len(cscores) > 80:
+            top = dict(sorted(cscores.items(), key=lambda kv: float(kv[1] or 0), reverse=True)[:80])
+            data["cat_scores"] = top
+        _save_profile_locked(data)
+
+
+def get_category_scores() -> Dict[str, float]:
+    """Return {lower_category_name: score} for ordering IPTV category pills."""
+    with _lock:
+        data = _load_profile_locked()
+        raw = data.get("cat_scores") or {}
+        return {str(k).lower(): float(v or 0.0) for k, v in raw.items()}
 
 
 def update_channel_meta(url: str, name: str = "", group: str = "", logo: str = "") -> None:

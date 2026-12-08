@@ -20,8 +20,8 @@
             <div class="brand">MEU<span class="accent">TV</span></div>
             <div class="tabs" id="tabsBar">
                 <span id="tab-0" class="tab tab-0 active" onclick="Main.selectTab(0);">YouTube</span>
-                <span id="tab-1" class="tab tab-1" onclick="Main.selectTab(1);">Musica</span>
-                <span id="tab-2" class="tab tab-2" onclick="Main.selectTab(2);">IPTV</span>
+                <span id="tab-1" class="tab tab-1" onclick="Main.selectTab(1);">Canais IPTV</span>
+                <span id="tab-2" class="tab tab-2" onclick="Main.selectTab(2);">Musica</span>
                 <span id="tab-3" class="tab tab-3" onclick="Main.selectTab(3);">Arquivos PC</span>
             </div>
             <div id="serverBadge" class="server-badge offline">Proxy...</div>
@@ -36,7 +36,7 @@
         </div>
 
         <div class="status-bar">
-            <span id="listTitle" class="list-title">YouTube - Sugestoes</span>
+            <span id="listTitle" class="list-title">Para Voce</span>
             <span id="listStatus" class="list-status">Carregando...</span>
         </div>
 
@@ -47,13 +47,7 @@
 
         <div id="ytHistoryBar" class="iptv-filters" style="display:none;"></div>
 
-        <div id="iptvFilters" class="iptv-filters" style="display:none;">
-            <span id="filterBtn-0" class="filter-chip" onclick="Main.cycleCategory();"><span class="dot red"></span> Cat: Todas</span>
-            <span id="filterBtn-1" class="filter-chip" onclick="Main.cycleQuality();"><span class="dot green"></span> Qual: Todas</span>
-            <span id="filterBtn-2" class="filter-chip" onclick="Main.toggleHideUnstable();"><span class="dot yellow"></span> Lentos: Ver</span>
-            <span id="filterBtn-3" class="filter-chip" onclick="Main.toggleIptvFavorites();"><span class="dot blue"></span> Favoritos</span>
-            <span id="filterStats" class="filter-stats"></span>
-        </div>
+        <div id="iptvFilters" class="iptv-filters" style="display:none;"></div>
 
         <div id="gridViewport" class="grid-viewport">
             <div id="cardsGrid" class="cards-grid"></div>

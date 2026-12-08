@@ -83,11 +83,12 @@ try {
 var Main = {
     view: "browse",           // "browse" | "player"
     focusZone: "tabs",        // "tabs" | "search" | "filters" | "grid"
-    activeTab: 0,             // 0=YouTube, 1=Musica, 2=IPTV, 3=Arquivos PC
+    activeTab: 0,             // 0=YouTube, 1=IPTV, 2=Musica, 3=Arquivos PC
     tabFocusIdx: 0,
     tabQueries: ["", "", "", ""],
     searchFocusIdx: 0,        // 0=input, 1=Apagar, 2=Buscar, 3=Limpar, 4=Atualizar
-    filterFocusIdx: 0,        // 0=Cat, 1=Qual, 2=Ocultar lentos
+    filterFocusIdx: 0,        // Index in iptvCategories pill strip
+    iptvCatScrollStart: 0,
     usbTypedInSearch: false,
     audioPlugin: null,
     swVolume: 1.0,
@@ -782,7 +783,7 @@ var Main = {
         this.usbTypedInSearch = false;
         this.searchFocusIdx = 0;
         this.updateFocusUI();
-        if (hadText && (this.activeTab === 0 || this.activeTab === 2 || this.activeTab === 3)) {
+        if (hadText && (this.activeTab === 0 || this.activeTab === 1 || this.activeTab === 3)) {
             this.reloadCurrentTab();
         }
     },
@@ -934,18 +935,14 @@ var Main = {
         if (tabIdx === 0) {
             var ytQ = (query || "").replace(/^\s+|\s+$/g, "");
             if (!ytQ) {
-                this.setStatusText("YouTube - Para Voce", "Carregando seus canais...");
+                this.setStatusText("Para Voce", "Carregando...");
                 this.xhrTabGet(PROXY_URL + "/api/youtube/feed?limit=18", function(st, txt) {
                     if (self.activeTab !== 0) return;
                     if (st === 200) {
                         try {
                             var data = JSON.parse(txt);
                             var arr = data.items || [];
-                            var mode = data.mode || "default";
-                            var titleLbl = (mode === "personalized")
-                                ? "YouTube - Para Voce (Canais Favoritos)"
-                                : ((mode === "history") ? "YouTube - Suas Buscas" : "YouTube - Sugestoes");
-                            self.setStatusText(titleLbl, null);
+                            self.setStatusText("Para Voce", null);
                             var mapped = self.mapYtArray(arr, false);
                             self.trayFeedItems = self.mapYtArray(arr, true);
                             self.setItems(mapped, "Nenhum video encontrado.");
@@ -956,7 +953,7 @@ var Main = {
                 });
                 return;
             }
-            this.setStatusText("YouTube - " + ytQ, "Buscando...");
+            this.setStatusText("YouTube: " + ytQ, "Buscando...");
             this.xhrTabGet(PROXY_URL + "/api/youtube/search?q=" + encodeURIComponent(ytQ), function(st, txt) {
                 if (self.activeTab !== 0) return;
                 if (st === 200) {
@@ -969,10 +966,64 @@ var Main = {
                 }
             });
         } else if (tabIdx === 1) {
-            var mQ = query || "Top Hits Brasil";
-            this.setStatusText("Musica - " + mQ, "Buscando...");
-            this.xhrTabGet(PROXY_URL + "/api/music/search?q=" + encodeURIComponent(mQ), function(st, txt) {
+            var catName = this.iptvCategories[this.iptvCatIdx] || "Todas";
+            var qualName = this.iptvQualities[this.iptvQualIdx] || "Todas";
+            var filterUrl = PROXY_URL + "/api/iptv/channels?limit=300&q=" + encodeURIComponent(query || "");
+            if (catName !== "Todas") filterUrl += "&cat=" + encodeURIComponent(catName);
+            if (qualName !== "Todas") filterUrl += "&qual=" + encodeURIComponent(qualName);
+            if (this.hideUnstable) filterUrl += "&hide_unstable=1";
+
+            var cleanCatTitle = catName.replace(/\s*-\s*$/, "");
+            var titleIptv = query ? ('IPTV: "' + query + '"') : ("IPTV: " + cleanCatTitle);
+            if (qualName !== "Todas") titleIptv += " (" + qualName + ")";
+            this.setStatusText(titleIptv, "Carregando canais...");
+            this.xhrTabGet(filterUrl, function(st, txt) {
                 if (self.activeTab !== 1) return;
+                if (st === 200) {
+                    try {
+                        var data = JSON.parse(txt);
+                        var cats = ["Todas"];
+                        var rawCats = data.categories || [];
+                        var ci;
+                        for (ci = 0; ci < rawCats.length; ci++) {
+                            cats.push(rawCats[ci].name);
+                        }
+                        self.iptvCategories = cats;
+                        self.iptvFavoritesCount = data.favorites_count || 0;
+                        var selPos = cats.indexOf(catName);
+                        self.iptvCatIdx = (selPos !== -1) ? selPos : 0;
+                        if (self.focusZone !== "filters") {
+                            self.filterFocusIdx = self.iptvCatIdx;
+                        } else if (self.filterFocusIdx >= cats.length) {
+                            self.filterFocusIdx = 0;
+                        }
+
+                        var stats = data.stats || {};
+                        if (stats.iptv_version) {
+                            self.knownIptvVersion = stats.iptv_version;
+                            self.pendingUpdate = false;
+                            var ub = document.getElementById("updateBanner");
+                            if (ub) ub.style.display = "none";
+                        }
+
+                        var mapped = self.mapIptvArray(data.channels || []);
+                        var emptyIptvMsg = query
+                            ? ('Nenhum canal para "' + query + '". Clique em Limpar na barra acima.')
+                            : ((catName === "Favoritos")
+                                ? "Nenhum favorito ainda. Assista um canal para ele aparecer aqui."
+                                : ("Nenhum canal encontrado. Adicione listas em " + PROXY_URL + "/remote"));
+                        self.updateFocusUI();
+                        self.setItems(mapped, emptyIptvMsg);
+                    } catch (e) { self.setItems([], "Erro ao ler canais IPTV."); }
+                } else {
+                    self.setItems([], "Erro HTTP " + st + " ao carregar IPTV.");
+                }
+            });
+        } else if (tabIdx === 2) {
+            var mQ = query || "Top Hits Brasil";
+            this.setStatusText(query ? ("Musica: " + mQ) : "Musica", "Buscando...");
+            this.xhrTabGet(PROXY_URL + "/api/music/search?q=" + encodeURIComponent(mQ), function(st, txt) {
+                if (self.activeTab !== 2) return;
                 if (st === 200) {
                     try {
                         var arr = JSON.parse(txt);
@@ -994,65 +1045,8 @@ var Main = {
                     self.setItems([], "Erro HTTP " + st + " no proxy :7833");
                 }
             });
-        } else if (tabIdx === 2) {
-            var catName = this.iptvCategories[this.iptvCatIdx] || "Todas";
-            var qualName = this.iptvQualities[this.iptvQualIdx] || "Todas";
-            var filterUrl = PROXY_URL + "/api/iptv/channels?limit=300&q=" + encodeURIComponent(query || "");
-            if (catName !== "Todas") filterUrl += "&cat=" + encodeURIComponent(catName);
-            if (qualName !== "Todas") filterUrl += "&qual=" + encodeURIComponent(qualName);
-            if (this.hideUnstable) filterUrl += "&hide_unstable=1";
-
-            var titleIptv = "IPTV - " + catName + " (" + qualName + ")";
-            if (query) titleIptv += ' [Busca: "' + query + '"]';
-            this.setStatusText(titleIptv, "Carregando canais...");
-            this.xhrTabGet(filterUrl, function(st, txt) {
-                if (self.activeTab !== 2) return;
-                if (st === 200) {
-                    try {
-                        var data = JSON.parse(txt);
-                        var cats = ["Todas"];
-                        var rawCats = data.categories || [];
-                        var ci;
-                        for (ci = 0; ci < rawCats.length; ci++) {
-                            cats.push(rawCats[ci].name);
-                        }
-                        self.iptvCategories = cats;
-                        self.iptvFavoritesCount = data.favorites_count || 0;
-                        if (catName === "Favoritos") {
-                            var favPos = self.iptvCategories.indexOf("Favoritos");
-                            self.iptvCatIdx = (favPos !== -1) ? favPos : 0;
-                        } else if (self.iptvCatIdx >= cats.length) {
-                            self.iptvCatIdx = 0;
-                        }
-
-                        var stats = data.stats || {};
-                        if (stats.iptv_version) {
-                            self.knownIptvVersion = stats.iptv_version;
-                            self.pendingUpdate = false;
-                            var ub = document.getElementById("updateBanner");
-                            if (ub) ub.style.display = "none";
-                        }
-                        var fStats = document.getElementById("filterStats");
-                        if (fStats) {
-                            var epgCnt = (data.epg && data.epg.channels_cached) ? data.epg.channels_cached : 0;
-                            var epgStr = epgCnt > 0 ? (" | Guia: " + epgCnt) : "";
-                            fStats.innerHTML = (data.total || 0) + " visiveis | " + (stats.unstable || 0) + " lentos" + epgStr;
-                        }
-
-                        var mapped = self.mapIptvArray(data.channels || []);
-                        var emptyIptvMsg = query
-                            ? ('Nenhum canal para "' + query + '". Clique em Limpar na barra de busca acima.')
-                            : ((catName === "Favoritos")
-                                ? "Nenhum canal favorito ainda. Assista um canal IPTV e ele aparecera aqui por tempo."
-                                : ("Nenhum canal para este filtro. Use VERMELHO/VERDE p/ trocar filtro ou adicione em " + PROXY_URL + "/remote"));
-                        self.setItems(mapped, emptyIptvMsg);
-                    } catch (e) { self.setItems([], "Erro ao ler canais IPTV."); }
-                } else {
-                    self.setItems([], "Erro HTTP " + st + " ao carregar IPTV.");
-                }
-            });
         } else if (tabIdx === 3) {
-            this.setStatusText("Arquivos do PC (Videos / Downloads)", "Listando arquivos...");
+            this.setStatusText("Arquivos PC", "Listando arquivos...");
             this.xhrTabGet(PROXY_URL + "/api/local/list?q=" + encodeURIComponent(query || ""), function(st, txt) {
                 if (self.activeTab !== 3) return;
                 if (st === 200) {
@@ -1082,17 +1076,10 @@ var Main = {
         var mapped = [];
         for (var i = 0; i < list.length; i++) {
             var ch = list[i];
-            var hBadge = "";
-            if (ch.health === "ok") hBadge = "OK";
-            else if (ch.health === "unstable") hBadge = "LENTO";
-            else if (ch.health === "bad") hBadge = "RUIM";
-            var subParts = [ch.group || "IPTV", ch.quality || "Auto"];
-            if (ch.nextProgram) {
-                subParts.push("Prox: " + ch.nextProgram);
-            } else {
-                if (hBadge) subParts.push(hBadge);
-                if (ch.avgKbps && ch.avgKbps > 0) subParts.push(Math.round(ch.avgKbps) + "kbps");
-            }
+            var cleanGroup = (ch.group || "IPTV").replace(/\s*-\s*$/, "");
+            var subTxt = ch.nextProgram
+                ? ("Prox: " + ch.nextProgram)
+                : (ch.health === "unstable" ? (cleanGroup + " • LENTO") : cleanGroup);
             var epgLine = "";
             if (ch.nowProgram) {
                 epgLine = "Agora" + (ch.nowTimeRange ? (" " + ch.nowTimeRange) : "") + ": " + ch.nowProgram;
@@ -1111,7 +1098,7 @@ var Main = {
                 nowTimeRange: ch.nowTimeRange || "",
                 nextProgram: ch.nextProgram || "",
                 epgBadge: epgLine,
-                sub: subParts.join(" • "),
+                sub: subTxt,
                 thumb: ch.logo ? (PROXY_URL + ch.logo) : "",
                 streamUrl: PROXY_URL + ch.streamPath
             });
@@ -1209,35 +1196,11 @@ var Main = {
         var ytBar = document.getElementById("ytHistoryBar");
         var vp = document.getElementById("gridViewport");
         if (fBar && vp) {
-            if (this.activeTab === 2) {
+            if (this.activeTab === 1) {
                 if (ytBar) ytBar.style.display = "none";
                 fBar.style.display = "block";
                 vp.className = "grid-viewport with-filters";
-                var fb0 = document.getElementById("filterBtn-0");
-                var fb1 = document.getElementById("filterBtn-1");
-                var fb2 = document.getElementById("filterBtn-2");
-                var fb3 = document.getElementById("filterBtn-3");
-                var curCatLabel = this.iptvCategories[this.iptvCatIdx] || "Todas";
-                if (fb0) {
-                    fb0.innerHTML = '<span class="dot red"></span> Cat: ' + this.esc(curCatLabel);
-                    fb0.className = (this.focusZone === "filters" && this.filterFocusIdx === 0) ? "filter-chip focused" : "filter-chip";
-                }
-                if (fb1) {
-                    fb1.innerHTML = '<span class="dot green"></span> Qual: ' + this.esc(this.iptvQualities[this.iptvQualIdx] || "Todas");
-                    fb1.className = (this.focusZone === "filters" && this.filterFocusIdx === 1) ? "filter-chip focused" : "filter-chip";
-                }
-                if (fb2) {
-                    fb2.innerHTML = '<span class="dot yellow"></span> Lentos: ' + (this.hideUnstable ? "Ocultos" : "Ver");
-                    fb2.className = (this.focusZone === "filters" && this.filterFocusIdx === 2) ? "filter-chip focused" : "filter-chip";
-                }
-                if (fb3) {
-                    var favTxt = this.iptvFavoritesCount > 0 ? ("Favoritos (" + this.iptvFavoritesCount + ")") : "Favoritos";
-                    fb3.innerHTML = '<span class="dot blue"></span> ' + favTxt;
-                    var favCls = "filter-chip";
-                    if (curCatLabel === "Favoritos") favCls += " fav-active";
-                    if (this.focusZone === "filters" && this.filterFocusIdx === 3) favCls += " focused";
-                    fb3.className = favCls;
-                }
+                this.renderIptvCategoryBar(fBar);
             } else if (this.activeTab === 0 && ytBar) {
                 fBar.style.display = "none";
                 var visHist = this.getVisibleYtHistory();
@@ -1274,23 +1237,120 @@ var Main = {
         }
     },
 
+    formatCatPillLabel: function(name) {
+        var s = String(name || "").replace(/\s*-\s*$/, "").replace(/^\s+|\s+$/g, "");
+        if (s.length > 20) s = s.substring(0, 18) + "..";
+        return s || "Todas";
+    },
+
+    calcCatPillWidth: function(name) {
+        var lbl = this.formatCatPillLabel(name);
+        if (name === "Favoritos" || name.toLowerCase().indexOf("premiere") !== -1) lbl = "* " + lbl;
+        return Math.max(66, (lbl.length * 8) + 32);
+    },
+
+    renderIptvCategoryBar: function(fBar) {
+        var cats = this.iptvCategories || ["Todas"];
+        var total = cats.length;
+        if (total === 0) return;
+
+        if (this.filterFocusIdx < 0) this.filterFocusIdx = 0;
+        if (this.filterFocusIdx >= total) this.filterFocusIdx = total - 1;
+        if (this.iptvCatIdx >= total) this.iptvCatIdx = 0;
+
+        var targetIdx = (this.focusZone === "filters") ? this.filterFocusIdx : this.iptvCatIdx;
+        if (this.iptvCatScrollStart < 0) this.iptvCatScrollStart = 0;
+        if (this.iptvCatScrollStart >= total) this.iptvCatScrollStart = 0;
+        if (targetIdx < this.iptvCatScrollStart) {
+            this.iptvCatScrollStart = targetIdx;
+        }
+
+        var maxStripPx = 846;
+        // Slide window start forward cleanly until focused pill fits inside the 846px line
+        while (this.iptvCatScrollStart < targetIdx) {
+            var used = 0;
+            var fitsTarget = false;
+            for (var k = this.iptvCatScrollStart; k < total; k++) {
+                var w = this.calcCatPillWidth(cats[k]);
+                if (k > this.iptvCatScrollStart && (used + w) > maxStripPx) break;
+                used += w;
+                if (k === targetIdx) {
+                    fitsTarget = true;
+                    break;
+                }
+            }
+            if (fitsTarget) break;
+            this.iptvCatScrollStart++;
+        }
+
+        var visStart = this.iptvCatScrollStart;
+        var visEnd = visStart;
+        var accW = 0;
+        for (var j = visStart; j < total; j++) {
+            var pw = this.calcCatPillWidth(cats[j]);
+            if (j > visStart && (accW + pw) > maxStripPx) break;
+            accW += pw;
+            visEnd = j + 1;
+        }
+
+        var leftCls = (visStart > 0) ? "cat-arrow" : "cat-arrow dim";
+        var rightCls = (visEnd < total) ? "cat-arrow" : "cat-arrow dim";
+        var html = '<span class="' + leftCls + '" onclick="Main.scrollIptvCat(-1);">&#9664;</span>';
+        for (var ci = visStart; ci < visEnd; ci++) {
+            var rawCat = cats[ci];
+            var pCls = "cat-pill";
+            var isFavPin = (rawCat === "Favoritos" || rawCat.toLowerCase().indexOf("premiere") !== -1);
+            if (isFavPin) pCls += " fav-pin";
+            if (ci === this.iptvCatIdx) pCls += " active";
+            if (this.focusZone === "filters" && ci === this.filterFocusIdx) pCls += " focused";
+            var lbl = this.formatCatPillLabel(rawCat);
+            var prefix = isFavPin ? "&#9733; " : "";
+            html += '<span class="' + pCls + '" onclick="Main.selectIptvCategory(' + ci + ');">' + prefix + this.esc(lbl) + '</span>';
+        }
+        html += '<span class="' + rightCls + '" onclick="Main.scrollIptvCat(1);">&#9654;</span>';
+        fBar.innerHTML = html;
+    },
+
+    selectIptvCategory: function(idx) {
+        if (!this.iptvCategories || idx < 0 || idx >= this.iptvCategories.length) return;
+        this.iptvCatIdx = idx;
+        this.filterFocusIdx = idx;
+        this.updateFocusUI();
+        if (this.activeTab === 1) this.reloadCurrentTab();
+    },
+
+    scrollIptvCat: function(dir) {
+        var total = this.iptvCategories ? this.iptvCategories.length : 0;
+        if (total <= 1) return;
+        if (dir < 0) {
+            this.iptvCatScrollStart = Math.max(0, this.iptvCatScrollStart - 3);
+            this.filterFocusIdx = this.iptvCatScrollStart;
+        } else {
+            this.iptvCatScrollStart = Math.min(total - 1, this.iptvCatScrollStart + 3);
+            this.filterFocusIdx = this.iptvCatScrollStart;
+        }
+        this.focusZone = "filters";
+        this.updateFocusUI();
+    },
+
     cycleCategory: function() {
         if (this.iptvCategories.length <= 1) return;
         this.iptvCatIdx = (this.iptvCatIdx + 1) % this.iptvCategories.length;
+        this.filterFocusIdx = this.iptvCatIdx;
         this.updateFocusUI();
-        if (this.activeTab === 2) this.reloadCurrentTab();
+        if (this.activeTab === 1) this.reloadCurrentTab();
     },
 
     cycleQuality: function() {
         this.iptvQualIdx = (this.iptvQualIdx + 1) % this.iptvQualities.length;
         this.updateFocusUI();
-        if (this.activeTab === 2) this.reloadCurrentTab();
+        if (this.activeTab === 1) this.reloadCurrentTab();
     },
 
     toggleHideUnstable: function() {
         this.hideUnstable = !this.hideUnstable;
         this.updateFocusUI();
-        if (this.activeTab === 2) this.reloadCurrentTab();
+        if (this.activeTab === 1) this.reloadCurrentTab();
     },
 
     toggleIptvFavorites: function() {
@@ -1305,16 +1365,17 @@ var Main = {
             }
             this.iptvCatIdx = favIdx;
         }
+        this.filterFocusIdx = this.iptvCatIdx;
         this.updateFocusUI();
-        if (this.activeTab === 2) this.reloadCurrentTab();
+        if (this.activeTab === 1) this.reloadCurrentTab();
     },
 
     applyPendingUpdate: function() {
         this.pendingUpdate = false;
         var ub = document.getElementById("updateBanner");
         if (ub) ub.style.display = "none";
-        if (this.activeTab !== 2) {
-            this.selectTab(2);
+        if (this.activeTab !== 1) {
+            this.selectTab(1);
         } else {
             this.reloadCurrentTab();
         }
@@ -1336,7 +1397,7 @@ var Main = {
             this.sendChannelFeedback("mark_bad", 0);
         }
         this.stopPlayback(true);
-        if (this.activeTab === 2) {
+        if (this.activeTab === 1) {
             this.reloadCurrentTab();
         }
     },
@@ -1985,7 +2046,7 @@ var Main = {
         if (this.castMode) {
             secs.push({ id: "related", label: "Recomendados", kind: "related", query: "" });
             secs.push({ id: "feed", label: "Para Voce", kind: "feed", query: "" });
-            if (this.items && this.items.length > 0 && this.activeTab <= 1) {
+            if (this.items && this.items.length > 0 && (this.activeTab === 0 || this.activeTab === 2)) {
                 secs.push({ id: "results", label: "Busca Atual", kind: "results", query: "" });
             }
             if (this.castQueueItems && this.castQueueItems.length > 1) {
@@ -2055,7 +2116,7 @@ var Main = {
         }
         if (sec.kind === "related") {
             if (this.relatedItems && this.relatedItems.length > 0) return this.relatedItems;
-            return (this.activeTab <= 1 && this.items) ? this.items : [];
+            return ((this.activeTab === 0 || this.activeTab === 2) && this.items) ? this.items : [];
         }
         if (sec.kind === "feed") {
             return this.trayFeedItems || [];
@@ -2870,13 +2931,13 @@ var Main = {
                 this.applyPendingUpdate();
                 return false;
             }
-            if (this.activeTab === 2) {
+            if (this.activeTab === 1) {
                 this.toggleIptvFavorites();
                 return false;
             }
         }
-        if (this.activeTab === 2) {
-            if (isRed) { this.cycleCategory(); return false; }
+        if (this.activeTab === 1) {
+            if (isRed) { this.toggleIptvFavorites(); return false; }
             if (isGreen) { this.cycleQuality(); return false; }
             if (isYellow) { this.toggleHideUnstable(); return false; }
         } else if (isYellow) {
@@ -2893,9 +2954,9 @@ var Main = {
             if (isDown) {
                 this.focusAnchor();
                 this.usbTypedInSearch = false;
-                if (this.activeTab === 2) {
+                if (this.activeTab === 1) {
                     this.focusZone = "filters";
-                    this.filterFocusIdx = 0;
+                    this.filterFocusIdx = this.iptvCatIdx || 0;
                 } else if (this.activeTab === 0 && this.getVisibleYtHistory().length > 0) {
                     this.focusZone = "ytHistory";
                     this.ytHistoryIdx = 0;
@@ -2994,9 +3055,9 @@ var Main = {
                 this.focusZone = "tabs";
                 this.updateFocusUI();
             } else if (isDown) {
-                if (this.activeTab === 2) {
+                if (this.activeTab === 1) {
                     this.focusZone = "filters";
-                    this.filterFocusIdx = 0;
+                    this.filterFocusIdx = this.iptvCatIdx || 0;
                     this.updateFocusUI();
                 } else if (this.activeTab === 0 && this.getVisibleYtHistory().length > 0) {
                     this.focusZone = "ytHistory";
@@ -3039,11 +3100,12 @@ var Main = {
         }
 
         if (this.focusZone === "filters") {
+            var catTotal = (this.iptvCategories && this.iptvCategories.length) ? this.iptvCategories.length : 1;
             if (isLeft) {
-                this.filterFocusIdx = Math.max(0, this.filterFocusIdx - 1);
+                if (this.filterFocusIdx > 0) this.filterFocusIdx--;
                 this.updateFocusUI();
             } else if (isRight) {
-                this.filterFocusIdx = Math.min(3, this.filterFocusIdx + 1);
+                if (this.filterFocusIdx < catTotal - 1) this.filterFocusIdx++;
                 this.updateFocusUI();
             } else if (isUp) {
                 this.focusZone = "search";
@@ -3055,10 +3117,7 @@ var Main = {
                     this.updateFocusUI();
                 }
             } else if (isEnter) {
-                if (this.filterFocusIdx === 0) this.cycleCategory();
-                else if (this.filterFocusIdx === 1) this.cycleQuality();
-                else if (this.filterFocusIdx === 2) this.toggleHideUnstable();
-                else if (this.filterFocusIdx === 3) this.toggleIptvFavorites();
+                this.selectIptvCategory(this.filterFocusIdx);
             }
             return false;
         }
@@ -3073,9 +3132,9 @@ var Main = {
             } else if (isUp) {
                 if (this.cardIdx >= 3) {
                     this.cardIdx -= 3;
-                } else if (this.activeTab === 2) {
+                } else if (this.activeTab === 1) {
                     this.focusZone = "filters";
-                    this.filterFocusIdx = 0;
+                    this.filterFocusIdx = this.iptvCatIdx || 0;
                 } else if (this.activeTab === 0 && this.getVisibleYtHistory().length > 0) {
                     this.focusZone = "ytHistory";
                     this.ytHistoryIdx = 0;
