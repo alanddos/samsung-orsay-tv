@@ -231,8 +231,12 @@ def stop():
     """Stop current streaming playback without clearing the queue."""
     cast_manager.stop_cast()
     try:
-        from routes.stream import stop_all_relays
-        stop_all_relays()
+        from routes.stream import stop_all_relays, stop_idle_relays
+        payload = request.get_json(silent=True) or {}
+        if request.args.get("all") == "1" or payload.get("all"):
+            stop_all_relays()
+        else:
+            stop_idle_relays()
     except Exception:
         pass
     return jsonify({"message": "Cast stopped", "status": "idle"}), 200

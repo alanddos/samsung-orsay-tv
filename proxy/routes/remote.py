@@ -1,7 +1,10 @@
-"""Web Remote Control & Server Admin Page for Phone / PC Browser."""
-from flask import Blueprint, Response
+"""Web Remote Control, Server Admin & TV App Browser Preview."""
+import mimetypes
+from pathlib import Path
+from flask import Blueprint, Response, send_from_directory
 
 remote_bp = Blueprint("remote", __name__)
+APP_DIR = (Path(__file__).resolve().parents[2] / "app").resolve()
 
 REMOTE_HTML = r"""<!DOCTYPE html>
 <html lang="pt-BR">
@@ -50,7 +53,10 @@ REMOTE_HTML = r"""<!DOCTYPE html>
 <body>
   <div class="header">
     <h1>MeuTV Control</h1>
-    <span id="envPill" class="pill">Conectando...</span>
+    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+      <a href="/tv" style="text-decoration:none; padding:5px 11px; border-radius:999px; background:#1d4ed8; color:#fff; font-size:12px; font-weight:700;">Simulador TV (/tv)</a>
+      <span id="envPill" class="pill">Conectando...</span>
+    </div>
   </div>
 
   <div class="tabs">
@@ -640,3 +646,130 @@ setInterval(() => {
 def web_remote():
     """Serve mobile/PC remote control & server admin page."""
     return Response(REMOTE_HTML, mimetype="text/html; charset=utf-8")
+
+
+TV_PREVIEW_HTML = r"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Simulador TV MeuTV (960x540)</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #070b12; color: #e2e8f0; margin: 0; padding: 14px; display: flex; flex-direction: column; align-items: center; }
+  .top { width: 960px; max-width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  .top h1 { margin: 0; font-size: 18px; color: #60a5fa; }
+  .links { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .btn-link { text-decoration: none; padding: 7px 12px; border-radius: 8px; background: #1e293b; color: #e2e8f0; font-size: 13px; font-weight: 600; border: 1px solid #334155; cursor: pointer; }
+  .btn-link.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+  .tv-bezel { background: #000; border: 6px solid #1e293b; border-radius: 10px; box-shadow: 0 18px 40px rgba(0,0,0,0.65); overflow: hidden; max-width: 100%; }
+  iframe { display: block; width: 960px; height: 540px; border: 0; background: #0b0f17; }
+  .remote-dock { width: 960px; max-width: 100%; margin-top: 12px; background: #111827; border: 1px solid #26334d; border-radius: 10px; padding: 12px 14px; box-sizing: border-box; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .pad { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  button { padding: 8px 12px; border-radius: 7px; border: 0; background: #2563eb; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; }
+  button.sec { background: #334155; }
+  button.c-red { background: #dc2626; }
+  button.c-green { background: #059669; }
+  button.c-yellow { background: #d97706; }
+  button.c-blue { background: #2563eb; }
+  .note { font-size: 12px; color: #94a3b8; width: 960px; max-width: 100%; margin-top: 8px; line-height: 1.45; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>Simulador TV Samsung Orsay (960x540)</h1>
+    <div class="links">
+      <button class="btn-link primary" onclick="reloadTv()">Recarregar App (F5)</button>
+      <a class="btn-link" href="/remote">Voltar p/ Controle &amp; Admin (/remote)</a>
+    </div>
+  </div>
+
+  <div class="tv-bezel">
+    <iframe id="tvFrame" src="/tv-app/index.html" tabindex="0"></iframe>
+  </div>
+
+  <div class="remote-dock">
+    <div class="pad">
+      <button class="sec" onclick="sendTvKey(37)">&larr;</button>
+      <button class="sec" onclick="sendTvKey(38)">&uarr;</button>
+      <button class="sec" onclick="sendTvKey(40)">&darr;</button>
+      <button class="sec" onclick="sendTvKey(39)">&rarr;</button>
+      <button onclick="sendTvKey(13)">OK</button>
+      <button class="sec" onclick="sendTvKey(27)">Voltar</button>
+      <button class="sec" onclick="sendTvKey(10252)">Play/Pause</button>
+      <button class="sec" onclick="sendTvKey(68)">CH+</button>
+      <button class="sec" onclick="sendTvKey(65)">CH-</button>
+    </div>
+    <div class="pad">
+      <button class="c-red" onclick="sendTvKey(403)">Vermelho (F1)</button>
+      <button class="c-green" onclick="sendTvKey(404)">Verde (F2)</button>
+      <button class="c-yellow" onclick="sendTvKey(405)">Amarelo (F3)</button>
+      <button class="c-blue" onclick="sendTvKey(406)">Azul (F4)</button>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>Teclado do PC funciona direto na TV:</strong> Setas (&larr;&uarr;&darr;&rarr;), Enter = OK, Esc = Voltar, F1/F2/F3/F4 = Cores, letras/numeros pesquisam direto.
+    <em>Obs:</em> no Chrome o &lt;video&gt; HTML5 nao decodifica MPEG-TS ao vivo (na TV Samsung roda normal), mas toda a interface, busca YouTube, grades, menu e controle funcionam identicos.
+  </div>
+
+<script>
+function sendTvKey(code) {
+  var fr = document.getElementById('tvFrame');
+  if (!fr || !fr.contentWindow) return;
+  try {
+    if (fr.contentWindow.Main && typeof fr.contentWindow.Main.onKeyDown === 'function') {
+      fr.contentWindow.Main.onKeyDown({ keyCode: code });
+    }
+    fr.contentWindow.focus();
+  } catch (e) {}
+}
+function reloadTv() {
+  var fr = document.getElementById('tvFrame');
+  if (fr) {
+    fr.src = '/tv-app/index.html?_t=' + Date.now();
+  }
+}
+window.addEventListener('keydown', function(ev) {
+  var code = ev.keyCode || 0;
+  if ([37, 38, 39, 40, 112, 113, 114, 115].indexOf(code) !== -1) {
+    ev.preventDefault();
+  }
+  sendTvKey(code);
+});
+window.addEventListener('load', function() {
+  var fr = document.getElementById('tvFrame');
+  if (fr) setTimeout(function() { try { fr.contentWindow.focus(); } catch (e) {} }, 300);
+});
+</script>
+</body>
+</html>
+"""
+
+
+@remote_bp.route("/tv", methods=["GET"])
+def tv_preview_page():
+    """Serve browser-based 960x540 simulator framing the actual Samsung TV app."""
+    if not (APP_DIR / "index.html").is_file():
+        return Response("Pasta /app nao encontrada neste ambiente (rode no Zenfone ou monte ./app).", status=404)
+    return Response(TV_PREVIEW_HTML, mimetype="text/html; charset=utf-8")
+
+
+@remote_bp.route("/tv-app/", methods=["GET"])
+@remote_bp.route("/tv-app/<path:asset>", methods=["GET"])
+def tv_app_assets(asset: str = "index.html"):
+    """Serve app/ static assets safely for browser UX testing before TV sync."""
+    if "$MANAGER_WIDGET" in asset:
+        return Response("/* Samsung Orsay SDK stub for browser preview */\n", mimetype="application/javascript")
+    if not APP_DIR.is_dir():
+        return Response("App directory not available", status=404)
+    candidate = (APP_DIR / asset).resolve()
+    try:
+        candidate.relative_to(APP_DIR)
+    except ValueError:
+        return Response("Forbidden", status=403)
+    if not candidate.is_file():
+        return Response("Not found", status=404)
+    mime, _ = mimetypes.guess_type(str(candidate))
+    resp = send_from_directory(str(APP_DIR), asset, mimetype=mime or "application/octet-stream")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp

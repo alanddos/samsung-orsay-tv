@@ -38,6 +38,29 @@ def _is_hls_url(url: str) -> bool:
     return ".m3u8" in lower or "/hls/" in lower or "playlist.m3u" in lower
 
 
+def _relay_account_key(url: str) -> Optional[Tuple[str, str]]:
+    """Identify Xtream (host, username) credential scope; None for open/public streams."""
+    try:
+        pu = urllib.parse.urlsplit((url or "").strip())
+        host = (pu.hostname or pu.netloc or "").lower()
+        parts = [p for p in pu.path.split("/") if p]
+        idx = 1 if parts and parts[0].lower() in ("live", "movie", "series") else 0
+        if (
+            len(parts) == idx + 3
+            and parts[idx]
+            and parts[idx + 1]
+            and re.match(
+                r"^\d+(?:\.(?:ts|m3u8|mp4|mkv))?$" if idx == 1 else r"^\d+(?:\.(?:ts|mp4|mkv))?$",
+                parts[idx + 2],
+                re.I,
+            )
+        ):
+            return (host, parts[idx])
+    except Exception:
+        pass
+    return None
+
+
 def _candidate_upstream_urls(url: str) -> List[str]:
     """For Xtream-style /user/pass/id.ts URLs that close TCP every ~2-3s, try HLS /live/...m3u8 first with raw .ts fallback."""
     cleaned = (url or "").strip()
@@ -499,23 +522,41 @@ class StreamRelay:
 
 
 def stop_all_relays() -> None:
-    """Stop all active IPTV relays immediately (e.g. when TV sends /stop or switches channel)."""
+    """Stop all active IPTV relays immediately."""
     with _relays_lock:
         relays = list(_active_relays.values())
     for r in relays:
         r.force_stop()
 
 
+def stop_idle_relays() -> int:
+    """Stop only relays with zero active subscribers so concurrent LAN viewers are unaffected."""
+    idle: List[StreamRelay] = []
+    with _relays_lock:
+        for url, relay in list(_active_relays.items()):
+            with relay.lock:
+                subs = relay.subscribers
+            if subs <= 0:
+                _active_relays.pop(url, None)
+                idle.append(relay)
+    for r in idle:
+        r.force_stop()
+    return len(idle)
+
+
 def _get_or_create_relay(url: str) -> StreamRelay:
     stale_relays = []
+    new_acct = _relay_account_key(url)
     with _relays_lock:
         relay = _active_relays.get(url)
         if relay is not None and not relay.done:
             return relay
-        # Close any previous channel's upstream relay immediately so 1-connection IPTV servers do not 404/kick
-        for other_url in list(_active_relays.keys()):
-            if other_url != url:
-                stale_relays.append(_active_relays.pop(other_url))
+        # Evict only relays sharing the same credentialed IPTV account so 1-screen servers don't kick,
+        # while allowing different IPTV accounts or public/open streams to run concurrently.
+        if new_acct is not None:
+            for other_url in list(_active_relays.keys()):
+                if other_url != url and _relay_account_key(other_url) == new_acct:
+                    stale_relays.append(_active_relays.pop(other_url))
 
     for stale in stale_relays:
         stale.force_stop()

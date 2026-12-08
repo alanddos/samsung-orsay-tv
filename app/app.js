@@ -4,6 +4,7 @@ var PROXY_URL = "http://192.168.100.73:7833";
 var LOG_URL = "http://192.168.100.73/log";
 var DEFAULT_PROXY_URL = PROXY_URL;
 var DEFAULT_LOG_URL = LOG_URL;
+var IS_WEB_PREVIEW = (typeof window !== "undefined" && window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0);
 
 function readPrefKey(key) {
     try {
@@ -528,6 +529,9 @@ var Main = {
             var cu = String(u || "").replace(/\/+$/, "");
             if (!cu || cu.indexOf("http") !== 0) return;
             if (list.indexOf(cu) === -1) list.push(cu);
+        }
+        if (IS_WEB_PREVIEW && window.location && window.location.host) {
+            addUnique(window.location.protocol + "//" + window.location.host);
         }
         // If widget build default changed, prefer new DEFAULT_PROXY_URL before stale saved IP.
         if (savedDefault && savedDefault === DEFAULT_PROXY_URL) {
@@ -1746,6 +1750,17 @@ var Main = {
         this.videoEl.addEventListener("error", function() {
             var code = self.videoEl.error ? self.videoEl.error.code : "?";
             logToPC("video_err=" + code);
+            if (IS_WEB_PREVIEW) {
+                document.getElementById("osdState").innerHTML = "PREVIEW WEB";
+                self.showLoadingPanel(
+                    document.getElementById("loadBadge").innerHTML,
+                    document.getElementById("osdTitle").innerHTML,
+                    document.getElementById("loadQual").innerHTML,
+                    "SIMULADOR WEB: Chrome nao decodifica MPEG-TS (na TV roda normal) | VOLTAR p/ sair"
+                );
+                self.showOsd();
+                return;
+            }
             document.getElementById("osdState").innerHTML = "ERRO VIDEO (" + code + ")";
             self.showLoadingPanel(
                 document.getElementById("loadBadge").innerHTML,
@@ -1959,10 +1974,10 @@ var Main = {
         var isEnter = (code === KEY_ENTER || code === 13 || code === 29443);
         var isReturn = (code === KEY_RETURN || code === 88 || code === 10009 || (!tvKey && code === 27));
         var isExit = (code === KEY_EXIT || code === 45 || code === 10182);
-        var isRed = (code === KEY_RED || code === 403 || code === 108);
-        var isGreen = (code === KEY_GREEN || code === 404 || code === 20);
-        var isYellow = (code === KEY_YELLOW || code === 405 || code === 21);
-        var isBlue = (code === KEY_BLUE || code === 406 || code === 22);
+        var isRed = (code === KEY_RED || code === 403 || code === 108 || (!tvKey && code === 112));
+        var isGreen = (code === KEY_GREEN || code === 404 || code === 20 || (!tvKey && code === 113));
+        var isYellow = (code === KEY_YELLOW || code === 405 || code === 21 || (!tvKey && code === 114));
+        var isBlue = (code === KEY_BLUE || code === 406 || code === 22 || (!tvKey && code === 115));
         var KEY_CH_UP = (tvKey && tvKey.KEY_CH_UP) ? tvKey.KEY_CH_UP : 68;
         var KEY_CH_DOWN = (tvKey && tvKey.KEY_CH_DOWN) ? tvKey.KEY_CH_DOWN : 65;
         var isChUp = (code === KEY_CH_UP || code === 68 || code === 427);
