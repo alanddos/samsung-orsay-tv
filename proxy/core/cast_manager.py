@@ -282,7 +282,8 @@ class CastManager:
         url: str,
         play_now: bool = False,
         title: Optional[str] = None,
-        media_type: str = 'video'
+        media_type: str = 'video',
+        replace_queue: bool = False,
     ) -> QueueItem:
         """Add a media URL (or YouTube playlist) to the playback queue."""
         worker_task = None
@@ -290,8 +291,8 @@ class CastManager:
         vid, list_id = self._parse_youtube_playlist(url)
 
         with self.lock:
-            if play_now and list_id:
-                # Fresh playlist cast replaces old finished queue so queue order matches playlist cleanly
+            if play_now and (list_id or replace_queue):
+                # Fresh video/playlist cast replaces old queue so single-video clicks don't stack stale items
                 self.stop_active_stream()
                 self.queue.clear()
                 self.queue_index = -1

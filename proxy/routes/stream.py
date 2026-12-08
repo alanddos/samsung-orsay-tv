@@ -579,6 +579,7 @@ def _get_or_create_relay(url: str) -> StreamRelay:
 
 
 @stream_bp.route('/stream.ts')
+@stream_bp.route('/stream.mp4')
 def stream():
     b64_url = request.args.get('b64')
     if not b64_url:
@@ -589,6 +590,7 @@ def stream():
     except Exception:
         return "Invalid Base64", 400
 
+    fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
     relay = _get_or_create_relay(url)
     start_seq = relay.subscribe()
     unsub_done = [False]
@@ -598,9 +600,72 @@ def stream():
             unsub_done[0] = True
             relay.unsubscribe()
 
-    response = Response(relay.iter_chunks(start_seq, on_close=unsub_once), mimetype='video/MP2T')
-    response.call_on_close(unsub_once)
-    response.headers['Content-Disposition'] = 'inline; filename="stream.ts"'
+    if fmt == 'mp4':
+        # Zero-CPU remux from shared MPEG-TS relay to fragmented MP4 for desktop Chrome /tv simulator
+        cmd = [
+            get_ffmpeg_binary(),
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-fflags', '+genpts',
+            '-f', 'mpegts',
+            '-i', 'pipe:0',
+            '-c', 'copy',
+            '-bsf:a', 'aac_adtstoasc',
+            '-f', 'mp4',
+            '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+            'pipe:1',
+        ]
+        popen_kwargs = {'stdin': subprocess.PIPE, 'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL}
+        if os.name != 'nt':
+            popen_kwargs['start_new_session'] = True
+        mp4_proc = subprocess.Popen(cmd, **popen_kwargs)
+        register_stream(mp4_proc)
+        stop_feed = [False]
+
+        def cleanup_mp4():
+            stop_feed[0] = True
+            unregister_stream(mp4_proc)
+            unsub_once()
+
+        def feed_ts():
+            try:
+                for chunk in relay.iter_chunks(start_seq, on_close=unsub_once):
+                    if stop_feed[0] or not mp4_proc.stdin:
+                        break
+                    mp4_proc.stdin.write(chunk)
+                    mp4_proc.stdin.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    if mp4_proc.stdin:
+                        mp4_proc.stdin.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=feed_ts, daemon=True).start()
+
+        def gen_mp4():
+            read_chunk = getattr(mp4_proc.stdout, 'read1', mp4_proc.stdout.read)
+            try:
+                while True:
+                    data = read_chunk(32768)
+                    if not data:
+                        break
+                    yield data
+            except GeneratorExit:
+                pass
+            finally:
+                cleanup_mp4()
+
+        response = Response(gen_mp4(), mimetype='video/mp4')
+        response.call_on_close(cleanup_mp4)
+        response.headers['Content-Disposition'] = 'inline; filename="stream.mp4"'
+    else:
+        response = Response(relay.iter_chunks(start_seq, on_close=unsub_once), mimetype='video/MP2T')
+        response.call_on_close(unsub_once)
+        response.headers['Content-Disposition'] = 'inline; filename="stream.ts"'
+
     response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'

@@ -55,12 +55,14 @@ def cast():
     title = payload.get('title')
     mode = payload.get('mode', '')
     play_now = payload.get('play_now', mode != 'queue')
+    replace_queue = bool(payload.get('replace_queue', False))
 
     item = cast_manager.add_to_queue(
         url,
         play_now=bool(play_now),
         title=title,
-        media_type=media_type
+        media_type=media_type,
+        replace_queue=replace_queue,
     )
     msg = "Extraction started" if play_now else "Added to queue"
     return jsonify({
@@ -243,15 +245,15 @@ def stop():
 
 
 @cast_bp.route('/cast_stream.ts', methods=['GET'])
+@cast_bp.route('/cast_stream.mp4', methods=['GET'])
 def cast_stream():
-    """Remux the extracted stream URL(s) directly into MPEG-TS for the Orsay TV player."""
+    """Remux extracted stream(s) into MPEG-TS (TV) or fragmented MP4 (Web preview), with optional ?start= seek."""
     import time
 
     curr = cast_manager.current_item()
     if not curr:
         return "No stream ready to cast", 400
 
-    # If background extraction is in progress, wait up to 10 seconds instead of immediately failing with 400
     for _ in range(50):
         if cast_manager.status == 'extracting' or (curr and curr.status == 'extracting'):
             time.sleep(0.2)
@@ -264,17 +266,22 @@ def cast_stream():
             return f"Extraction failed: {curr.error}", 500
         return "No stream ready to cast", 400
 
+    fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
+    if fmt not in ('ts', 'mp4'):
+        fmt = 'ts'
+    try:
+        start_sec = max(0.0, float(request.args.get('start') or 0))
+    except (TypeError, ValueError):
+        start_sec = 0.0
+
     media_type = cast_manager.get_media_type()
     has_video = getattr(curr, 'has_video', True)
     video_codec = str(getattr(curr, 'video_codec', '') or '').lower()
     is_h264 = (not video_codec) or ('avc1' in video_codec) or ('h264' in video_codec)
-    print(f"[OrsayCast] Remuxing stream (type={media_type}, has_video={has_video}, vcodec={video_codec}, inputs={len(inputs)})")
+    print(f"[OrsayCast] Remuxing stream (fmt={fmt}, start={start_sec:.1f}s, type={media_type}, vcodec={video_codec}, inputs={len(inputs)})")
 
     user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
-    # Note: Do NOT pass -fflags +nobuffer or -flags low_delay on dual-input DASH streams;
-    # nobuffer causes audio packets to dump seconds ahead of video keyframes, triggering
-    # MEDIA_ERR_SRC_NOT_SUPPORTED (4) on Samsung Orsay Maple2012 <video>.
     ffmpeg_cmd = [
         get_ffmpeg_binary(),
         '-hide_banner',
@@ -284,18 +291,19 @@ def cast_stream():
     ]
 
     def _http_input_opts(inp: str) -> list:
-        return [
+        opts = [
             '-rw_timeout', '15000000',
             '-reconnect', '1',
             '-reconnect_streamed', '1',
             '-reconnect_delay_max', '4',
             '-reconnect_on_http_error', '4xx,5xx',
             '-user_agent', user_agent,
-            '-i', inp,
         ]
+        if start_sec > 0.5:
+            opts.extend(['-ss', f'{start_sec:.2f}'])
+        opts.extend(['-i', inp])
+        return opts
 
-    # Samsung Orsay HTML5 <video> hardware decoder pipeline requires video frames (H.264 Annex-B SPS/PPS)
-    # even when playing audio-only music tracks to initialize surface preroll and clock synchronization.
     if not has_video and len(inputs) == 1:
         ffmpeg_cmd.extend([
             '-re', '-f', 'lavfi', '-i', 'color=c=black:s=640x360:r=5',
@@ -315,7 +323,10 @@ def cast_stream():
         else:
             ffmpeg_cmd.extend(['-map', '0:v:0?', '-map', '0:a?'])
         if is_h264:
-            ffmpeg_cmd.extend(['-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb'])
+            if fmt == 'ts':
+                ffmpeg_cmd.extend(['-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb'])
+            else:
+                ffmpeg_cmd.extend(['-c:v', 'copy'])
         else:
             ffmpeg_cmd.extend([
                 '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
@@ -329,16 +340,29 @@ def cast_stream():
         '-ac', '2',
         '-avoid_negative_ts', 'make_zero',
         '-max_muxing_queue_size', '1024',
-        '-f', 'mpegts',
-        '-flush_packets', '1',
-        '-max_delay', '500000',
-        '-mpegts_flags', '+resend_headers+initial_discontinuity',
-        'pipe:1'
     ])
+    if fmt == 'mp4':
+        ffmpeg_cmd.extend([
+            '-f', 'mp4',
+            '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+            'pipe:1'
+        ])
+        out_mime = 'video/mp4'
+        out_name = 'cast_stream.mp4'
+    else:
+        ffmpeg_cmd.extend([
+            '-f', 'mpegts',
+            '-flush_packets', '1',
+            '-max_delay', '500000',
+            '-mpegts_flags', '+resend_headers+initial_discontinuity',
+            'pipe:1'
+        ])
+        out_mime = 'video/MP2T'
+        out_name = 'cast_stream.ts'
 
     popen_kwargs = {
         'stdout': subprocess.PIPE,
-        'stderr': subprocess.DEVNULL  # Critical: Prevents OOM memory leak from pipe buffers
+        'stderr': subprocess.DEVNULL
     }
     if os.name != 'nt':
         popen_kwargs['start_new_session'] = True
@@ -374,9 +398,9 @@ def cast_stream():
         finally:
             cleanup()
 
-    response = Response(generate(), mimetype='video/MP2T')
+    response = Response(generate(), mimetype=out_mime)
     response.call_on_close(cleanup)
-    response.headers['Content-Disposition'] = 'inline; filename="cast_stream.ts"'
+    response.headers['Content-Disposition'] = f'inline; filename="{out_name}"'
     response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'

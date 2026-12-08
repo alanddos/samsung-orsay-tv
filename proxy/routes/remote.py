@@ -761,8 +761,8 @@ TV_PREVIEW_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="note">
-    <strong>Teclado do PC funciona direto na TV:</strong> Setas (&larr;&uarr;&darr;&rarr;), Enter = OK, Esc = Voltar, F1/F2/F3/F4 = Cores. No player, aperte <strong>&darr; (Baixo)</strong> para abrir a grade de miniaturas + pesquisas recentes.
-    <em>Obs:</em> no Chrome o &lt;video&gt; HTML5 nao decodifica MPEG-TS ao vivo (na TV Samsung roda normal), mas toda a interface, datas do YouTube, grades, pesquisas e controle funcionam identicos.
+    <strong>Teclado do PC funciona direto na TV:</strong> Setas (&larr;&uarr;&darr;&rarr;), Enter = OK, Esc = Voltar, F1/F2/F3/F4 = Cores. No video: <strong>&larr;/&rarr;</strong> volta/avanca 30s, <strong>&darr;</strong> abre miniaturas + pesquisas, <strong>CH+/CH-</strong> proximo/anterior.
+    <em>Obs:</em> no simulador, YouTube e canais H.264 tocam ao vivo via MP4 fragmentado; canais H.265/HEVC rodam apenas na TV Samsung.
   </div>
 
 <script>

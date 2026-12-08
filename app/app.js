@@ -143,6 +143,13 @@ var Main = {
     trayLoading: false,
     evtSource: null,
     relatedItems: [],
+    relatedForKey: "",
+    activeCastItem: null,
+    castHistory: [],
+    castSeekOffset: 0,
+    castDuration: 0,
+    pendingSeekTarget: null,
+    seekDebounceTimer: null,
     castHasNext: false,
     castQueueCount: 0,
     castQueueIndex: -1,
@@ -1108,7 +1115,7 @@ var Main = {
         for (i = 0; i < 4; i++) {
             var tab = document.getElementById("tab-" + i);
             if (!tab) continue;
-            var cls = "tab";
+            var cls = "tab tab-" + i;
             if (i === this.activeTab) cls += " active";
             if (this.focusZone === "tabs" && i === this.tabFocusIdx) cls += " focused";
             tab.className = cls;
@@ -1250,8 +1257,10 @@ var Main = {
         return (m2 && m2[1]) ? m2[1] : "";
     },
 
-    fetchRelatedFor: function(it) {
+    fetchRelatedFor: function(it, targetKey) {
         var self = this;
+        var keyNow = targetKey || ((it.url || "") + "::" + (it.title || ""));
+        this.relatedForKey = keyNow;
         this.relatedItems = [];
         var vid = it.videoId || this.extractVideoId(it.url);
         if (!vid && !it.title) return;
@@ -1264,7 +1273,7 @@ var Main = {
                         var out = [];
                         for (var i = 0; i < arr.length; i++) {
                             var tr = arr[i];
-                            if (!tr.videoId) continue;
+                            if (!tr.videoId || tr.videoId === vid) continue;
                             out.push({
                                 kind: "cast_music",
                                 isRelated: true,
@@ -1289,6 +1298,7 @@ var Main = {
                         for (var i = 0; i < arr.length; i++) {
                             var rv = arr[i];
                             if (!rv.url) continue;
+                            if (vid && rv.videoId === vid) continue;
                             var rPub = rv.published || "";
                             var rDur = rv.duration || "";
                             var rCh = rv.channel || "YouTube";
@@ -1325,10 +1335,13 @@ var Main = {
             });
             return true;
         }
-        if (this.relatedItems && this.relatedItems.length > 0) {
+        var curUrl = this.activeCastItem ? (this.activeCastItem.url || "") : "";
+        while (this.relatedItems && this.relatedItems.length > 0) {
             var nextRec = this.relatedItems.shift();
-            this.playItemObj(nextRec);
-            return true;
+            if (nextRec && nextRec.url && nextRec.url !== curUrl) {
+                this.playItemObj(nextRec);
+                return true;
+            }
         }
         if (this.items && this.items.length > 1) {
             var nextIdx = (this.cardIdx + 1) % this.items.length;
@@ -1363,25 +1376,39 @@ var Main = {
         });
     },
 
-    playItemObj: function(it) {
+    playItemObj: function(it, skipHistoryPush) {
         if (!it) return;
         if (it.kind === "direct_ts") {
             this.castMode = false;
             this.relatedItems = [];
+            this.activeCastItem = null;
             this.openPlayer(it.title, it.sub, it.streamUrl, it);
         } else {
             var mediaType = (it.kind === "cast_music") ? "music" : "video";
+            if (!skipHistoryPush && this.activeCastItem && this.activeCastItem.url && this.activeCastItem.url !== it.url) {
+                this.castHistory.push(this.activeCastItem);
+                if (this.castHistory.length > 15) this.castHistory.shift();
+            }
+            this.activeCastItem = it;
             this.castMode = true;
+            this.castSeekOffset = 0;
+            this.castDuration = 0;
+            this.pendingSeekTarget = null;
             this.currentChannelMeta = null;
             this.showPlayerShell(mediaType.toUpperCase(), it.title, "EXTRAINDO STREAM...", "AUTO");
             this.showLoadingPanel(mediaType.toUpperCase(), it.title, "AUTO", "EXTRAINDO URL DO YOUTUBE...");
-            this.fetchRelatedFor(it);
+            if (this.videoEl) {
+                try { this.videoEl.pause(); this.videoEl.src = ""; this.videoEl.removeAttribute("src"); this.videoEl.load(); } catch (evc) {}
+            }
+            var targetKey = (it.url || "") + "::" + (it.title || "");
+            this.fetchRelatedFor(it, targetKey);
             var self = this;
             this.xhrPost(PROXY_URL + "/cast", {
                 url: it.url,
                 type: mediaType,
                 title: it.title,
-                play_now: true
+                play_now: true,
+                replace_queue: !it.isQueue
             }, function() {
                 self.pollStatusNow();
             });
@@ -1492,8 +1519,12 @@ var Main = {
         this.showLoadingPanel(badge, title, qual, "CONECTANDO AO STREAM...");
         this.isPlaying = true;
         this.isPaused = false;
-        var sep = (streamUrl.indexOf("?") === -1) ? "?_t=" : "&_t=";
-        var fullUrl = streamUrl + sep + (new Date().getTime());
+        var playUrl = streamUrl || "";
+        if (IS_WEB_PREVIEW && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
+            playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=mp4";
+        }
+        var sep = (playUrl.indexOf("?") === -1) ? "?_t=" : "&_t=";
+        var fullUrl = playUrl + sep + (new Date().getTime());
         logToPC("play_url=" + fullUrl);
         if (this.videoEl) {
             try { this.videoEl.pause(); } catch (e0) {}
@@ -1527,12 +1558,22 @@ var Main = {
             clearTimeout(this.liveRetryTimer);
             this.liveRetryTimer = null;
         }
+        if (this.seekDebounceTimer) {
+            clearTimeout(this.seekDebounceTimer);
+            this.seekDebounceTimer = null;
+        }
         this.isPlaying = false;
         this.isPaused = false;
         this.streamEnded = false;
         this.liveRetryCount = 0;
         this.currentStreamUrl = "";
         this.activeCastKey = "";
+        this.relatedForKey = "";
+        this.activeCastItem = null;
+        this.castHistory = [];
+        this.castSeekOffset = 0;
+        this.castDuration = 0;
+        this.pendingSeekTarget = null;
         this.castMode = false;
         this.castHasNext = false;
         this.castQueueCount = 0;
@@ -1578,8 +1619,47 @@ var Main = {
         this.showOsd();
     },
 
+    applyCastSeek: function(targetSec) {
+        if (this.view !== "player" || !this.castMode) return;
+        this.castSeekOffset = Math.max(0, Math.round(targetSec || 0));
+        this.pendingSeekTarget = null;
+        var seekUrl = PROXY_URL + "/cast_stream.ts?start=" + this.castSeekOffset;
+        this.openPlayer(this.currentStreamBadge, this.currentStreamTitle, seekUrl, this.currentChannelMeta, false);
+    },
+
     seekBy: function(deltaSec) {
         if (!this.videoEl) return;
+        if (this.castMode) {
+            var basePos = (this.pendingSeekTarget !== null)
+                ? this.pendingSeekTarget
+                : ((this.castSeekOffset || 0) + (this.videoEl.currentTime || 0));
+            var target = Math.max(0, Math.round(basePos + deltaSec));
+            if (this.castDuration && this.castDuration > 5) {
+                target = Math.min(this.castDuration - 3, target);
+            }
+            this.pendingSeekTarget = target;
+            var dirLbl = (deltaSec >= 0 ? ("AVANCAR +" + deltaSec + "s") : ("VOLTAR " + deltaSec + "s"));
+            var stEl = document.getElementById("osdState");
+            if (stEl) stEl.innerHTML = dirLbl + " (" + this.fmtTime(target) + ")";
+            var tEl = document.getElementById("osdTime");
+            if (tEl && this.castDuration > 0) {
+                tEl.innerHTML = this.fmtTime(target) + " / " + this.fmtTime(this.castDuration);
+            }
+            var pEl = document.getElementById("osdProgress");
+            if (pEl && this.castDuration > 0) {
+                pEl.style.width = Math.min(100, (target / this.castDuration) * 100) + "%";
+            }
+            this.showOsd();
+            if (this.seekDebounceTimer) clearTimeout(this.seekDebounceTimer);
+            var self = this;
+            this.seekDebounceTimer = setTimeout(function() {
+                self.seekDebounceTimer = null;
+                if (self.pendingSeekTarget !== null) {
+                    self.applyCastSeek(self.pendingSeekTarget);
+                }
+            }, 450);
+            return;
+        }
         try {
             var nextT = (this.videoEl.currentTime || 0) + deltaSec;
             if (nextT < 0) nextT = 0;
@@ -1982,9 +2062,17 @@ var Main = {
             });
             return;
         }
-        if (this.castMode && delta > 0 && this.relatedItems && this.relatedItems.length > 0) {
+        if (this.castMode) {
             this.closeSideMenu();
-            this.playNextRecommended();
+            if (delta > 0) {
+                this.playNextRecommended();
+            } else if (this.castHistory && this.castHistory.length > 0) {
+                var prevVid = this.castHistory.pop();
+                this.playItemObj(prevVid, true);
+            } else if (this.items && this.items.length > 1) {
+                var prevIdx = (this.cardIdx - 1 + this.items.length) % this.items.length;
+                this.playCard(prevIdx);
+            }
             return;
         }
         if (!this.items || this.items.length === 0) return;
@@ -1995,8 +2083,13 @@ var Main = {
 
     fmtTime: function(sec) {
         if (isNaN(sec) || sec < 0) return "0:00";
-        var m = Math.floor(sec / 60);
-        var s = Math.floor(sec % 60);
+        var total = Math.floor(sec);
+        var h = Math.floor(total / 3600);
+        var m = Math.floor((total % 3600) / 60);
+        var s = total % 60;
+        if (h > 0) {
+            return h + ":" + (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+        }
         return m + ":" + (s < 10 ? "0" : "") + s;
     },
 
@@ -2047,12 +2140,12 @@ var Main = {
             var code = self.videoEl.error ? self.videoEl.error.code : "?";
             logToPC("video_err=" + code);
             if (IS_WEB_PREVIEW) {
-                document.getElementById("osdState").innerHTML = "PREVIEW WEB";
+                document.getElementById("osdState").innerHTML = "CODEC NAO SUPORTADO NO PC";
                 self.showLoadingPanel(
                     document.getElementById("loadBadge").innerHTML,
                     document.getElementById("osdTitle").innerHTML,
                     document.getElementById("loadQual").innerHTML,
-                    "SIMULADOR WEB: Chrome nao decodifica MPEG-TS (na TV roda normal) | VOLTAR p/ sair"
+                    "SIMULADOR WEB: Chrome nao decodifica este codec (ex: H.265); na TV roda normal | VOLTAR p/ sair"
                 );
                 self.showOsd();
                 return;
@@ -2068,13 +2161,15 @@ var Main = {
             self.showOsd();
         });
         this.videoEl.addEventListener("timeupdate", function() {
-            var cur = self.videoEl.currentTime || 0;
-            var dur = self.videoEl.duration || 0;
-            if (cur > 0.2) {
+            var rawCur = self.videoEl.currentTime || 0;
+            var cur = (self.castMode ? (self.castSeekOffset || 0) : 0) + rawCur;
+            var rawDur = self.videoEl.duration || 0;
+            var dur = (self.castMode && self.castDuration > 0) ? self.castDuration : rawDur;
+            if (rawCur > 0.2) {
                 self.hasStartedPlaying = true;
                 self.hideLoadingPanel();
             }
-            if (cur >= 15 && self.stallCount === 0 && !self.reportedOk && self.currentChannelMeta) {
+            if (rawCur >= 15 && self.stallCount === 0 && !self.reportedOk && self.currentChannelMeta) {
                 self.reportedOk = true;
                 self.liveRetryCount = 0;
                 var kbps = (self.lastProxyStats && self.lastProxyStats.kbps) ? self.lastProxyStats.kbps : 0;
@@ -2182,16 +2277,31 @@ var Main = {
                         if (self.castQueueCount > 1 && self.castQueueCount !== prevQc) {
                             self.fetchCastQueue();
                         }
+                        if (data.duration && data.duration > 0) {
+                            self.castDuration = data.duration;
+                        }
                         var key = (data.original_url || "") + "::" + (data.title || "");
                         if (key && key !== self.activeCastKey) {
                             self.activeCastKey = key;
                             self.castMode = true;
+                            self.castSeekOffset = 0;
+                            self.castDuration = data.duration || 0;
+                            self.pendingSeekTarget = null;
+                            if (!self.activeCastItem || self.activeCastItem.url !== (data.original_url || "")) {
+                                self.activeCastItem = {
+                                    kind: (data.media_type === "music") ? "cast_music" : "cast_video",
+                                    url: data.original_url || "",
+                                    title: data.title || ""
+                                };
+                            }
                             if (self.castQueueCount > 1) self.fetchCastQueue();
-                            self.fetchRelatedFor({
-                                kind: (data.media_type === "music") ? "cast_music" : "cast_video",
-                                url: data.original_url || "",
-                                title: data.title || ""
-                            });
+                            if (self.relatedForKey !== key || !self.relatedItems || self.relatedItems.length === 0) {
+                                self.fetchRelatedFor({
+                                    kind: (data.media_type === "music") ? "cast_music" : "cast_video",
+                                    url: data.original_url || "",
+                                    title: data.title || ""
+                                }, key);
+                            }
                             self.openPlayer((data.media_type || "video").toUpperCase(), data.title || "Cast", PROXY_URL + "/cast_stream.ts", null);
                         }
                     } else if (data.status === "idle" && self.castMode && self.view === "player") {
@@ -2244,7 +2354,7 @@ var Main = {
         var KEY_BLUE = (tvKey && tvKey.KEY_BLUE) ? tvKey.KEY_BLUE : 406;
         var KEY_VOL_UP = (tvKey && tvKey.KEY_VOL_UP) ? tvKey.KEY_VOL_UP : ((tvKey && tvKey.KEY_VOLUP) ? tvKey.KEY_VOLUP : 7);
         var KEY_VOL_DOWN = (tvKey && tvKey.KEY_VOL_DOWN) ? tvKey.KEY_VOL_DOWN : ((tvKey && tvKey.KEY_VOLDOWN) ? tvKey.KEY_VOLDOWN : 11);
-        var KEY_MUTE = (tvKey && tvKey.KEY_MUTE) ? tvKey.KEY_MUTE : 27;
+        var KEY_MUTE = (tvKey && tvKey.KEY_MUTE) ? tvKey.KEY_MUTE : 449;
 
         var isVolUp = (code === KEY_VOL_UP || code === 7 || code === 175 || code === 447);
         var isVolDown = (code === KEY_VOL_DOWN || code === 11 || code === 174 || code === 448);
@@ -2286,11 +2396,11 @@ var Main = {
                 return false;
             }
             if (isChUp) {
-                this.zapRelative(-1);
+                this.zapRelative(1);
                 return false;
             }
             if (isChDown) {
-                this.zapRelative(1);
+                this.zapRelative(-1);
                 return false;
             }
             if (this.sideMenuOpen) {
@@ -2374,11 +2484,11 @@ var Main = {
                 return false;
             }
             if (isLeft || code === 412) {
-                this.seekBy(-10);
+                this.seekBy(-30);
                 return false;
             }
             if (isRight || code === 417) {
-                this.seekBy(10);
+                this.seekBy(30);
                 return false;
             }
             if (isUp || isDown) {
