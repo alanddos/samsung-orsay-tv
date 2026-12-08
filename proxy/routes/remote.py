@@ -89,6 +89,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <button onclick="searchYt()">Buscar</button>
       <button class="sec" onclick="addYtHistoryFromInput()">Salvar Atalho na TV</button>
       <div id="ytHistoryBox" class="meta" style="margin-top:8px;"></div>
+      <div id="ytProfileBox" class="meta" style="margin-top:6px;"></div>
       <div id="ytResults"></div>
     </div>
 
@@ -331,6 +332,41 @@ function delYtHistoryItem(idx) {
   if (!term) return;
   fetch('/api/youtube/history?q=' + encodeURIComponent(term), {method: 'DELETE'})
     .then(() => loadYtHistory());
+}
+
+function loadYtProfile() {
+  fetch('/api/youtube/profile').then(r => r.json()).then(d => {
+    var box = document.getElementById('ytProfileBox');
+    if (!box) return;
+    var chans = (d && d.channels) || [];
+    window._ytFavChans = chans;
+    var hdr = 'Canais Favoritos (Feed da TV): ';
+    if (!chans.length) {
+      box.innerHTML = hdr + '<em>sera aprendido automaticamente conforme assistir videos</em>';
+      return;
+    }
+    var pills = chans.map((c, idx) =>
+      '<span style="display:inline-flex;align-items:center;gap:4px;margin:2px 6px 2px 0;padding:3px 8px;border-radius:999px;background:#172554;border:1px solid #1d4ed8;">' +
+      '<span style="color:#bfdbfe;font-weight:600;">' + esc(c.name) + ' (' + (c.plays || 0) + 'x)</span>' +
+      '<a href="javascript:void(0)" onclick="delYtProfileChan(' + idx + ')" style="color:#f87171;text-decoration:none;font-weight:700;margin-left:3px;" title="Remover canal">&times;</a>' +
+      '</span>'
+    ).join('');
+    box.innerHTML = hdr + pills +
+      ' <button class="sec" style="padding:3px 9px;font-size:11px;margin:2px 0;" onclick="refreshYtFeedNow()">Atualizar Feed</button>';
+  }).catch(() => {});
+}
+
+function delYtProfileChan(idx) {
+  var c = (window._ytFavChans || [])[idx];
+  if (!c) return;
+  fetch('/api/youtube/profile/channel?key=' + encodeURIComponent(c.key || c.name), {method: 'DELETE'})
+    .then(() => loadYtProfile());
+}
+
+function refreshYtFeedNow() {
+  var box = document.getElementById('ytProfileBox');
+  if (box) box.innerHTML = 'Atualizando sugestoes dos canais favoritos...';
+  fetch('/api/youtube/feed/refresh', {method: 'POST'}).then(() => loadYtProfile());
 }
 
 function loadM3uInfo() {
@@ -680,6 +716,7 @@ document.getElementById('chkAutoCleanup').addEventListener('change', function() 
 refreshStatus();
 loadM3uInfo();
 loadYtHistory();
+loadYtProfile();
 refreshSystem();
 setInterval(refreshStatus, 4000);
 setInterval(() => {

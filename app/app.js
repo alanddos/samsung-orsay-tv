@@ -140,6 +140,7 @@ var Main = {
     traySections: [],
     traySectionIdx: 0,
     trayQueryCache: {},
+    trayFeedItems: null,
     trayLoading: false,
     evtSource: null,
     relatedItems: [],
@@ -201,9 +202,7 @@ var Main = {
                 logToPC("meutv_v2_onload proxy=" + PROXY_URL);
                 self.syncYtHistoryFromServer();
                 var tabIdx = self.activeTab;
-                var initQ = (tabIdx === 0)
-                    ? ((self.tabQueries && self.tabQueries[0]) ? self.tabQueries[0] : "podcasts futebol noticias brasil")
-                    : ((self.tabQueries && self.tabQueries[tabIdx]) ? self.tabQueries[tabIdx] : "");
+                var initQ = (self.tabQueries && self.tabQueries[tabIdx]) ? self.tabQueries[tabIdx] : "";
                 self.loadTab(tabIdx, initQ);
                 self.initEventStream();
             } else {
@@ -888,6 +887,35 @@ var Main = {
         if (s && status !== null) s.innerHTML = this.esc(status);
     },
 
+    mapYtArray: function(arr, markRelated) {
+        var mapped = [];
+        if (!arr || !arr.length) return mapped;
+        for (var i = 0; i < arr.length; i++) {
+            var it = arr[i];
+            if (!it || !it.url) continue;
+            var pub = it.published || "";
+            var dur = it.duration || "";
+            var chName = it.channel || "YouTube";
+            var subParts = [chName];
+            if (pub) subParts.push(pub);
+            else if (dur) subParts.push(dur);
+            mapped.push({
+                kind: "cast_video",
+                isRelated: !!markRelated,
+                videoId: it.videoId || "",
+                title: it.title,
+                sub: subParts.join(" • "),
+                channel: chName,
+                duration: dur,
+                published: pub,
+                watched: !!it.watched,
+                thumb: it.thumbnail ? (PROXY_URL + it.thumbnail) : "",
+                url: it.url
+            });
+        }
+        return mapped;
+    },
+
     loadTab: function(tabIdx, query) {
         var self = this;
         var grid = document.getElementById("cardsGrid");
@@ -899,34 +927,37 @@ var Main = {
         this.cardIdx = 0;
 
         if (tabIdx === 0) {
-            var ytQ = query || "podcasts futebol noticias brasil";
+            var ytQ = (query || "").replace(/^\s+|\s+$/g, "");
+            if (!ytQ) {
+                this.setStatusText("YouTube - Para Voce", "Carregando seus canais...");
+                this.xhrTabGet(PROXY_URL + "/api/youtube/feed?limit=18", function(st, txt) {
+                    if (self.activeTab !== 0) return;
+                    if (st === 200) {
+                        try {
+                            var data = JSON.parse(txt);
+                            var arr = data.items || [];
+                            var mode = data.mode || "default";
+                            var titleLbl = (mode === "personalized")
+                                ? "YouTube - Para Voce (Canais Favoritos)"
+                                : ((mode === "history") ? "YouTube - Suas Buscas" : "YouTube - Sugestoes");
+                            self.setStatusText(titleLbl, null);
+                            var mapped = self.mapYtArray(arr, false);
+                            self.trayFeedItems = self.mapYtArray(arr, true);
+                            self.setItems(mapped, "Nenhum video encontrado.");
+                        } catch (e) { self.setItems([], "Erro ao ler recomendacoes."); }
+                    } else {
+                        self.setItems([], "Erro HTTP " + st + " no proxy :7833");
+                    }
+                });
+                return;
+            }
             this.setStatusText("YouTube - " + ytQ, "Buscando...");
             this.xhrTabGet(PROXY_URL + "/api/youtube/search?q=" + encodeURIComponent(ytQ), function(st, txt) {
                 if (self.activeTab !== 0) return;
                 if (st === 200) {
                     try {
                         var arr = JSON.parse(txt);
-                        var mapped = [];
-                        for (var i = 0; i < arr.length; i++) {
-                            var pub = arr[i].published || "";
-                            var dur = arr[i].duration || "";
-                            var chName = arr[i].channel || "YouTube";
-                            var subParts = [chName];
-                            if (pub) subParts.push(pub);
-                            else if (dur) subParts.push(dur);
-                            mapped.push({
-                                kind: "cast_video",
-                                videoId: arr[i].videoId || "",
-                                title: arr[i].title,
-                                sub: subParts.join(" • "),
-                                channel: chName,
-                                duration: dur,
-                                published: pub,
-                                thumb: arr[i].thumbnail ? (PROXY_URL + arr[i].thumbnail) : "",
-                                url: arr[i].url
-                            });
-                        }
-                        self.setItems(mapped, "Nenhum video encontrado.");
+                        self.setItems(self.mapYtArray(arr, false), "Nenhum video encontrado.");
                     } catch (e) { self.setItems([], "Erro ao ler resposta."); }
                 } else {
                     self.setItems([], "Erro HTTP " + st + " no proxy :7833");
@@ -1093,6 +1124,9 @@ var Main = {
             }
             if (it.duration) {
                 mediaHtml += '<span class="badge-dur">' + this.esc(it.duration) + '</span>';
+            }
+            if (it.watched) {
+                mediaHtml += '<span class="badge-watched">VISTO</span>';
             }
             html += '<div id="card-' + i + '" class="card" onclick="Main.playCard(' + i + ');">' +
                 '<div class="card-thumb-box">' + mediaHtml + '</div>' +
@@ -1793,6 +1827,7 @@ var Main = {
         var secs = [];
         if (this.castMode) {
             secs.push({ id: "related", label: "Recomendados", kind: "related", query: "" });
+            secs.push({ id: "feed", label: "Para Voce", kind: "feed", query: "" });
             if (this.items && this.items.length > 0 && this.activeTab <= 1) {
                 secs.push({ id: "results", label: "Busca Atual", kind: "results", query: "" });
             }
@@ -1802,6 +1837,7 @@ var Main = {
         } else {
             var lbl = (this.activeTab === 3) ? "Arquivos PC" : "Canais IPTV";
             secs.push({ id: "current", label: lbl, kind: "current", query: "" });
+            secs.push({ id: "feed", label: "YT Para Voce", kind: "feed", query: "" });
         }
 
         var maxHist = this.castMode ? 5 : 3;
@@ -1849,6 +1885,9 @@ var Main = {
             if (this.relatedItems && this.relatedItems.length > 0) return this.relatedItems;
             return (this.activeTab <= 1 && this.items) ? this.items : [];
         }
+        if (sec.kind === "feed") {
+            return this.trayFeedItems || [];
+        }
         if (sec.kind === "yt_search") {
             return (this.trayQueryCache && this.trayQueryCache[sec.query]) ? this.trayQueryCache[sec.query] : [];
         }
@@ -1868,6 +1907,26 @@ var Main = {
             }
         }
 
+        if (sec.kind === "feed") {
+            if (!this.trayFeedItems) {
+                this.trayLoading = true;
+                if (dropToCards) this.trayFocusArea = "cards";
+                this.renderSideMenu();
+                this.resetSideMenuTimer();
+                this.xhrGet(PROXY_URL + "/api/youtube/feed?limit=16", function(st, txt) {
+                    self.trayLoading = false;
+                    if (st === 200) {
+                        try {
+                            var data = JSON.parse(txt);
+                            self.trayFeedItems = self.mapYtArray(data.items || [], true);
+                        } catch (e) {}
+                    }
+                    if (self.sideMenuOpen) self.renderSideMenu();
+                });
+                return;
+            }
+        }
+
         if (sec.kind === "yt_search") {
             var chosenId = sec.id;
             var qStr = sec.query;
@@ -1883,28 +1942,7 @@ var Main = {
                     if (st === 200) {
                         try {
                             var arr = JSON.parse(txt);
-                            var mapped = [];
-                            for (var i = 0; i < arr.length; i++) {
-                                var pub = arr[i].published || "";
-                                var dur = arr[i].duration || "";
-                                var ch = arr[i].channel || "YouTube";
-                                var subParts = [ch];
-                                if (pub) subParts.push(pub);
-                                else if (dur) subParts.push(dur);
-                                mapped.push({
-                                    kind: "cast_video",
-                                    isRelated: true,
-                                    videoId: arr[i].videoId || "",
-                                    title: arr[i].title,
-                                    channel: ch,
-                                    duration: dur,
-                                    published: pub,
-                                    thumb: arr[i].thumbnail ? (PROXY_URL + arr[i].thumbnail) : "",
-                                    sub: subParts.join(" • "),
-                                    url: arr[i].url
-                                });
-                            }
-                            self.trayQueryCache[qStr] = mapped;
+                            self.trayQueryCache[qStr] = self.mapYtArray(arr, true);
                         } catch (e) {}
                     }
                     if (self.sideMenuOpen) self.renderSideMenu();
@@ -2021,6 +2059,9 @@ var Main = {
             }
             if (it.duration) {
                 thumbHtml += '<span class="badge-dur">' + this.esc(it.duration) + '</span>';
+            }
+            if (it.watched) {
+                thumbHtml += '<span class="badge-watched">VISTO</span>';
             }
             var prefix = isCur ? "&#9654; " : "";
             html += '<div class="' + cls + '" onclick="Main.selectSideItem(' + i + ');">' +

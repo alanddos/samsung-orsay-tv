@@ -673,6 +673,19 @@ class CastManager:
                         self.error_message = None
                         print(f"[OrsayCast] #{item_id} ready ({media_type}): {title} by {artist} (lyrics={bool(lyrics)})")
 
+                if media_type == 'video' and (info.get('id') or artist or info.get('channel_id')):
+                    try:
+                        from core.yt_profile import record_watch
+                        record_watch(
+                            url=url,
+                            video_id=info.get('id') or '',
+                            title=title or '',
+                            channel=info.get('channel') or info.get('uploader') or artist or '',
+                            channel_id=info.get('channel_id') or '',
+                        )
+                    except Exception:
+                        pass
+
         except Exception as e:
             print(f"[OrsayCast] Extraction error for #{item_id} ({url}): {e}")
             with self.lock:

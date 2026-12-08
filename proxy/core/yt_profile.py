@@ -1,0 +1,546 @@
+"""Personalized YouTube Watch Profile & Background Feed Pre-warmer."""
+import base64
+from datetime import datetime, timezone
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+PROXY_DIR = Path(__file__).resolve().parents[1]
+CACHE_ROOT = Path(os.environ.get("CACHE_DIR", str(PROXY_DIR / "cache")))
+PROFILE_FILE = CACHE_ROOT / "yt_profile.json"
+FEED_CACHE_FILE = CACHE_ROOT / "yt_feed_cache.json"
+HISTORY_FILE = CACHE_ROOT / "yt_history.json"
+
+FEED_TTL_SEC = 1200  # 20 minutes
+MAX_WATCHED_VIDS = 80
+MAX_FAVORITE_CHANNELS = 20
+
+_lock = threading.RLock()
+_refresh_lock = threading.Lock()
+_refreshing = False
+_scheduler_started = False
+
+_YT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+}
+
+
+def _to_proxy_logo(url: str) -> str:
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+    return f"/logo?b64={b64}"
+
+
+def extract_video_id(url: str) -> str:
+    m = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", url or "")
+    if m:
+        return m.group(1)
+    m2 = re.search(r"youtu\.be/([A-Za-z0-9_-]{11})", url or "")
+    return m2.group(1) if m2 else ""
+
+
+def _default_profile() -> Dict[str, Any]:
+    return {
+        "channels": {},
+        "watched_vids": [],
+        "updated_at": 0,
+    }
+
+
+def _load_profile_locked() -> Dict[str, Any]:
+    try:
+        if PROFILE_FILE.is_file():
+            data = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("channels", {})
+                data.setdefault("watched_vids", [])
+                data.setdefault("updated_at", 0)
+                return data
+    except Exception:
+        pass
+    return _default_profile()
+
+
+def _save_profile_locked(profile: Dict[str, Any]) -> None:
+    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    profile["updated_at"] = int(time.time())
+    PROFILE_FILE.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _load_search_history() -> List[str]:
+    try:
+        if HISTORY_FILE.is_file():
+            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x).strip() for x in data if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _format_iso_pt(iso_str: str) -> Tuple[str, float]:
+    """Convert YouTube Atom ISO8601 date into crisp Portuguese label + epoch."""
+    if not iso_str:
+        return "", 0.0
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        diff = max(0.0, time.time() - ts)
+        if diff < 3600:
+            mins = max(1, int(diff // 60))
+            return f"há {mins} min", ts
+        if diff < 86400:
+            hrs = int(diff // 3600)
+            return f"há {hrs} h", ts
+        days = int(diff // 86400)
+        if days == 1:
+            return "Ontem", ts
+        if days < 14:
+            return f"há {days} dias", ts
+        return dt.strftime("%d/%m/%Y"), ts
+    except Exception:
+        return "", 0.0
+
+
+def _resolve_channel_id_from_video(video_id: str) -> Tuple[str, str]:
+    """Fetch (channel_id, channel_name) from a watch page if not known yet."""
+    if not video_id or len(video_id) != 11:
+        return "", ""
+    try:
+        req = urllib.request.Request(f"https://www.youtube.com/watch?v={video_id}", headers=_YT_HEADERS)
+        html = urllib.request.urlopen(req, timeout=6.0).read().decode("utf-8", errors="ignore")
+        m_cid = re.search(r'"channelId"\s*:\s*"(UC[A-Za-z0-9_-]{20,})"', html)
+        m_name = re.search(r'"author"\s*:\s*"([^"]+)"', html)
+        cid = m_cid.group(1) if m_cid else ""
+        cname = m_name.group(1) if m_name else ""
+        return cid, cname
+    except Exception:
+        return "", ""
+
+
+def _resolve_channel_id_by_name(channel_name: str) -> str:
+    """Resolve UC... channelId from YouTube search results for a channel name."""
+    if not channel_name:
+        return ""
+    try:
+        q = urllib.parse.quote_plus(channel_name)
+        req = urllib.request.Request(f"https://www.youtube.com/results?search_query={q}", headers=_YT_HEADERS)
+        html = urllib.request.urlopen(req, timeout=6.5).read().decode("utf-8", errors="ignore")
+        m = re.search(r'"browseId"\s*:\s*"(UC[A-Za-z0-9_-]{20,})"', html)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def _fetch_channel_rss(channel_id: str, fallback_name: str = "", limit: int = 5) -> List[Dict[str, Any]]:
+    """Fetch latest uploads of a YouTube channel via official Atom feed (~0.15s)."""
+    if not channel_id or not channel_id.startswith("UC"):
+        return []
+    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    req = urllib.request.Request(url, headers={"User-Agent": _YT_HEADERS["User-Agent"]})
+    xml_bytes = urllib.request.urlopen(req, timeout=6.0).read()
+    root = ET.fromstring(xml_bytes)
+    ns = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+
+    author_name = root.findtext("a:author/a:name", "", ns) or fallback_name or "YouTube"
+    out: List[Dict[str, Any]] = []
+    for entry in root.findall("a:entry", ns)[:limit]:
+        vid = (entry.findtext("yt:videoId", "", ns) or "").strip()
+        title = (entry.findtext("a:title", "", ns) or "").strip()
+        pub_iso = (entry.findtext("a:published", "", ns) or "").strip()
+        if not vid or not title:
+            continue
+        pub_label, pub_ts = _format_iso_pt(pub_iso)
+        thumb = f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg"
+        out.append({
+            "videoId": vid,
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "title": title,
+            "channel": author_name,
+            "channelId": channel_id,
+            "duration": "",
+            "published": pub_label,
+            "sort_ts": pub_ts,
+            "thumbnail": _to_proxy_logo(thumb),
+            "source": "favorite_channel",
+        })
+    return out
+
+
+def _ranked_channels_locked(profile: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any], float]]:
+    now = time.time()
+    ranked: List[Tuple[str, Dict[str, Any], float]] = []
+    for key, rec in (profile.get("channels") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        base_score = float(rec.get("score") or rec.get("plays") or 1.0)
+        age_days = max(0.0, (now - float(rec.get("last_ts") or now)) / 86400.0)
+        # Mild recency boost + decay over weeks
+        eff_score = base_score * (1.0 / (1.0 + age_days * 0.12))
+        ranked.append((key, rec, eff_score))
+    ranked.sort(key=lambda item: item[2], reverse=True)
+    return ranked
+
+
+def get_watched_id_set() -> Set[str]:
+    with _lock:
+        prof = _load_profile_locked()
+        return set(prof.get("watched_vids") or [])
+
+
+def get_profile_summary() -> Dict[str, Any]:
+    with _lock:
+        prof = _load_profile_locked()
+        ranked = _ranked_channels_locked(prof)
+        chans = [
+            {
+                "key": k,
+                "name": rec.get("name") or k,
+                "channel_id": rec.get("channel_id") or "",
+                "plays": int(rec.get("plays") or 0),
+                "score": round(score, 2),
+                "last_ts": int(rec.get("last_ts") or 0),
+            }
+            for k, rec, score in ranked
+        ]
+        feed_info = _read_feed_cache() or {}
+        return {
+            "channels": chans,
+            "watched_count": len(prof.get("watched_vids") or []),
+            "feed_updated_at": int(feed_info.get("updated_at") or 0),
+            "feed_count": len(feed_info.get("items") or []),
+            "feed_mode": feed_info.get("mode") or "default",
+        }
+
+
+def record_watch(
+    url: str = "",
+    video_id: str = "",
+    title: str = "",
+    channel: str = "",
+    channel_id: str = "",
+) -> None:
+    """Record a watched YouTube video and strengthen its channel affinity in background."""
+    vid = (video_id or extract_video_id(url)).strip()
+    ch_name = (channel or "").strip()
+    cid = (channel_id or "").strip()
+    if not vid and not ch_name and not cid:
+        return
+
+    # Skip generic non-YouTube URLs
+    if url and "youtube.com" not in url and "youtu.be" not in url and not vid:
+        return
+
+    with _lock:
+        prof = _load_profile_locked()
+        watched = [v for v in (prof.get("watched_vids") or []) if v != vid]
+        if vid:
+            watched.insert(0, vid)
+        prof["watched_vids"] = watched[:MAX_WATCHED_VIDS]
+
+        key = cid if (cid and cid.startswith("UC")) else (ch_name.lower() if ch_name else "")
+        if key:
+            chans = prof["channels"]
+            # Merge legacy name-key entry into channel_id entry if both exist
+            if cid and ch_name and ch_name.lower() in chans and cid not in chans:
+                old = chans.pop(ch_name.lower())
+                old["channel_id"] = cid
+                chans[cid] = old
+
+            rec = chans.get(key) or {"name": ch_name or key, "channel_id": cid, "plays": 0, "score": 0.0}
+            if ch_name:
+                rec["name"] = ch_name
+            if cid and cid.startswith("UC"):
+                rec["channel_id"] = cid
+            rec["plays"] = int(rec.get("plays") or 0) + 1
+            rec["score"] = min(50.0, float(rec.get("score") or 0.0) + 2.0)
+            rec["last_ts"] = int(time.time())
+            if vid:
+                rec["last_vid"] = vid
+            if title:
+                rec["last_title"] = title
+            chans[key] = rec
+
+            # Trim oldest low-score channels if exceeding MAX_FAVORITE_CHANNELS
+            if len(chans) > MAX_FAVORITE_CHANNELS:
+                ranked = _ranked_channels_locked(prof)
+                keep_keys = {k for k, _, _ in ranked[:MAX_FAVORITE_CHANNELS]}
+                prof["channels"] = {k: v for k, v in chans.items() if k in keep_keys}
+
+        _save_profile_locked(prof)
+
+    # Trigger async feed refresh so Home updates right after watching
+    trigger_async_feed_refresh(force=True)
+
+
+def remove_favorite_channel(key_or_name: str) -> Dict[str, Any]:
+    target = (key_or_name or "").strip().lower()
+    with _lock:
+        prof = _load_profile_locked()
+        chans = prof.get("channels") or {}
+        removed = False
+        for k in list(chans.keys()):
+            rec = chans[k] or {}
+            if k.lower() == target or str(rec.get("name") or "").strip().lower() == target:
+                del chans[k]
+                removed = True
+        if removed:
+            _save_profile_locked(prof)
+    if removed:
+        trigger_async_feed_refresh(force=True)
+    return get_profile_summary()
+
+
+def clear_profile() -> Dict[str, Any]:
+    with _lock:
+        _save_profile_locked(_default_profile())
+    try:
+        FEED_CACHE_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return get_profile_summary()
+
+
+def _read_feed_cache() -> Optional[Dict[str, Any]]:
+    try:
+        if FEED_CACHE_FILE.is_file():
+            data = json.loads(FEED_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _write_feed_cache(payload: Dict[str, Any]) -> None:
+    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    FEED_CACHE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def refresh_feed_sync(
+    search_fn: Callable[[str, int], List[Dict[str, str]]],
+    related_fn: Callable[[str, int], List[Dict[str, str]]],
+    limit: int = 18,
+) -> Dict[str, Any]:
+    """Build personalized YouTube Home feed from favorite channels + similar channel recommendations."""
+    with _refresh_lock:
+        with _lock:
+            prof = _load_profile_locked()
+            ranked = _ranked_channels_locked(prof)
+            watched_list = list(prof.get("watched_vids") or [])
+            watched_set = set(watched_list)
+
+        history = _load_search_history()
+        fav_channels_meta: List[Dict[str, str]] = []
+        channel_buckets: List[List[Dict[str, Any]]] = []
+
+        # 1) Fetch newest uploads for top 4 watched/favorite channels
+        for key, rec, _ in ranked[:4]:
+            cname = rec.get("name") or key
+            cid = rec.get("channel_id") or ""
+            if not cid and rec.get("last_vid"):
+                cid, resolved_name = _resolve_channel_id_from_video(rec["last_vid"])
+                if cid:
+                    cname = resolved_name or cname
+                    with _lock:
+                        p2 = _load_profile_locked()
+                        if key in p2["channels"]:
+                            p2["channels"][key]["channel_id"] = cid
+                            p2["channels"][key]["name"] = cname
+                            _save_profile_locked(p2)
+            if not cid and cname:
+                cid = _resolve_channel_id_by_name(cname)
+
+            fav_channels_meta.append({"name": cname, "channel_id": cid})
+            uploads: List[Dict[str, Any]] = []
+            if cid:
+                try:
+                    uploads = _fetch_channel_rss(cid, fallback_name=cname, limit=6)
+                except Exception:
+                    uploads = []
+            if not uploads and cname:
+                try:
+                    for it in search_fn(cname, 5):
+                        uploads.append({**it, "source": "favorite_channel"})
+                except Exception:
+                    pass
+            if uploads:
+                channel_buckets.append(uploads)
+
+        # 2) Fetch similar channels / related recommendations from recent watched video(s)
+        similar_bucket: List[Dict[str, Any]] = []
+        for rv_vid in watched_list[:2]:
+            try:
+                rels = related_fn(rv_vid, 8)
+                for it in rels:
+                    similar_bucket.append({**it, "source": "similar"})
+            except Exception:
+                pass
+
+        # 3) History fallback bucket if watched profile has few channels
+        history_bucket: List[Dict[str, Any]] = []
+        if len(channel_buckets) < 2 and history:
+            for q in history[:2]:
+                try:
+                    for it in search_fn(q, 6):
+                        history_bucket.append({**it, "source": "history"})
+                except Exception:
+                    pass
+
+        # Interleave: newest unwatched uploads from favorite channels first, then similar channels & history
+        combined: List[Dict[str, Any]] = []
+        seen_vids: Set[str] = set()
+
+        def _append_if_new(item: Dict[str, Any], skip_watched: bool = True) -> None:
+            vid = item.get("videoId") or ""
+            if not vid or vid in seen_vids:
+                return
+            is_w = vid in watched_set
+            if skip_watched and is_w:
+                return
+            seen_vids.add(vid)
+            clean_it = dict(item)
+            clean_it.pop("sort_ts", None)
+            clean_it["watched"] = is_w
+            combined.append(clean_it)
+
+        # Round-robin across favorite channels (unwatched first)
+        max_len = max((len(b) for b in channel_buckets), default=0)
+        for idx in range(max_len):
+            for bucket in channel_buckets:
+                if idx < len(bucket):
+                    _append_if_new(bucket[idx], skip_watched=True)
+
+        # Mix similar channels & history (unwatched)
+        for it in similar_bucket:
+            _append_if_new(it, skip_watched=True)
+        for it in history_bucket:
+            _append_if_new(it, skip_watched=True)
+
+        # If user watched everything recent from favorite channels, backfill watched ones clearly marked
+        if len(combined) < 8:
+            for bucket in channel_buckets:
+                for it in bucket:
+                    _append_if_new(it, skip_watched=False)
+            for it in similar_bucket:
+                _append_if_new(it, skip_watched=False)
+
+        mode = "default"
+        if channel_buckets:
+            mode = "personalized"
+        elif history_bucket:
+            mode = "history"
+        else:
+            try:
+                for it in search_fn("podcasts futebol noticias brasil", limit):
+                    _append_if_new(it, skip_watched=False)
+            except Exception:
+                pass
+
+        payload = {
+            "mode": mode,
+            "favorite_channels": fav_channels_meta,
+            "items": combined[:limit],
+            "updated_at": int(time.time()),
+        }
+        _write_feed_cache(payload)
+        return payload
+
+
+_search_impl: Optional[Callable[[str, int], List[Dict[str, str]]]] = None
+_related_impl: Optional[Callable[[str, int], List[Dict[str, str]]]] = None
+
+
+def configure_feed_providers(
+    search_fn: Callable[[str, int], List[Dict[str, str]]],
+    related_fn: Callable[[str, int], List[Dict[str, str]]],
+) -> None:
+    global _search_impl, _related_impl
+    _search_impl = search_fn
+    _related_impl = related_fn
+
+
+def trigger_async_feed_refresh(force: bool = False) -> None:
+    """Refresh pre-warmed YouTube Home feed in background without blocking callers."""
+    global _refreshing
+    if not _search_impl or not _related_impl:
+        return
+    if not force:
+        cached = _read_feed_cache()
+        if cached and (time.time() - float(cached.get("updated_at") or 0)) < FEED_TTL_SEC:
+            return
+    with _lock:
+        if _refreshing:
+            return
+        _refreshing = True
+
+    def _run() -> None:
+        global _refreshing
+        try:
+            refresh_feed_sync(_search_impl, _related_impl)
+        except Exception as exc:
+            print(f"[YT Profile] Background feed refresh error: {exc}")
+        finally:
+            with _lock:
+                _refreshing = False
+
+    threading.Thread(target=_run, daemon=True, name="YTProfile-Refresh").start()
+
+
+def get_prepared_feed(limit: int = 18) -> Dict[str, Any]:
+    """Return pre-warmed personalized feed immediately if available, else build once."""
+    cached = _read_feed_cache()
+    if cached and cached.get("items"):
+        age = time.time() - float(cached.get("updated_at") or 0)
+        if age >= FEED_TTL_SEC:
+            trigger_async_feed_refresh(force=True)
+        # Re-annotate latest watched status cleanly from profile memory
+        watched_set = get_watched_id_set()
+        items = []
+        for it in cached["items"][:limit]:
+            copy_it = dict(it)
+            copy_it["watched"] = (copy_it.get("videoId") or "") in watched_set
+            items.append(copy_it)
+        return {**cached, "items": items}
+
+    if _search_impl and _related_impl:
+        return refresh_feed_sync(_search_impl, _related_impl, limit=limit)
+    return {"mode": "default", "favorite_channels": [], "items": [], "updated_at": 0}
+
+
+def start_feed_scheduler() -> None:
+    """Start periodic background feed warmer once when profile/history exists."""
+    global _scheduler_started
+    with _lock:
+        if _scheduler_started:
+            return
+        _scheduler_started = True
+
+    def _loop() -> None:
+        time.sleep(15)
+        while True:
+            try:
+                prof = _load_profile_locked()
+                if prof.get("channels") or _load_search_history():
+                    trigger_async_feed_refresh(force=False)
+            except Exception:
+                pass
+            time.sleep(900)
+
+    threading.Thread(target=_loop, daemon=True, name="YTProfile-Scheduler").start()

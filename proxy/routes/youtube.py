@@ -11,6 +11,18 @@ from typing import Any, Dict, List
 from flask import Blueprint, jsonify, request
 
 from core.process import release_os_memory
+from core.yt_profile import (
+    clear_profile,
+    configure_feed_providers,
+    get_prepared_feed,
+    get_profile_summary,
+    get_watched_id_set,
+    record_watch,
+    refresh_feed_sync,
+    remove_favorite_channel,
+    start_feed_scheduler,
+    trigger_async_feed_refresh,
+)
 
 youtube_bp = Blueprint("youtube", __name__, url_prefix="/api/youtube")
 
@@ -159,7 +171,7 @@ def _extract_search_from_html(query: str, limit: int = 12) -> List[Dict[str, str
     items: List[Dict[str, str]] = []
     seen = set()
 
-    def push(vid: str, title: str, channel: str, dur: str, pub: str) -> None:
+    def push(vid: str, title: str, channel: str, dur: str, pub: str, channel_id: str = "") -> None:
         if not vid or len(vid) != 11 or vid in seen or not title:
             return
         seen.add(vid)
@@ -169,6 +181,7 @@ def _extract_search_from_html(query: str, limit: int = 12) -> List[Dict[str, str
             "url": f"https://www.youtube.com/watch?v={vid}",
             "title": title,
             "channel": channel or "YouTube",
+            "channelId": channel_id or "",
             "duration": dur or "",
             "published": _clean_published_text(pub),
             "thumbnail": _to_proxy_logo(thumb),
@@ -182,9 +195,11 @@ def _extract_search_from_html(query: str, limit: int = 12) -> List[Dict[str, str
                 r = obj["videoRenderer"]
                 vid = r.get("videoId") or ""
                 title = "".join(x.get("text", "") for x in r.get("title", {}).get("runs", [])) or r.get("title", {}).get("simpleText", "")
-                ch = "".join(x.get("text", "") for x in r.get("ownerText", {}).get("runs", [])) or "".join(
-                    x.get("text", "") for x in r.get("shortBylineText", {}).get("runs", [])
-                )
+                ch_runs = r.get("ownerText", {}).get("runs", []) or r.get("shortBylineText", {}).get("runs", [])
+                ch = "".join(x.get("text", "") for x in ch_runs)
+                ch_id = ""
+                if ch_runs and isinstance(ch_runs[0], dict):
+                    ch_id = ch_runs[0].get("navigationEndpoint", {}).get("browseEndpoint", {}).get("browseId", "") or ""
                 dur = r.get("lengthText", {}).get("simpleText", "")
                 pub = r.get("publishedTimeText", {}).get("simpleText", "")
                 if not dur:
@@ -195,7 +210,7 @@ def _extract_search_from_html(query: str, limit: int = 12) -> List[Dict[str, str
                             if not pub:
                                 pub = "AO VIVO"
                             break
-                push(vid, title, ch, dur, pub)
+                push(vid, title, ch, dur, pub, ch_id)
                 return
             if "lockupViewModel" in obj:
                 info = _extract_lockup_item(obj["lockupViewModel"])
@@ -257,6 +272,9 @@ def search_youtube():
                     "thumbnail": _to_proxy_logo(raw_thumb),
                 })
 
+        watched_set = get_watched_id_set()
+        for it in results:
+            it["watched"] = (it.get("videoId") or "") in watched_set
         return jsonify(results), 200
     except Exception as exc:
         print(f"[YouTube Search] Error for '{query}': {exc}")
@@ -341,6 +359,9 @@ def youtube_related():
         if not items and title_hint:
             fallback = _extract_search_from_html(title_hint, limit=limit + 2)
             items = [it for it in fallback if it.get("videoId") != vid][:limit]
+        watched_set = get_watched_id_set()
+        for it in items:
+            it["watched"] = (it.get("videoId") or "") in watched_set
         return jsonify(items), 200
     except Exception as exc:
         print(f"[YouTube Related] Error for '{vid}': {exc}")
@@ -391,4 +412,59 @@ def youtube_history():
         low = q.lower()
         next_list = [q] + [x for x in hist if x.lower() != low]
         saved = _save_history(next_list)
+        trigger_async_feed_refresh(force=True)
         return jsonify({"ok": True, "history": saved}), 200
+
+
+@youtube_bp.route("/feed", methods=["GET"])
+def youtube_feed():
+    """Return pre-warmed personalized YouTube Home feed (favorite channels + similar channels)."""
+    try:
+        limit = min(24, max(4, int(request.args.get("limit", "18"))))
+    except ValueError:
+        limit = 18
+    try:
+        feed = get_prepared_feed(limit=limit)
+        return jsonify(feed), 200
+    except Exception as exc:
+        print(f"[YouTube Feed] Error: {exc}")
+        return jsonify({"mode": "default", "favorite_channels": [], "items": [], "error": str(exc)}), 200
+
+
+@youtube_bp.route("/feed/refresh", methods=["POST"])
+def youtube_feed_refresh():
+    """Force immediate rebuild of the personalized YouTube Home feed cache."""
+    try:
+        feed = refresh_feed_sync(_extract_search_from_html, _extract_watch_related, limit=18)
+        return jsonify({"ok": True, **feed}), 200
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@youtube_bp.route("/profile", methods=["GET", "DELETE"])
+def youtube_profile():
+    """Inspect or clear learned favorite channels & watched video history."""
+    if request.method == "DELETE":
+        return jsonify({"ok": True, **clear_profile()}), 200
+    return jsonify(get_profile_summary()), 200
+
+
+@youtube_bp.route("/profile/channel", methods=["POST", "DELETE"])
+def youtube_profile_channel():
+    """Manually add or remove a favorite channel in the TV profile."""
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    if request.method == "DELETE":
+        key = (payload.get("key") or request.args.get("key") or "").strip()
+        if not key:
+            return jsonify({"ok": False, "error": "Informe 'key'"}), 400
+        return jsonify({"ok": True, **remove_favorite_channel(key)}), 200
+
+    name = (payload.get("name") or payload.get("channel") or "").strip()
+    if not name:
+        return jsonify({"ok": False, "error": "Informe o nome do canal"}), 400
+    record_watch(channel=name, channel_id=(payload.get("channel_id") or "").strip())
+    return jsonify({"ok": True, **get_profile_summary()}), 200
+
+
+configure_feed_providers(_extract_search_from_html, _extract_watch_related)
+start_feed_scheduler()
