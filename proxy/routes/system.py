@@ -203,14 +203,16 @@ def _schedule_termux_proxy_restart(auto_cleanup: str) -> Tuple[bool, str]:
     pids = _scan_processes()["proxy"] or [os.getpid()]
     pids_str = " ".join(str(int(p)) for p in pids)
     helper = (
-        f"sleep 0.5; "
+        f"sleep 0.4; "
         f"kill -TERM {pids_str} 2>/dev/null || true; "
-        f"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
+        f"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "
         f"  alive=0; "
         f"  for p in {pids_str}; do kill -0 \"$p\" 2>/dev/null && alive=1; done; "
         f"  [ \"$alive\" -eq 0 ] && break; "
         f"  sleep 0.25; "
         f"done; "
+        f"kill -KILL {pids_str} 2>/dev/null || true; "
+        f"sleep 0.2; "
         f"AUTO_CLEANUP_ENABLED={cleanup_val} exec bash {shlex.quote(str(ctl))} start-proxy"
     )
     env = os.environ.copy()
