@@ -166,7 +166,7 @@ class StreamRelay:
         if stdin_pipe:
             ffmpeg_cmd.extend([
                 '-readrate', '1.0',
-                '-readrate_initial_burst', '3',
+                '-readrate_initial_burst', '8',
                 '-fflags', '+discardcorrupt',
                 '-f', 'mpegts',
                 '-i', 'pipe:0',
@@ -174,8 +174,8 @@ class StreamRelay:
         else:
             ffmpeg_cmd.extend([
                 '-readrate', '1.0',
-                '-readrate_initial_burst', '3',
-                '-rw_timeout', '10000000',
+                '-readrate_initial_burst', '8',
+                '-rw_timeout', '12000000',
             ])
             # Avoid -reconnect_streamed on direct .ts endpoints so bursty servers don't loop 2s forever
             if is_hls:
@@ -235,7 +235,7 @@ class StreamRelay:
         first_poll = True
         err_streak = 0
         cur_base, cur_text = init_base, init_text
-        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=384)
+        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=512)
 
         def _stdin_writer() -> None:
             try:
@@ -286,8 +286,9 @@ class StreamRelay:
                     variant_url = sub_variant
                     continue
 
-                if first_poll and len(segments) > 3:
-                    # Keep 3 ready segments (~20-30s margin) so live edge never starves
+                if first_poll and len(segments) > 4:
+                    # Keep 4 ready segments (~24-32s margin) so heavy/jittery HLS streams do not stall
+                    segments = segments[-4:]
                     segments = segments[-3:]
                 first_poll = False
 
@@ -507,11 +508,11 @@ class StreamRelay:
             self.empty_since = None
             if not self.chunks:
                 return 0
-            # Replay from beginning if stream just started (<8 chunks), else join recent live keyframe window
+            # Replay from beginning if stream just started (<14 chunks), else join recent buffered window
             first_seq = self.chunks[0][0]
-            if self.seq <= 8:
+            if self.seq <= 14:
                 return first_seq
-            return max(first_seq, self.seq - 3)
+            return max(first_seq, self.seq - 10)
 
     def unsubscribe(self) -> None:
         with self.lock:

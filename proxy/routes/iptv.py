@@ -5,6 +5,7 @@ import json
 import os
 import re
 import ssl
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -93,7 +94,7 @@ def _save_sources(sources: List[Dict[str, str]]) -> None:
     SOURCES_FILE.write_text(json.dumps(sources, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def _parse_m3u(text: str, source_name: str, max_items: int = 2000, priority: int = 0) -> List[Dict[str, Any]]:
+def _parse_m3u(text: str, source_name: str, max_items: int = 6000, priority: int = 0) -> List[Dict[str, Any]]:
     """Parse M3U/M3U8 text into enriched channel dicts with category and quality."""
     channels: List[Dict[str, Any]] = []
     pending_name = ""
@@ -194,10 +195,34 @@ def _fetch_and_cache_remote(url: str, source_name: str, max_items: int = 1200) -
     return channels, norm_url
 
 
+_parse_cache_lock = threading.Lock()
+_parsed_file_cache: Dict[str, Tuple[Tuple[int, int, int, str], List[Dict[str, Any]]]] = {}
+
+
+def _is_vod_source(name: str, url: str) -> bool:
+    txt = f"{name} {url}".lower()
+    return any(tok in txt for tok in ("filmes", "series", "séries", "vod"))
+
+
+def _parse_cached_file(path: Path, source_name: str, priority: int, max_items: int = 6000) -> List[Dict[str, Any]]:
+    st = path.stat()
+    sig = (int(st.st_mtime_ns), int(st.st_size), int(priority), source_name)
+    pkey = str(path)
+    with _parse_cache_lock:
+        hit = _parsed_file_cache.get(pkey)
+        if hit and hit[0] == sig:
+            return hit[1]
+    content = path.read_text(encoding="utf-8", errors="ignore")
+    parsed = _parse_m3u(content, source_name, max_items=max_items, priority=priority)
+    with _parse_cache_lock:
+        _parsed_file_cache[pkey] = (sig, parsed)
+    return parsed
+
+
 def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Collect channels across remote user sources and local .m3u playlists."""
+    """Collect channels across remote user sources and local .m3u playlists with RAM mtime cache."""
     PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
-    all_channels: List[Dict[str, Any]] = []
+    raw_items: List[Dict[str, Any]] = []
     errors: List[str] = []
 
     for src in _load_sources():
@@ -207,13 +232,13 @@ def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
             continue
         norm_url = _normalize_playlist_url(raw_url)
         cache_path = _cache_file_for_url(norm_url)
+        src_prio = 2 if _is_vod_source(name, norm_url) else 0
         try:
             if cache_path.is_file() and cache_path.stat().st_size > 20:
-                content = cache_path.read_text(encoding="utf-8", errors="ignore")
-                all_channels.extend(_parse_m3u(content, name, priority=0))
+                raw_items.extend(_parse_cached_file(cache_path, name, priority=src_prio, max_items=6000))
             else:
-                parsed, _ = _fetch_and_cache_remote(norm_url, name)
-                all_channels.extend(parsed)
+                parsed, _ = _fetch_and_cache_remote(norm_url, name, max_items=6000)
+                raw_items.extend(parsed)
         except Exception as exc:
             errors.append(f"{name}: {exc}")
 
@@ -223,13 +248,29 @@ def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
     )
     synced_org = CACHE_DIR / "iptv_org_br.m3u"
     for m3u_file in local_files:
-        prio = 2 if m3u_file.name == "br_gratis.m3u" else 1
+        prio = 1 if m3u_file.name == "br_gratis.m3u" else 0
         src_file = synced_org if (m3u_file.name == "br_gratis.m3u" and synced_org.is_file() and synced_org.stat().st_size > 30) else m3u_file
         try:
-            content = src_file.read_text(encoding="utf-8", errors="ignore")
-            all_channels.extend(_parse_m3u(content, m3u_file.stem, priority=prio))
+            raw_items.extend(_parse_cached_file(src_file, m3u_file.stem, priority=prio, max_items=6000))
         except Exception as exc:
             errors.append(f"{m3u_file.name}: {exc}")
+
+    # Refresh volatile health/metrics on shallow copies in ~2ms without reparsing M3U files
+    all_channels: List[Dict[str, Any]] = []
+    for base_ch in raw_items:
+        ch = dict(base_ch)
+        rec = health_registry.get_record(ch["url"])
+        if rec:
+            ch["health"] = rec.get("status") or ch["health"]
+            ch["avgKbps"] = rec.get("avg_kbps") or 0
+            ch["stalls"] = rec.get("stalls") or 0
+            ch["ttfbMs"] = rec.get("ttfb_ms") or 0
+            probed_h = int(rec.get("height") or 0)
+            if probed_h > 0:
+                qual_label, height = parse_quality_from_name(ch["name"], probed_h)
+                ch["quality"] = qual_label
+                ch["height"] = height
+        all_channels.append(ch)
 
     return all_channels, errors
 

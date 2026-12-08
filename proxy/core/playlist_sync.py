@@ -267,10 +267,15 @@ def _gather_sync_targets(state: Dict[str, Any]) -> List[Dict[str, Any]]:
         org_url = f"https://raw.githubusercontent.com/iptv-org/iptv/master/{org_path}"
         gh = parse_github_repo_info(org_url)
         if gh:
+            dl_url = gh["raw_url"]
+            if org_path == "streams/br.m3u":
+                # Official iptv-org categorized build preserves group-title + tvg-logo while tracking commits on streams/br.m3u
+                dl_url = "https://iptv-org.github.io/iptv/countries/br.m3u"
             targets.append({
                 "key": f"local:{org_path}",
                 "label": f"iptv-org ({Path(org_path).name})",
                 "target_path": cache_dir / "iptv_org_br.m3u",
+                "download_url": dl_url,
                 **gh,
             })
 
@@ -376,15 +381,23 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
                 need_download = True
 
             if need_download:
+                dl_primary = tgt.get("download_url") or tgt["raw_url"]
+                dl_force = bool(force_download or file_missing or (c_status == "ok" and entry["sha"] != prev_sha))
                 r_status, txt, new_raw_etag = _download_raw_if_changed(
-                    tgt["raw_url"],
+                    dl_primary,
                     prev_raw_etag=prev_raw_etag,
-                    force_download=file_missing or (c_status == "ok" and entry["sha"] != prev_sha),
+                    force_download=dl_force,
                 )
+                if r_status == "error" and dl_primary != tgt["raw_url"]:
+                    r_status, txt, new_raw_etag = _download_raw_if_changed(
+                        tgt["raw_url"],
+                        prev_raw_etag=prev_raw_etag,
+                        force_download=dl_force,
+                    )
                 if r_status == "ok":
                     raw_cnt = _count_extinf_channels(txt)
                     if raw_cnt >= 1:
-                        trimmed_txt, kept_cnt = _trim_m3u_entries(txt, max_items=2000)
+                        trimmed_txt, kept_cnt = _trim_m3u_entries(txt, max_items=6000)
                         old_text = ""
                         try:
                             if tpath.is_file():
