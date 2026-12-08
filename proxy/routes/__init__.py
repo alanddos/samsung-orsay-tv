@@ -9,6 +9,7 @@ from .logo import logo_bp
 from .music import music_bp
 from .remote import remote_bp
 from .stream import stream_bp
+from .system import system_bp
 from .youtube import youtube_bp
 
 ALL_BLUEPRINTS = [
@@ -21,6 +22,7 @@ ALL_BLUEPRINTS = [
     iptv_bp,
     local_bp,
     remote_bp,
+    system_bp,
 ]
 
 

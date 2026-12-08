@@ -1,76 +1,230 @@
-"""Web Remote Control Page for Phone / PC Browser."""
+"""Web Remote Control & Server Admin Page for Phone / PC Browser."""
 from flask import Blueprint, Response
 
 remote_bp = Blueprint("remote", __name__)
 
-REMOTE_HTML = """<!DOCTYPE html>
+REMOTE_HTML = r"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Controle MeuTV (Samsung UN40J5200)</title>
+<title>Controle & Servidor - MeuTV</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #0b0f17; color: #e2e8f0; margin: 0; padding: 16px; max-width: 680px; margin-inline: auto; }
-  h1 { font-size: 20px; color: #60a5fa; margin: 0 0 12px; }
+  body { font-family: system-ui, sans-serif; background: #0b0f17; color: #e2e8f0; margin: 0; padding: 16px; max-width: 740px; margin-inline: auto; }
+  .header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  h1 { font-size: 20px; color: #60a5fa; margin: 0; }
+  .pill { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #1e293b; color: #94a3b8; border: 1px solid #334155; }
+  .pill.ok { background: #064e3b; color: #6ee7b7; border-color: #059669; }
+  .pill.warn { background: #451a03; color: #fcd34d; border-color: #d97706; }
+  .pill.off { background: #450a0a; color: #fca5a5; border-color: #dc2626; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tab-btn { flex: 1; padding: 10px 14px; border-radius: 9px; border: 1px solid #26334d; background: #111827; color: #94a3b8; font-size: 14px; font-weight: 700; cursor: pointer; margin: 0; }
+  .tab-btn.active { background: #1d4ed8; color: #fff; border-color: #3b82f6; }
   .card { background: #161e2e; border: 1px solid #26334d; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  .card-title { font-size: 14px; font-weight: 700; color: #cbd5e1; margin-bottom: 10px; }
   label { display: block; font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
-  input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 8px; }
+  input[type=text], input:not([type]), select { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 8px; }
+  input[type=file] { color: #94a3b8; font-size: 13px; margin-bottom: 8px; max-width: 100%; }
   button { padding: 10px 14px; border-radius: 8px; border: 0; background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; margin-right: 6px; margin-bottom: 6px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
   button.sec { background: #334155; }
+  button.green { background: #059669; }
+  button.amber { background: #d97706; }
   button.red { background: #dc2626; }
   .item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #1e293b; }
   .item:last-child { border-bottom: 0; }
-  .meta { font-size: 13px; color: #94a3b8; }
+  .meta { font-size: 13px; color: #94a3b8; line-height: 1.45; }
   #status { font-size: 14px; color: #34d399; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .stat-box { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; }
+  .stat-k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; margin-bottom: 4px; }
+  .stat-v { font-size: 14px; font-weight: 700; color: #f1f5f9; word-break: break-word; }
+  .bar-track { height: 7px; background: #1e293b; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .bar-fill { height: 100%; background: #3b82f6; width: 0%; transition: width 0.25s; }
+  .chk-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #cbd5e1; margin: 8px 0 10px; cursor: pointer; }
+  .chk-row input { width: auto; margin: 0; }
+  .term-out { background: #090d14; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow-y: auto; margin: 8px 0 0; }
+  .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
-  <h1>Controle Web - MeuTV</h1>
-  <div class="card">
-    <div id="status">Carregando status...</div>
-    <div style="margin-top:10px;">
-      <button onclick="api('/playpause')">Play / Pause</button>
-      <button class="sec" onclick="api('/previous')">Anterior</button>
-      <button class="sec" onclick="api('/next')">Proximo</button>
-      <button class="red" onclick="api('/stop')">Parar</button>
+  <div class="header">
+    <h1>MeuTV Control</h1>
+    <span id="envPill" class="pill">Conectando...</span>
+  </div>
+
+  <div class="tabs">
+    <button id="tabBtn-remote" class="tab-btn active" onclick="switchTab('remote')">Controle &amp; IPTV</button>
+    <button id="tabBtn-server" class="tab-btn" onclick="switchTab('server')">Servidor &amp; Logs</button>
+  </div>
+
+  <!-- ABA 1: CONTROLE & IPTV -->
+  <div id="tab-remote">
+    <div class="card">
+      <div id="status">Carregando status...</div>
+      <div style="margin-top:10px;">
+        <button onclick="api('/playpause')">Play / Pause</button>
+        <button class="sec" onclick="api('/previous')">Anterior</button>
+        <button class="sec" onclick="api('/next')">Proximo</button>
+        <button class="red" onclick="api('/stop')">Parar</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <label>Enviar Link direto do YouTube / Video para a TV</label>
+      <input id="castUrl" placeholder="https://www.youtube.com/watch?v=..." />
+      <button onclick="sendCast('video')">Tocar Video na TV</button>
+      <button class="sec" onclick="sendCast('music')">Tocar Musica</button>
+    </div>
+
+    <div class="card">
+      <label>Buscar no YouTube pelo celular/PC e mandar para a TV</label>
+      <input id="ytQuery" placeholder="Ex: Podpah, lo-fi, documentario..." onkeydown="if(event.key==='Enter') searchYt();" />
+      <button onclick="searchYt()">Buscar</button>
+      <div id="ytResults"></div>
+    </div>
+
+    <div class="card">
+      <label>Adicionar Lista IPTV (.m3u / .m3u8 por URL)</label>
+      <input id="m3uName" placeholder="Nome da lista (ex: Canais)" value="Minha Lista" />
+      <input id="m3uUrl" placeholder="https://.../lista.m3u" />
+      <button onclick="addM3u()">Salvar Lista IPTV</button>
+      <button class="red" onclick="clearM3u()">Limpar Listas</button>
+
+      <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
+        <label>Ou enviar arquivo .m3u / .m3u8 direto do PC/Celular (sem scp)</label>
+        <div class="toolbar">
+          <input id="m3uFile" type="file" accept=".m3u,.m3u8,.txt" style="margin:0;" />
+          <button class="sec" onclick="uploadM3uFile()">Enviar Arquivo .m3u</button>
+        </div>
+      </div>
+
+      <div id="m3uMsg" class="meta" style="margin-top:6px;"></div>
+      <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
+        <div class="meta" id="healthSummary" style="margin-bottom:8px;">Qualificacao de canais: carregando...</div>
+        <button class="sec" onclick="runCleanup('scan')">Limpar Canais Offline</button>
+        <button class="sec" onclick="runCleanup('scan_res')">Testar + Medir Qualidade</button>
+        <button onclick="runReviewSlow('slow_and_bad')">Revisar Conexoes Lentas</button>
+        <button class="sec" onclick="runReviewSlow('all')">Medir Velocidade (Todos)</button>
+        <button class="sec" onclick="runCleanup('reset')">Resetar Qualificacoes</button>
+        <div id="cleanupStatus" class="meta" style="margin-top:4px;"></div>
+        <div id="reviewSlowStatus" class="meta" style="margin-top:4px;"></div>
+      </div>
+      <div id="m3uSources" style="margin-top:8px;"></div>
     </div>
   </div>
 
-  <div class="card">
-    <label>Enviar Link direto do YouTube / Video para a TV</label>
-    <input id="castUrl" placeholder="https://www.youtube.com/watch?v=..." />
-    <button onclick="sendCast('video')">Tocar Video na TV</button>
-    <button class="sec" onclick="sendCast('music')">Tocar Musica</button>
-  </div>
+  <!-- ABA 2: SERVIDOR & LOGS -->
+  <div id="tab-server" style="display:none;">
+    <div class="card">
+      <div class="header" style="margin-bottom:10px;">
+        <div class="card-title" style="margin:0;">Status do Servidor</div>
+        <button class="sec" style="margin:0; padding:6px 12px; font-size:12px;" onclick="refreshSystem()">Atualizar</button>
+      </div>
 
-  <div class="card">
-    <label>Buscar no YouTube pelo celular/PC e mandar para a TV</label>
-    <input id="ytQuery" placeholder="Ex: Podpah, lo-fi, documentario..." onkeydown="if(event.key==='Enter') searchYt();" />
-    <button onclick="searchYt()">Buscar</button>
-    <div id="ytResults"></div>
-  </div>
-
-  <div class="card">
-    <label>Adicionar Lista IPTV (.m3u / .m3u8)</label>
-    <input id="m3uName" placeholder="Nome da lista (ex: Canais)" value="Minha Lista" />
-    <input id="m3uUrl" placeholder="https://.../lista.m3u" />
-    <button onclick="addM3u()">Salvar Lista IPTV</button>
-    <button class="red" onclick="clearM3u()">Limpar Listas</button>
-    <div id="m3uMsg" class="meta" style="margin-top:6px;"></div>
-    <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
-      <div class="meta" id="healthSummary" style="margin-bottom:8px;">Qualificacao de canais: carregando...</div>
-      <button class="sec" onclick="runCleanup('scan')">Limpar Canais Offline</button>
-      <button class="sec" onclick="runCleanup('scan_res')">Testar + Medir Qualidade</button>
-      <button onclick="runReviewSlow('slow_and_bad')">Revisar Conexoes Lentas</button>
-      <button class="sec" onclick="runReviewSlow('all')">Medir Velocidade (Todos)</button>
-      <button class="sec" onclick="runCleanup('reset')">Resetar Qualificacoes</button>
-      <div id="cleanupStatus" class="meta" style="margin-top:4px;"></div>
-      <div id="reviewSlowStatus" class="meta" style="margin-top:4px;"></div>
+      <div class="grid-2">
+        <div class="stat-box">
+          <div class="stat-k">Ambiente &amp; Endereco</div>
+          <div class="stat-v" id="sysEnv">--</div>
+          <div class="meta" id="sysUptime">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Codigo (Git)</div>
+          <div class="stat-v" id="sysGit">--</div>
+          <div class="meta" id="sysGitSubject">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Memoria RAM</div>
+          <div class="stat-v" id="sysRam">--</div>
+          <div class="bar-track"><div id="sysRamBar" class="bar-fill"></div></div>
+          <div class="meta" id="sysDisk" style="margin-top:4px;">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Servicos</div>
+          <div class="meta" id="sysServices" style="color:#e2e8f0;">Carregando...</div>
+        </div>
+      </div>
     </div>
-    <div id="m3uSources" style="margin-top:8px;"></div>
+
+    <div class="card">
+      <div class="card-title">Manutencao &amp; Controle (1 clique)</div>
+      <label class="chk-row">
+        <input id="chkAutoCleanup" type="checkbox" checked />
+        <span>Ativar limpeza automatica de canais ao reiniciar proxy</span>
+      </label>
+      <div>
+        <button class="sec" id="btnGitCheck" onclick="sysAction('git_check')">Verificar Atualizacoes</button>
+        <button id="btnGitUpdate" onclick="sysAction('git_update_restart')">Atualizar (Git) &amp; Reiniciar Proxy</button>
+        <button class="sec" id="btnRestartProxy" onclick="sysAction('restart_proxy')">Reiniciar Proxy</button>
+        <button class="green" id="btnReviewerToggle" onclick="toggleReviewer()">Ligar Slow Reviewer</button>
+        <button class="sec" id="btnStartSsh" onclick="sysAction('start_ssh')">Garantir SSH (8022)</button>
+      </div>
+      <div id="sysActionMsg" class="meta" style="margin-top:6px;"></div>
+      <pre id="sysActionOut" class="term-out" style="display:none;"></pre>
+    </div>
+
+    <div class="card">
+      <div class="header" style="margin-bottom:8px;">
+        <div class="card-title" style="margin:0;">Logs ao Vivo</div>
+        <span class="meta" id="logPathLabel">--</span>
+      </div>
+      <div class="toolbar">
+        <button id="logBtn-proxy" onclick="selectLogKind('proxy')">Proxy</button>
+        <button id="logBtn-reviewer" class="sec" onclick="selectLogKind('reviewer')">Slow Reviewer</button>
+        <button id="logBtn-tv" class="sec" onclick="selectLogKind('tv')">Logs da TV</button>
+        <select id="logLinesSel" onchange="fetchLogs()" style="width:auto; margin:0 0 6px; padding:8px 10px; font-size:13px;">
+          <option value="80">80 linhas</option>
+          <option value="200" selected>200 linhas</option>
+          <option value="400">400 linhas</option>
+        </select>
+        <button class="sec" onclick="fetchLogs()">Ler Agora</button>
+      </div>
+      <label class="chk-row" style="margin-top:2px;">
+        <input id="chkLogAuto" type="checkbox" checked />
+        <span>Auto-atualizar logs a cada 3s</span>
+      </label>
+      <pre id="logViewer" class="term-out" style="max-height:360px;">Selecione uma aba de log...</pre>
+    </div>
   </div>
 
 <script>
+var _activeTab = 'remote';
+var _logKind = 'proxy';
+var _sysSnapshot = null;
+var _reconnecting = false;
+
+function esc(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtUptime(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  var d = Math.floor(sec / 86400);
+  var h = Math.floor((sec % 86400) / 3600);
+  var m = Math.floor((sec % 3600) / 60);
+  var s = sec % 60;
+  if (d > 0) return d + 'd ' + h + 'h ' + m + 'm';
+  if (h > 0) return h + 'h ' + m + 'm';
+  if (m > 0) return m + 'm ' + s + 's';
+  return s + 's';
+}
+
+function switchTab(name) {
+  _activeTab = name;
+  document.getElementById('tab-remote').style.display = (name === 'remote') ? 'block' : 'none';
+  document.getElementById('tab-server').style.display = (name === 'server') ? 'block' : 'none';
+  document.getElementById('tabBtn-remote').className = 'tab-btn' + (name === 'remote' ? ' active' : '');
+  document.getElementById('tabBtn-server').className = 'tab-btn' + (name === 'server' ? ' active' : '');
+  if (name === 'server') {
+    refreshSystem();
+    fetchLogs();
+  }
+}
+
 function api(path, method, body) {
   return fetch(path, {
     method: method || 'POST',
@@ -78,6 +232,7 @@ function api(path, method, body) {
     body: body ? JSON.stringify(body) : undefined
   }).then(r => r.json()).then(d => { refreshStatus(); return d; });
 }
+
 function refreshStatus() {
   fetch('/status').then(r => r.json()).then(s => {
     var qInfo = (s.queue_count && s.queue_count > 1) ? (' [' + ((s.queue_index || 0) + 1) + '/' + s.queue_count + ']') : '';
@@ -89,16 +244,19 @@ function refreshStatus() {
     document.getElementById('status').textContent = txt;
   }).catch(() => {});
 }
+
 function sendCast(type) {
   var u = document.getElementById('castUrl').value.trim();
   if (!u) return;
   api('/cast', 'POST', {url: u, type: type, play_now: true});
 }
+
 function playYt(idx) {
   var v = (window._ytItems || [])[idx];
   if (!v) return;
   api('/cast', 'POST', {url: v.url, type: 'video', title: v.title, play_now: true});
 }
+
 function searchYt() {
   var q = document.getElementById('ytQuery').value.trim();
   if (!q) return;
@@ -110,12 +268,13 @@ function searchYt() {
     }
     window._ytItems = list;
     document.getElementById('ytResults').innerHTML = list.map((v, idx) =>
-      '<div class="item"><div><div>' + v.title.replace(/</g,'&lt;') + '</div><div class="meta">' +
-      (v.channel || '') + (v.duration ? ' • ' + v.duration : '') +
+      '<div class="item"><div><div>' + esc(v.title) + '</div><div class="meta">' +
+      esc(v.channel || '') + (v.duration ? ' • ' + esc(v.duration) : '') +
       '</div></div><button onclick="playYt(' + idx + ')">Tocar</button></div>'
     ).join('');
   });
 }
+
 function loadM3uInfo() {
   fetch('/api/iptv/channels?limit=1').then(r => r.json()).then(d => {
     var box = document.getElementById('m3uSources');
@@ -123,11 +282,11 @@ function loadM3uInfo() {
     var stats = d.stats || {};
     var html = '<div class="meta">Canais visiveis: <strong>' + (d.total || 0) + '</strong> | Lentos: <strong>' + (stats.unstable || 0) + '</strong> | Ruins ocultos: <strong>' + (stats.hidden_bad || 0) + '</strong></div>';
     if (d.errors && d.errors.length) {
-      html += '<div class="meta" style="color:#f87171;">Avisos: ' + d.errors.join(' | ').replace(/</g,'&lt;') + '</div>';
+      html += '<div class="meta" style="color:#f87171;">Avisos: ' + esc(d.errors.join(' | ')) + '</div>';
     }
     html += srcs.map((s, i) =>
-      '<div class="item"><div><div>' + (s.name || 'Lista').replace(/</g,'&lt;') +
-      '</div><div class="meta" style="word-break:break-all;">' + (s.url || '').replace(/</g,'&lt;') +
+      '<div class="item"><div><div>' + esc(s.name || 'Lista') +
+      '</div><div class="meta" style="word-break:break-all;">' + esc(s.url || '') +
       '</div></div><button class="red" onclick="removeM3u(' + i + ')">Remover</button></div>'
     ).join('');
     window._m3uSources = srcs;
@@ -135,6 +294,7 @@ function loadM3uInfo() {
   }).catch(() => {});
   refreshCleanup();
 }
+
 function refreshCleanup() {
   fetch('/api/iptv/cleanup').then(r => r.json()).then(c => {
     document.getElementById('healthSummary').textContent =
@@ -152,6 +312,7 @@ function refreshCleanup() {
   }).catch(() => {});
   refreshReviewSlow();
 }
+
 function refreshReviewSlow() {
   fetch('/api/iptv/review-slow').then(r => r.json()).then(d => {
     var rv = (d && d.reviewer) || {};
@@ -170,6 +331,7 @@ function refreshReviewSlow() {
     }
   }).catch(() => {});
 }
+
 function runReviewSlow(scope) {
   var el = document.getElementById('reviewSlowStatus');
   if (el) { el.style.color = '#38bdf8'; el.textContent = 'Disparando revisao de conexoes lentas...'; }
@@ -182,6 +344,7 @@ function runReviewSlow(scope) {
     setTimeout(loadM3uInfo, 3000);
   });
 }
+
 function runCleanup(mode) {
   fetch('/api/iptv/cleanup', {
     method: 'POST',
@@ -192,6 +355,7 @@ function runCleanup(mode) {
     setTimeout(loadM3uInfo, 1200);
   });
 }
+
 function addM3u() {
   var name = document.getElementById('m3uName').value.trim();
   var url = document.getElementById('m3uUrl').value.trim();
@@ -218,6 +382,45 @@ function addM3u() {
     msg.textContent = 'Erro de rede: ' + e;
   });
 }
+
+function uploadM3uFile() {
+  var fileInp = document.getElementById('m3uFile');
+  var msg = document.getElementById('m3uMsg');
+  if (!fileInp || !fileInp.files || !fileInp.files[0]) {
+    msg.style.color = '#fbbf24';
+    msg.textContent = 'Escolha um arquivo .m3u ou .m3u8 primeiro.';
+    return;
+  }
+  var file = fileInp.files[0];
+  var baseName = file.name.replace(/\.[^.]+$/, '') || 'Minha Lista';
+  var customName = document.getElementById('m3uName').value.trim();
+  var finalName = (customName && customName !== 'Minha Lista') ? customName : baseName;
+  msg.style.color = '#94a3b8';
+  msg.textContent = 'Lendo e salvando ' + file.name + '...';
+  var reader = new FileReader();
+  reader.onload = function(ev) {
+    fetch('/api/iptv/playlist', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: finalName, content: ev.target.result || ''})
+    }).then(r => r.json().then(d => ({ok: r.ok, d: d}))).then(res => {
+      if (!res.ok || res.d.error) {
+        msg.style.color = '#f87171';
+        msg.textContent = 'Erro: ' + (res.d.error || 'Falha ao importar arquivo');
+        return;
+      }
+      msg.style.color = '#34d399';
+      msg.textContent = 'Arquivo importado! ' + (res.d.channels_found || 0) + ' canais salvos em ' + (res.d.saved_file || 'playlists') + '.';
+      fileInp.value = '';
+      loadM3uInfo();
+    }).catch(e => {
+      msg.style.color = '#f87171';
+      msg.textContent = 'Erro de rede: ' + e;
+    });
+  };
+  reader.readAsText(file);
+}
+
 function removeM3u(idx) {
   var s = (window._m3uSources || [])[idx];
   if (!s) return;
@@ -227,15 +430,205 @@ function removeM3u(idx) {
     body: JSON.stringify({url: s.url})
   }).then(() => loadM3uInfo());
 }
+
 function clearM3u() {
   fetch('/api/iptv/playlist/clear', {method: 'POST'}).then(() => {
     document.getElementById('m3uMsg').textContent = 'Listas personalizadas removidas.';
     loadM3uInfo();
   });
 }
+
+function refreshSystem() {
+  fetch('/api/system/status').then(r => r.json()).then(d => {
+    _sysSnapshot = d;
+    var pill = document.getElementById('envPill');
+    var envMap = {termux: 'Zenfone (Termux)', docker: 'PC (Docker)', host: 'Host Local'};
+    var envLabel = envMap[d.env_mode] || d.env_mode || 'Proxy';
+    pill.className = 'pill ok';
+    pill.textContent = envLabel + ' • ' + (d.local_ip || '') + ':' + (d.port || 7833);
+
+    document.getElementById('sysEnv').textContent = envLabel + ' (' + (d.local_ip || '-') + ':' + (d.port || 7833) + ')';
+    document.getElementById('sysUptime').textContent = 'Python ' + (d.python_version || '-') + ' | Uptime: ' + fmtUptime(d.uptime_s) + ' | Auto-Cleanup: ' + (d.auto_cleanup_enabled ? 'ON' : 'OFF');
+
+    var chk = document.getElementById('chkAutoCleanup');
+    if (chk && typeof chk._userTouched !== 'boolean') {
+      chk.checked = !!d.auto_cleanup_enabled;
+    }
+
+    var git = d.git || {};
+    if (git.available) {
+      document.getElementById('sysGit').textContent = (git.branch || 'main') + ' @ ' + (git.commit || '?') + ' (' + (git.date || '') + ')';
+      document.getElementById('sysGitSubject').textContent = git.subject || '';
+    } else {
+      document.getElementById('sysGit').textContent = 'Docker / Sem .git';
+      document.getElementById('sysGitSubject').textContent = 'Atualize via docker compose / git no host';
+    }
+
+    var mem = d.memory || {};
+    var disk = d.disk || {};
+    if (mem.total_mb) {
+      var pct = Math.min(100, Math.round(((mem.used_mb || 0) / mem.total_mb) * 100));
+      document.getElementById('sysRam').textContent = (mem.available_mb || 0) + ' MB livres / ' + mem.total_mb + ' MB';
+      var bar = document.getElementById('sysRamBar');
+      bar.style.width = pct + '%';
+      bar.style.background = pct > 85 ? '#ef4444' : (pct > 65 ? '#f59e0b' : '#10b981');
+    } else {
+      document.getElementById('sysRam').textContent = '--';
+    }
+    var diskTxt = disk.free_gb != null ? ('Disco: ' + disk.free_gb + ' GB livres de ' + disk.total_gb + ' GB') : '';
+    if (mem.swap_total_mb) diskTxt += (diskTxt ? ' | ' : '') + 'Swap: ' + mem.swap_free_mb + '/' + mem.swap_total_mb + ' MB';
+    document.getElementById('sysDisk').textContent = diskTxt || '--';
+
+    var procs = d.processes || {};
+    var px = procs.proxy || {};
+    var rv = procs.reviewer || {};
+    var sh = procs.sshd || {};
+    var svcLines = [];
+    svcLines.push('Proxy: ' + (px.running ? ('OK (PID ' + (px.pids || []).join(',') + ', streams: ' + (px.active_stream_count || 0) + ')') : 'Parado'));
+    svcLines.push('Reviewer: ' + (rv.running ? ('Ativo' + (rv.pids && rv.pids.length ? (' (PID ' + rv.pids.join(',') + ')') : '')) : 'Parado'));
+    if (d.env_mode === 'termux') {
+      svcLines.push('SSH (8022): ' + (sh.running ? ('OK (PID ' + (sh.pids || []).join(',') + ')') : 'Parado'));
+    }
+    document.getElementById('sysServices').innerHTML = svcLines.map(esc).join('<br>');
+
+    var caps = d.capabilities || {};
+    document.getElementById('btnGitCheck').disabled = !caps.can_git;
+    document.getElementById('btnGitUpdate').disabled = !caps.can_git;
+    document.getElementById('btnRestartProxy').style.display = caps.can_restart_proxy ? 'inline-block' : 'none';
+    document.getElementById('btnStartSsh').style.display = caps.can_start_ssh ? 'inline-block' : 'none';
+    var revBtn = document.getElementById('btnReviewerToggle');
+    if (caps.can_toggle_reviewer) {
+      revBtn.style.display = 'inline-block';
+      if (rv.running) {
+        revBtn.className = 'red';
+        revBtn.textContent = 'Desligar Slow Reviewer';
+      } else {
+        revBtn.className = 'green';
+        revBtn.textContent = 'Ligar Slow Reviewer';
+      }
+    } else {
+      revBtn.style.display = 'none';
+    }
+  }).catch(() => {
+    var pill = document.getElementById('envPill');
+    pill.className = 'pill off';
+    pill.textContent = 'Offline / Reconectando';
+  });
+}
+
+function waitReconnect() {
+  if (_reconnecting) return;
+  _reconnecting = true;
+  var msgEl = document.getElementById('sysActionMsg');
+  var pill = document.getElementById('envPill');
+  pill.className = 'pill warn';
+  pill.textContent = 'Reiniciando...';
+  var tries = 0;
+  function probe() {
+    tries++;
+    fetch('/health?_t=' + Date.now()).then(r => {
+      if (!r.ok) throw new Error('not ready');
+      _reconnecting = false;
+      msgEl.style.color = '#34d399';
+      msgEl.textContent = 'Proxy voltou online com sucesso!';
+      refreshSystem();
+      fetchLogs();
+    }).catch(() => {
+      if (tries >= 20) {
+        _reconnecting = false;
+        msgEl.style.color = '#f87171';
+        msgEl.textContent = 'Demorou para responder; clique em Atualizar para checar.';
+        return;
+      }
+      msgEl.style.color = '#38bdf8';
+      msgEl.textContent = 'Proxy reiniciando... reconectando (' + tries + ')';
+      setTimeout(probe, 1000);
+    });
+  }
+  setTimeout(probe, 1300);
+}
+
+function toggleReviewer() {
+  var running = _sysSnapshot && _sysSnapshot.processes && _sysSnapshot.processes.reviewer && _sysSnapshot.processes.reviewer.running;
+  sysAction(running ? 'reviewer_stop' : 'reviewer_start');
+}
+
+function sysAction(action) {
+  var msgEl = document.getElementById('sysActionMsg');
+  var outEl = document.getElementById('sysActionOut');
+  var chk = document.getElementById('chkAutoCleanup');
+  msgEl.style.color = '#38bdf8';
+  msgEl.textContent = 'Executando ' + action + '...';
+  fetch('/api/system/action', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action: action, auto_cleanup: chk ? !!chk.checked : true})
+  }).then(r => r.json().then(d => ({ok: r.ok, d: d}))).then(res => {
+    var d = res.d || {};
+    if (!res.ok || d.ok === false) {
+      msgEl.style.color = '#f87171';
+      msgEl.textContent = d.error || 'Falha ao executar acao.';
+    } else {
+      msgEl.style.color = '#34d399';
+      msgEl.textContent = 'Concluido!';
+    }
+    var txt = d.output || d.error || '';
+    if (d.pending && d.pending.length) txt += '\n\nCommits pendentes:\n' + d.pending.join('\n');
+    if (txt) {
+      outEl.style.display = 'block';
+      outEl.textContent = txt;
+    } else {
+      outEl.style.display = 'none';
+    }
+    if (d.restarting) {
+      waitReconnect();
+    } else {
+      setTimeout(refreshSystem, 400);
+    }
+  }).catch(e => {
+    msgEl.style.color = '#f87171';
+    msgEl.textContent = 'Erro de rede: ' + e;
+  });
+}
+
+function selectLogKind(kind) {
+  _logKind = kind;
+  ['proxy', 'reviewer', 'tv'].forEach(k => {
+    var b = document.getElementById('logBtn-' + k);
+    if (b) b.className = (k === kind) ? '' : 'sec';
+  });
+  fetchLogs();
+}
+
+function fetchLogs() {
+  var lines = document.getElementById('logLinesSel').value || 200;
+  fetch('/api/system/logs?kind=' + encodeURIComponent(_logKind) + '&lines=' + lines).then(r => r.json()).then(d => {
+    document.getElementById('logPathLabel').textContent = d.path || '--';
+    var box = document.getElementById('logViewer');
+    if (!d.exists) {
+      box.textContent = '(Arquivo de log ainda nao existe neste ambiente: ' + (d.path || '') + ')';
+      return;
+    }
+    var atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 40;
+    box.textContent = (d.lines && d.lines.length) ? d.lines.join('\n') : '(Sem linhas para este filtro ainda)';
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }).catch(() => {});
+}
+
+document.getElementById('chkAutoCleanup').addEventListener('change', function() {
+  this._userTouched = true;
+});
+
 refreshStatus();
 loadM3uInfo();
+refreshSystem();
 setInterval(refreshStatus, 4000);
+setInterval(() => {
+  if (_activeTab === 'server' && !_reconnecting) {
+    refreshSystem();
+    if (document.getElementById('chkLogAuto').checked) fetchLogs();
+  }
+}, 3000);
 </script>
 </body>
 </html>
@@ -245,5 +638,5 @@ setInterval(refreshStatus, 4000);
 @remote_bp.route("/remote", methods=["GET"])
 @remote_bp.route("/", methods=["GET"])
 def web_remote():
-    """Serve mobile/PC remote control page."""
+    """Serve mobile/PC remote control & server admin page."""
     return Response(REMOTE_HTML, mimetype="text/html; charset=utf-8")
