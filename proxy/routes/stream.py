@@ -1,0 +1,570 @@
+import base64
+from collections import deque
+import os
+import queue
+import re
+import ssl
+import subprocess
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+import urllib.parse
+import urllib.request
+from flask import Blueprint, Response, request
+
+from core.channel_health import health_registry, stream_tracker
+from core.process import (
+    get_ffmpeg_binary,
+    kill_process,
+    register_stream,
+    unregister_stream,
+)
+
+stream_bp = Blueprint('stream', __name__)
+
+_relays_lock = threading.Lock()
+_active_relays: Dict[str, "StreamRelay"] = {}
+
+
+_XTREAM_TS_RE = re.compile(r"^(https?://[^/]+)/([^/]+)/([^/]+)/(\d+)\.ts(?:\?.*)?$", re.I)
+
+_SSL_CTX = ssl.create_default_context()
+_SSL_CTX.check_hostname = False
+_SSL_CTX.verify_mode = ssl.CERT_NONE
+
+
+def _is_hls_url(url: str) -> bool:
+    lower = (url or "").lower()
+    return ".m3u8" in lower or "/hls/" in lower or "playlist.m3u" in lower
+
+
+def _candidate_upstream_urls(url: str) -> List[str]:
+    """For Xtream-style /user/pass/id.ts URLs that close TCP every ~2-3s, try HLS /live/...m3u8 first with raw .ts fallback."""
+    cleaned = (url or "").strip()
+    m = _XTREAM_TS_RE.match(cleaned)
+    if m and m.group(2).lower() not in ("live", "movie", "series", "hls"):
+        origin, user, pwd, sid = m.groups()
+        return [f"{origin}/live/{user}/{pwd}/{sid}.m3u8", cleaned]
+    return [cleaned]
+
+
+def _fetch_text_follow_redirect(url: str, timeout: float = 6.0) -> Tuple[str, str]:
+    """Fetch an M3U8 playlist starting from the canonical URL so rotating 302 tokens stay fresh."""
+    req = urllib.request.Request(url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
+    with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        final_url = resp.geturl() or url
+        body = resp.read(524288).decode("utf-8", errors="ignore")
+        return final_url, body
+
+
+def _parse_media_playlist(text: str, base_url: str) -> Tuple[bool, bool, Optional[str], float, List[Tuple[str, str]]]:
+    """Inspect HLS playlist text.
+
+    Returns (use_native_ffmpeg, ended, variant_url, target_duration, segments[(dedupe_key, url)]).
+    """
+    if "#EXTM3U" not in text[:512]:
+        return True, False, None, 4.0, []
+    if "#EXT-X-KEY" in text or "#EXT-X-MAP" in text:
+        return True, False, None, 4.0, []
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    target_dur = 4.0
+    media_seq: Optional[int] = None
+    ended = False
+    is_variant_next = False
+    segments: List[Tuple[str, str]] = []
+
+    for ln in lines:
+        if ln.startswith("#EXT-X-TARGETDURATION:"):
+            try:
+                target_dur = max(1.0, float(ln.split(":", 1)[1].strip()))
+            except Exception:
+                pass
+        elif ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            try:
+                media_seq = int(ln.split(":", 1)[1].strip())
+            except Exception:
+                pass
+        elif ln == "#EXT-X-ENDLIST":
+            ended = True
+        elif ln.startswith("#EXT-X-STREAM-INF"):
+            is_variant_next = True
+        elif ln.startswith("#"):
+            continue
+        else:
+            abs_u = urllib.parse.urljoin(base_url, ln)
+            if is_variant_next:
+                return False, False, abs_u, target_dur, []
+            if media_seq is not None:
+                key = f"seq:{media_seq + len(segments)}"
+            else:
+                key = "path:" + (urllib.parse.urlsplit(abs_u).path or ln)
+            segments.append((key, abs_u))
+
+    return False, ended, None, target_dur, segments
+
+
+class StreamRelay:
+    """Single-upstream FFmpeg relay shared across dual TV WebKit/native-player connections."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.candidate_urls = _candidate_upstream_urls(url)
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.chunks: deque = deque(maxlen=512)  # ~16MB sliding buffer avoids dropping frames on TV Wi-Fi
+        self.seq = 0
+        self.subscribers = 0
+        self.empty_since: Optional[float] = None
+        self.done = False
+        self.proc: Optional[subprocess.Popen] = None
+        self.sid: int = 0
+        self.err_lines: deque = deque(maxlen=6)
+        self._stop_flag = False
+        self._start_process()
+
+    def _build_ffmpeg_cmd(self, target_url: str, stdin_pipe: bool = False) -> List[str]:
+        is_hls = (not stdin_pipe) and _is_hls_url(target_url)
+        user_agent = (
+            'VLC/3.0.18 LibVLC/3.0.18'
+            if is_hls else
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        )
+        ffmpeg_cmd = [
+            get_ffmpeg_binary(),
+            '-hide_banner',
+            '-loglevel', 'warning',
+        ]
+        if stdin_pipe:
+            ffmpeg_cmd.extend([
+                '-readrate', '1.0',
+                '-readrate_initial_burst', '3',
+                '-fflags', '+discardcorrupt',
+                '-f', 'mpegts',
+                '-i', 'pipe:0',
+            ])
+        else:
+            ffmpeg_cmd.extend([
+                '-readrate', '1.0',
+                '-readrate_initial_burst', '3',
+                '-rw_timeout', '10000000',
+            ])
+            # Avoid -reconnect_streamed on direct .ts endpoints so bursty servers don't loop 2s forever
+            if is_hls:
+                ffmpeg_cmd.extend([
+                    '-reconnect', '1',
+                    '-reconnect_delay_max', '3',
+                    '-reconnect_on_http_error', '5xx',
+                ])
+            ffmpeg_cmd.extend([
+                '-probesize', '800000',
+                '-analyzeduration', '1200000',
+                '-user_agent', user_agent,
+                '-i', target_url,
+            ])
+        ffmpeg_cmd.extend([
+            '-map', '0:v:0?',
+            '-map', '0:a:0?',
+            '-c:v', 'copy',
+            '-c:a', 'aac',
+            '-b:a', '192k',
+            '-ar', '44100',
+            '-ac', '2',
+            '-avoid_negative_ts', 'make_zero',
+            '-max_muxing_queue_size', '1024',
+            '-f', 'mpegts',
+            '-flush_packets', '1',
+            '-max_delay', '500000',
+            '-mpegts_flags', '+resend_headers+initial_discontinuity',
+            'pipe:1'
+        ])
+        return ffmpeg_cmd
+
+    def _launch_ffmpeg(self, target_url: str, stdin_pipe: bool = False) -> subprocess.Popen:
+        popen_kwargs = {
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.PIPE,
+        }
+        if stdin_pipe:
+            popen_kwargs['stdin'] = subprocess.PIPE
+        if os.name != 'nt':
+            popen_kwargs['start_new_session'] = True
+        proc = subprocess.Popen(self._build_ffmpeg_cmd(target_url, stdin_pipe=stdin_pipe), **popen_kwargs)
+        self.proc = proc
+        register_stream(proc)
+        if self._stop_flag:
+            unregister_stream(proc)
+            kill_process(proc)
+        else:
+            threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
+        return proc
+
+    def _feed_hls_loop(self, hls_url: str, proc: subprocess.Popen, init_base: str, init_text: str) -> None:
+        """Progressively fetch HLS segments chunk-by-chunk (low TTFB) and feed FFmpeg via bounded queue."""
+        seen_order: deque = deque(maxlen=150)
+        seen_set = set()
+        variant_url: Optional[str] = None
+        first_poll = True
+        err_streak = 0
+        cur_base, cur_text = init_base, init_text
+        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=384)
+
+        def _stdin_writer() -> None:
+            try:
+                while not self._stop_flag and proc.poll() is None:
+                    try:
+                        chunk_data = chunk_q.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    if chunk_data is None:
+                        break
+                    if proc.stdin:
+                        proc.stdin.write(chunk_data)
+                        proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                if proc.stdin:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+        writer_thread = threading.Thread(target=_stdin_writer, daemon=True)
+        writer_thread.start()
+
+        try:
+            while not self._stop_flag and proc.poll() is None:
+                if cur_text is None:
+                    try:
+                        poll_src = variant_url or hls_url
+                        cur_base, cur_text = _fetch_text_follow_redirect(poll_src, timeout=6.0)
+                        err_streak = 0
+                    except Exception:
+                        # If cached variant expired, reset to root URL for fresh 302 token
+                        if variant_url:
+                            variant_url = None
+                        err_streak += 1
+                        if first_poll or err_streak >= 4:
+                            break
+                        self._sleep_interruptible(1.5)
+                        continue
+
+                use_native, ended, sub_variant, target_dur, segments = _parse_media_playlist(cur_text, cur_base)
+                cur_text = None
+                if use_native:
+                    break
+                if sub_variant:
+                    variant_url = sub_variant
+                    continue
+
+                if first_poll and len(segments) > 3:
+                    # Keep 3 ready segments (~20-30s margin) so live edge never starves
+                    segments = segments[-3:]
+                first_poll = False
+
+                fetched_any = False
+                for seg_key, seg_url in segments:
+                    if self._stop_flag or proc.poll() is not None:
+                        break
+                    if seg_key in seen_set:
+                        continue
+                    try:
+                        req = urllib.request.Request(seg_url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
+                        with urllib.request.urlopen(req, timeout=8.0, context=_SSL_CTX) as sresp:
+                            if sresp.status != 200:
+                                continue
+                            got_data = False
+                            while not self._stop_flag and proc.poll() is None:
+                                chunk = sresp.read(32768)
+                                if not chunk:
+                                    break
+                                got_data = True
+                                while not self._stop_flag and proc.poll() is None:
+                                    try:
+                                        chunk_q.put(chunk, timeout=0.5)
+                                        break
+                                    except queue.Full:
+                                        continue
+                        if not got_data:
+                            continue
+                        if len(seen_order) == seen_order.maxlen:
+                            old_k = seen_order[0]
+                            seen_set.discard(old_k)
+                        seen_order.append(seg_key)
+                        seen_set.add(seg_key)
+                        fetched_any = True
+                    except Exception:
+                        continue
+
+                if ended:
+                    break
+                wait_s = max(1.0, min(3.0, target_dur * 0.3)) if fetched_any else 1.5
+                self._sleep_interruptible(wait_s)
+        finally:
+            try:
+                chunk_q.put(None, timeout=0.2)
+            except Exception:
+                pass
+            writer_thread.join(timeout=1.5)
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        end_t = time.monotonic() + seconds
+        while not self._stop_flag and time.monotonic() < end_t:
+            time.sleep(min(0.25, max(0.0, end_t - time.monotonic())))
+
+    def _start_process(self) -> None:
+        rec = health_registry.get_record(self.url)
+        ch_title = (rec.get("name") or "IPTV") if isinstance(rec, dict) else "IPTV"
+        self.sid = stream_tracker.begin_stream(title=ch_title, kind="iptv", url=self.url)
+        threading.Thread(target=self._read_loop, daemon=True).start()
+        threading.Thread(target=self._reap_loop, daemon=True).start()
+
+    def _drain_stderr(self, proc: Optional[subprocess.Popen] = None) -> None:
+        proc = proc or self.proc
+        if not proc or not proc.stderr:
+            return
+        try:
+            for raw in iter(proc.stderr.readline, b''):
+                line = raw.decode('utf-8', errors='ignore').strip()
+                if line:
+                    self.err_lines.append(line)
+        except Exception:
+            pass
+
+    def _read_loop(self) -> None:
+        try:
+            for idx, target_url in enumerate(self.candidate_urls):
+                if self._stop_flag:
+                    break
+                proc = None
+                if _is_hls_url(target_url):
+                    try:
+                        init_base, init_text = _fetch_text_follow_redirect(target_url, timeout=6.0)
+                        use_native, _, sub_variant, _, segs = _parse_media_playlist(init_text, init_base)
+                        if not use_native and (sub_variant or segs):
+                            proc = self._launch_ffmpeg(target_url, stdin_pipe=True)
+                            threading.Thread(
+                                target=self._feed_hls_loop,
+                                args=(target_url, proc, init_base, init_text),
+                                daemon=True,
+                            ).start()
+                    except Exception:
+                        proc = None
+
+                if proc is None and not self._stop_flag:
+                    # Wait briefly if primary HLS failed before falling back to raw .ts
+                    if _is_hls_url(target_url) and idx < len(self.candidate_urls) - 1:
+                        print(f"[IPTV Relay] HLS manifest unreachable -> falling back to raw URL for {self.url[:60]}")
+                        continue
+                    proc = self._launch_ffmpeg(target_url, stdin_pipe=False)
+
+                if not proc or not proc.stdout:
+                    continue
+                read_chunk = getattr(proc.stdout, 'read1', proc.stdout.read)
+                bytes_from_target = 0
+                try:
+                    while not self._stop_flag:
+                        data = read_chunk(32768)
+                        if not data:
+                            break
+                        bytes_from_target += len(data)
+                        stream_tracker.record_chunk(self.sid, len(data))
+                        with self.cond:
+                            self.chunks.append((self.seq, data))
+                            self.seq += 1
+                            self.cond.notify_all()
+                except Exception:
+                    pass
+                # Stop/cleanup this attempt before finishing or falling back to next candidate URL
+                unregister_stream(proc)
+                kill_process(proc)
+                if self.proc is proc:
+                    self.proc = None
+                if bytes_from_target > 0 or self._stop_flag or idx >= len(self.candidate_urls) - 1:
+                    break
+                print(f"[IPTV Relay] Fallback after 0B on primary URL -> trying raw fallback for {self.url[:60]}")
+        finally:
+            self._finish()
+
+    def _reap_loop(self) -> None:
+        while not self.done and not self._stop_flag:
+            time.sleep(0.5)
+            should_stop = False
+            with self.lock:
+                if self.subscribers <= 0 and self.empty_since is not None:
+                    if (time.time() - self.empty_since) >= 2.5:
+                        should_stop = True
+            if should_stop:
+                self._stop_flag = True
+                if self.proc:
+                    unregister_stream(self.proc)
+                break
+
+    def _finish(self) -> None:
+        with self.cond:
+            if self.done:
+                return
+            self.done = True
+            self.cond.notify_all()
+
+        if self.proc:
+            unregister_stream(self.proc)
+            kill_process(self.proc)
+
+        with _relays_lock:
+            if _active_relays.get(self.url) is self:
+                del _active_relays[self.url]
+
+        stats = stream_tracker.end_stream(self.sid)
+        if stats:
+            bytes_sent = stats.get("bytes_sent", 0)
+            elapsed = stats.get("elapsed_s", 0)
+            avg_kbps = stats.get("avg_kbps", 0.0)
+            ttfb_ms = stats.get("ttfb_ms", 0)
+            stalls = stats.get("stalls", 0)
+            if bytes_sent == 0 and not self._stop_flag:
+                if self.err_lines:
+                    print(f"[IPTV Stream Error] {self.url[:80]} -> {' | '.join(self.err_lines)}")
+                health_registry.record_feedback(url=self.url, event="error")
+            elif not self._stop_flag and (stalls >= 2 or ttfb_ms > 4500 or (elapsed >= 6.0 and avg_kbps < 450.0)):
+                health_registry.record_feedback(
+                    url=self.url,
+                    event="stall",
+                    kbps=avg_kbps,
+                    ttfb_ms=ttfb_ms,
+                )
+            elif elapsed >= 10.0 and stalls == 0 and avg_kbps >= 450.0:
+                health_registry.record_feedback(
+                    url=self.url,
+                    event="ok",
+                    kbps=avg_kbps,
+                    ttfb_ms=ttfb_ms,
+                )
+
+    def subscribe(self) -> int:
+        with self.lock:
+            self.subscribers += 1
+            self.empty_since = None
+            if not self.chunks:
+                return 0
+            # Replay from beginning if stream just started (<8 chunks), else join recent live keyframe window
+            first_seq = self.chunks[0][0]
+            if self.seq <= 8:
+                return first_seq
+            return max(first_seq, self.seq - 3)
+
+    def unsubscribe(self) -> None:
+        with self.lock:
+            self.subscribers = max(0, self.subscribers - 1)
+            if self.subscribers == 0:
+                self.empty_since = time.time()
+
+    def force_stop(self) -> None:
+        self._stop_flag = True
+        if self.proc:
+            unregister_stream(self.proc)
+
+    def iter_chunks(self, start_seq: int, on_close=None):
+        next_seq = start_seq
+        try:
+            while True:
+                batch = []
+                with self.cond:
+                    while True:
+                        if self.chunks:
+                            oldest_seq = self.chunks[0][0]
+                            if next_seq < oldest_seq:
+                                next_seq = oldest_seq
+                            for cseq, cdata in self.chunks:
+                                if cseq >= next_seq:
+                                    batch.append((cseq, cdata))
+                        if batch or self.done:
+                            break
+                        self.cond.wait(timeout=1.0)
+                    if not batch and self.done:
+                        break
+                for cseq, cdata in batch:
+                    next_seq = cseq + 1
+                    yield cdata
+        except GeneratorExit:
+            pass
+        finally:
+            if on_close:
+                on_close()
+            else:
+                self.unsubscribe()
+
+
+def stop_all_relays() -> None:
+    """Stop all active IPTV relays immediately (e.g. when TV sends /stop or switches channel)."""
+    with _relays_lock:
+        relays = list(_active_relays.values())
+    for r in relays:
+        r.force_stop()
+
+
+def _get_or_create_relay(url: str) -> StreamRelay:
+    stale_relays = []
+    with _relays_lock:
+        relay = _active_relays.get(url)
+        if relay is not None and not relay.done:
+            return relay
+        # Close any previous channel's upstream relay immediately so 1-connection IPTV servers do not 404/kick
+        for other_url in list(_active_relays.keys()):
+            if other_url != url:
+                stale_relays.append(_active_relays.pop(other_url))
+
+    for stale in stale_relays:
+        stale.force_stop()
+        if stale.proc:
+            try:
+                kill_process(stale.proc)
+            except Exception:
+                pass
+    if stale_relays:
+        time.sleep(0.15)
+
+    with _relays_lock:
+        relay = _active_relays.get(url)
+        if relay is not None and not relay.done:
+            return relay
+        print(f"Splicing and proxying (shared relay): {url}")
+        relay = StreamRelay(url)
+        _active_relays[url] = relay
+        return relay
+
+
+@stream_bp.route('/stream.ts')
+def stream():
+    b64_url = request.args.get('b64')
+    if not b64_url:
+        return "Missing URL", 400
+
+    try:
+        url = base64.b64decode(b64_url).decode('utf-8')
+    except Exception:
+        return "Invalid Base64", 400
+
+    relay = _get_or_create_relay(url)
+    start_seq = relay.subscribe()
+    unsub_done = [False]
+
+    def unsub_once():
+        if not unsub_done[0]:
+            unsub_done[0] = True
+            relay.unsubscribe()
+
+    response = Response(relay.iter_chunks(start_seq, on_close=unsub_once), mimetype='video/MP2T')
+    response.call_on_close(unsub_once)
+    response.headers['Content-Disposition'] = 'inline; filename="stream.ts"'
+    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    response.headers['X-Accel-Buffering'] = 'no'
+    response.headers['Accept-Ranges'] = 'none'
+    response.headers['Access-Control-Allow-Origin'] = '*'
+
+    return response

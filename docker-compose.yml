@@ -1,0 +1,53 @@
+services:
+  orsay-proxy:
+    build:
+      context: ./proxy
+      dockerfile: Dockerfile
+    container_name: orsay-proxy
+    restart: unless-stopped
+    ports:
+      - "7833:7833"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - SERVER_HOST=0.0.0.0
+      - SERVER_PORT=7833
+      - PLAYLISTS_DIR=/app/playlists
+      - CACHE_DIR=/app/cache
+      - AUTO_CLEANUP_ENABLED=${AUTO_CLEANUP_ENABLED:-1}
+    volumes:
+      - ./proxy:/app
+      - ./cache:/app/cache
+      - ./playlists:/app/playlists
+      - ${MEDIA_VIDEOS_DIR:-./media/videos}:/media/videos:ro
+      - ${MEDIA_DOWNLOADS_DIR:-./media/downloads}:/media/downloads:ro
+
+  orsay-slow-reviewer:
+    build:
+      context: ./proxy
+      dockerfile: Dockerfile
+    container_name: orsay-slow-reviewer
+    restart: unless-stopped
+    depends_on:
+      - orsay-proxy
+    command: ["python3", "-u", "-m", "core.slow_reviewer"]
+    environment:
+      - PYTHONUNBUFFERED=1
+      - CACHE_DIR=/app/cache
+      - PROXY_API_URL=http://orsay-proxy:7833
+      - REVIEW_INTERVAL_SEC=${REVIEW_INTERVAL_SEC:-600}
+      - REVIEW_WORKERS=${REVIEW_WORKERS:-4}
+    volumes:
+      - ./proxy:/app
+      - ./cache:/app/cache
+
+  samsung-orsay-server:
+    image: node:20-alpine
+    container_name: samsung-orsay-server
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    environment:
+      - HOST_IP=${HOST_IP:-localhost}
+    command: ["node", "/app/server.js"]
+    volumes:
+      - .:/app:ro

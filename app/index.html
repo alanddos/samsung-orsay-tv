@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+    <meta name="viewport" content="width=960, height=540" />
+    <title>MeuTV</title>
+    <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/Widget.js"></script>
+    <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/TVKeyValue.js"></script>
+    <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/Plugin.js"></script>
+    <link rel="stylesheet" type="text/css" href="css/style.css" />
+    <script type="text/javascript" src="app.js"></script>
+</head>
+<body onload="Main.onLoad();" onunload="Main.onUnload();" tabindex="0">
+    <object id="pluginObjectAudio" border="0" classid="clsid:SAMSUNG-INFOLINK-AUDIO" style="position:absolute; left:0; top:0; width:0; height:0; opacity:0;"></object>
+    <a id="keyAnchor" href="javascript:void(0);" style="position:absolute; left:0; top:0; width:1px; height:1px; opacity:0;">.</a>
+
+    <!-- 1. TELA DE NAVEGACAO -->
+    <div id="browseView" class="browse-view">
+        <div class="topbar">
+            <div class="brand">MEU<span class="accent">TV</span></div>
+            <div class="tabs" id="tabsBar">
+                <span id="tab-0" class="tab active" onclick="Main.selectTab(0);">YouTube</span>
+                <span id="tab-1" class="tab" onclick="Main.selectTab(1);">Musica</span>
+                <span id="tab-2" class="tab" onclick="Main.selectTab(2);">IPTV</span>
+                <span id="tab-3" class="tab" onclick="Main.selectTab(3);">Arquivos PC</span>
+            </div>
+            <div id="serverBadge" class="server-badge offline">Proxy...</div>
+        </div>
+
+        <div class="search-row">
+            <input id="searchInput" type="text" class="search-input" placeholder="Digitar ou OK p/ teclado | Enter busca" autocomplete="off" onclick="Main.openKeyboard();" />
+            <span id="backspaceBtn" class="search-btn" onclick="Main.backspaceSearch();">Apagar</span>
+            <span id="searchBtn" class="search-btn search-go" onclick="Main.submitSearch();"><svg class="search-svg" width="14" height="14" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7" stroke="#ffffff" stroke-width="3" fill="none"/><line x1="15.5" y1="15.5" x2="21" y2="21" stroke="#ffffff" stroke-width="3"/></svg>Buscar</span>
+            <span id="clearBtn" class="search-btn" onclick="Main.clearSearch();">Limpar</span>
+            <span id="refreshBtn" class="search-btn" onclick="Main.reloadCurrentTab();">Atualizar</span>
+        </div>
+
+        <div class="status-bar">
+            <span id="listTitle" class="list-title">YouTube - Sugestoes</span>
+            <span id="listStatus" class="list-status">Carregando...</span>
+        </div>
+
+        <div id="updateBanner" class="update-banner" style="display:none;" onclick="Main.applyPendingUpdate();">
+            <span id="updateBannerText">Lista IPTV atualizada!</span>
+            <span class="update-banner-btn">AZUL / OK: Atualizar</span>
+        </div>
+
+        <div id="iptvFilters" class="iptv-filters" style="display:none;">
+            <span id="filterBtn-0" class="filter-chip" onclick="Main.cycleCategory();"><span class="dot red"></span> Cat: Todas</span>
+            <span id="filterBtn-1" class="filter-chip" onclick="Main.cycleQuality();"><span class="dot green"></span> Qual: Todas</span>
+            <span id="filterBtn-2" class="filter-chip" onclick="Main.toggleHideUnstable();"><span class="dot yellow"></span> Ocultar lentos: NAO</span>
+            <span id="filterStats" class="filter-stats"></span>
+        </div>
+
+        <div id="gridViewport" class="grid-viewport">
+            <div id="cardsGrid" class="cards-grid"></div>
+        </div>
+
+        <div class="footer-bar" id="footerBar">
+            <span><strong>SETAS</strong> Navegar</span>
+            <span><strong>OK</strong> Tocar / Teclado</span>
+            <span><strong>CH+/-</strong> Pagina</span>
+            <span class="remote-hint">Controle Web: <strong>http://192.168.100.73:7833/remote</strong></span>
+        </div>
+
+        <!-- Teclado virtual para busca direto pelo controle da TV -->
+        <div id="tvKeyboard" class="tv-kb-overlay" style="display:none;">
+            <div class="tv-kb-box">
+                <div class="tv-kb-head">
+                    <span class="tv-kb-title">BUSCAR</span>
+                    <span class="tv-kb-tip">SETAS + OK: Selecionar | VOLTAR: Fechar</span>
+                </div>
+                <div class="kb-top-bar">
+                    <div id="kbPreview" class="tv-kb-preview">_</div>
+                    <div id="kbTopActions" class="kb-top-actions"></div>
+                </div>
+                <div id="kbGrid" class="tv-kb-grid"></div>
+                <div class="tv-kb-foot">AMARELO: Apagar | VERDE / PLAY: Buscar | VERMELHO: Limpar</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 2. TELA DO PLAYER FULLSCREEN -->
+    <div id="playerView" class="player-view" style="display:none;">
+        <video id="videoPlayer" class="video-player"></video>
+
+        <div id="playerLoadingPanel" class="loading-panel" style="display:none;">
+            <div class="loading-head">
+                <span class="osd-badge" id="loadBadge">VIDEO</span>
+                <span class="loading-qual" id="loadQual">AUTO</span>
+            </div>
+            <div class="loading-title" id="loadTitle">Conectando...</div>
+            <div class="loading-state" id="loadState">CONECTANDO AO STREAM...</div>
+            <div class="loading-track">
+                <div id="loadBarFill" class="loading-fill"></div>
+            </div>
+            <div class="loading-metrics" id="loadMetrics">Buffer: 0% | Velocidade: -- | 0.0s</div>
+            <div class="loading-hint" id="loadHint">VERMELHO: Marcar canal ruim | VOLTAR: Fechar player</div>
+        </div>
+
+        <div id="sideMenu" class="side-menu" style="display:none;">
+            <div class="side-menu-head">
+                <div class="side-menu-title" id="sideMenuTitle">CANAIS / LISTA</div>
+                <div class="side-menu-sub">CIM/BAIXO: Escolher | OK: Trocar | ESQ/VOLTAR: Ocultar</div>
+            </div>
+            <div id="sideMenuList" class="side-menu-list"></div>
+            <div id="sideMenuFoot" class="side-menu-foot">0 / 0</div>
+        </div>
+
+        <div id="playerOsd" class="player-osd">
+            <div class="osd-top">
+                <span class="osd-badge" id="osdType">VIDEO</span>
+                <span class="osd-title" id="osdTitle">Carregando...</span>
+                <span class="osd-state" id="osdState">CONECTANDO...</span>
+            </div>
+            <div class="osd-bottom">
+                <div class="progress-track">
+                    <div id="osdProgress" class="progress-fill"></div>
+                </div>
+                <div class="osd-controls">
+                    <span id="osdTime">0:00 / --:--</span>
+                    <span class="osd-tips">CIMA/BAIXO: Trocar Canal | OK: Play/Pause | VERMELHO: Ruim | VOLTAR: Sair</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="volToast" class="vol-toast" style="display:none;">Volume: 15</div>
+</body>
+</html>

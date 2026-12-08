@@ -1,0 +1,30 @@
+"""Route blueprints for Unified Samsung Orsay Proxy."""
+from flask import Flask
+
+from .cast import cast_bp
+from .health import health_bp
+from .iptv import iptv_bp
+from .local import local_bp
+from .logo import logo_bp
+from .music import music_bp
+from .remote import remote_bp
+from .stream import stream_bp
+from .youtube import youtube_bp
+
+ALL_BLUEPRINTS = [
+    stream_bp,
+    logo_bp,
+    health_bp,
+    cast_bp,
+    music_bp,
+    youtube_bp,
+    iptv_bp,
+    local_bp,
+    remote_bp,
+]
+
+
+def register_routes(app: Flask) -> None:
+    """Register all route blueprints onto the Flask application instance."""
+    for bp in ALL_BLUEPRINTS:
+        app.register_blueprint(bp)

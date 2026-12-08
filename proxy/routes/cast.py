@@ -1,0 +1,383 @@
+"""OrsayCast Routes Blueprint.
+
+Provides network endpoints for the mobile casting controller and TV client:
+- POST /cast: Receives target media URL (video/music) from mobile and initiates cast or queues it.
+- GET /queue: Inspect the full playlist queue.
+- POST /queue: Add a video or music track to the playlist queue.
+- POST /queue/clear, DELETE /queue: Clear the playlist queue.
+- DELETE /queue/<id>: Remove an item from the queue.
+- POST, GET /next: Skip to next media item in queue.
+- POST, GET /previous: Go back to previous media item in queue.
+- POST, GET /play: Resume playback.
+- POST, GET /pause: Pause playback.
+- POST, GET /playpause: Toggle play/pause.
+- GET /status: Polling endpoint for TV and mobile controller (includes lyrics, artist, media_type).
+- GET, POST /stop: Terminates current playback.
+- GET /cast_stream.ts: Remuxes the extracted stream into MPEG-TS (audio-only -vn for music).
+"""
+import os
+import subprocess
+from flask import Blueprint, Response, jsonify, request
+
+from core.cast_manager import cast_manager
+from core.channel_health import health_registry, stream_tracker
+from core.process import get_ffmpeg_binary
+
+cast_bp = Blueprint('cast', __name__)
+
+
+@cast_bp.route('/cast', methods=['POST'])
+def cast():
+    """Start extraction and prepare cast for the given URL.
+
+    JSON payload:
+    {
+        "url": "https://...",
+        "type": "video" | "music",   (default: "video")
+        "title": "Optional title",
+        "play_now": true | false     (default: true)
+    }
+    """
+    payload = request.get_json(silent=True) or {}
+    url = payload.get('url')
+    if not url or not isinstance(url, str):
+        return jsonify({"error": "Missing or invalid 'url' in JSON body"}), 400
+
+    url = url.strip()
+    if not url:
+        return jsonify({"error": "Empty 'url' provided"}), 400
+
+    # Read media type ('video' default, or 'music')
+    media_type = payload.get('type') or payload.get('media_type') or 'video'
+    if media_type not in ('video', 'music'):
+        media_type = 'video'
+
+    title = payload.get('title')
+    mode = payload.get('mode', '')
+    play_now = payload.get('play_now', mode != 'queue')
+
+    item = cast_manager.add_to_queue(
+        url,
+        play_now=bool(play_now),
+        title=title,
+        media_type=media_type
+    )
+    msg = "Extraction started" if play_now else "Added to queue"
+    return jsonify({
+        "message": msg,
+        "type": media_type,
+        "item": item.to_dict(),
+        "queue_index": cast_manager.queue_index,
+        "queue_count": len(cast_manager.queue),
+    }), 202
+
+
+@cast_bp.route('/queue', methods=['GET'])
+def get_queue():
+    """Return the entire playlist queue with items and current index."""
+    return jsonify(cast_manager.get_queue_info()), 200
+
+
+@cast_bp.route('/queue', methods=['POST'])
+def add_queue():
+    """Explicit endpoint to append an item to the playlist queue."""
+    payload = request.get_json(silent=True) or {}
+    url = payload.get('url')
+    if not url or not isinstance(url, str):
+        return jsonify({"error": "Missing or invalid 'url' in JSON body"}), 400
+
+    url = url.strip()
+    if not url:
+        return jsonify({"error": "Empty 'url' provided"}), 400
+
+    media_type = payload.get('type') or payload.get('media_type') or 'video'
+    if media_type not in ('video', 'music'):
+        media_type = 'video'
+
+    title = payload.get('title')
+    play_now = bool(payload.get('play_now', False))
+
+    item = cast_manager.add_to_queue(
+        url,
+        play_now=play_now,
+        title=title,
+        media_type=media_type
+    )
+    return jsonify({
+        "message": "Added to queue",
+        "type": media_type,
+        "item": item.to_dict(),
+        "queue_count": len(cast_manager.queue),
+    }), 201
+
+
+@cast_bp.route('/queue/clear', methods=['POST', 'GET'])
+@cast_bp.route('/queue', methods=['DELETE'])
+def clear_queue():
+    """Clear all items from the playlist queue and stop playback."""
+    cast_manager.clear_queue()
+    return jsonify({"message": "Queue cleared", "status": "idle"}), 200
+
+
+@cast_bp.route('/queue/<int:item_id>', methods=['DELETE', 'POST'])
+def remove_queue_item(item_id: int):
+    """Remove a specific item from the playlist queue by ID."""
+    removed = cast_manager.remove_queue_item(item_id)
+    if not removed:
+        return jsonify({"error": f"Item #{item_id} not found in queue"}), 404
+    return jsonify({"message": f"Item #{item_id} removed from queue", "queue_count": len(cast_manager.queue)}), 200
+
+
+@cast_bp.route('/queue/play', methods=['POST'])
+def play_queue_index():
+    """Jump playback directly to a specific zero-based index in the cast queue."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        idx = int(payload.get('index', -1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid 'index'"}), 400
+    ok, item = cast_manager.play_index(idx)
+    if not ok or not item:
+        return jsonify({"error": "Queue index out of range"}), 404
+    return jsonify({
+        "message": f"Playing queue index {idx}",
+        "status": cast_manager.status,
+        "item": item.to_dict(),
+        "queue_index": cast_manager.queue_index,
+    }), 200
+
+
+@cast_bp.route('/next', methods=['POST', 'GET'])
+def next_item():
+    """Advance to the next track in the playlist queue."""
+    has_next, next_item = cast_manager.next_track()
+    if has_next and next_item:
+        return jsonify({
+            "message": "Switched to next track",
+            "status": cast_manager.status,
+            "item": next_item.to_dict(),
+            "queue_index": cast_manager.queue_index,
+        }), 200
+    return jsonify({
+        "message": "End of queue reached",
+        "status": "idle",
+        "queue_index": cast_manager.queue_index,
+    }), 200
+
+
+@cast_bp.route('/previous', methods=['POST', 'GET'])
+def previous_item():
+    """Go back to the previous track or restart current track."""
+    has_prev, prev_item = cast_manager.previous_track()
+    if has_prev and prev_item:
+        return jsonify({
+            "message": "Switched to previous track",
+            "status": cast_manager.status,
+            "item": prev_item.to_dict(),
+            "queue_index": cast_manager.queue_index,
+        }), 200
+    return jsonify({
+        "message": "Already at the start of queue",
+        "status": cast_manager.status,
+        "queue_index": cast_manager.queue_index,
+    }), 200
+
+
+@cast_bp.route('/play', methods=['POST', 'GET'])
+def play():
+    """Resume playback."""
+    cast_manager.play()
+    return jsonify({
+        "message": "Playback set to play",
+        "playback_state": "playing",
+        "status": cast_manager.status,
+    }), 200
+
+
+@cast_bp.route('/pause', methods=['POST', 'GET'])
+def pause():
+    """Pause playback."""
+    cast_manager.pause()
+    return jsonify({
+        "message": "Playback paused",
+        "playback_state": "paused",
+        "status": cast_manager.status,
+    }), 200
+
+
+@cast_bp.route('/playpause', methods=['POST', 'GET'])
+@cast_bp.route('/toggle', methods=['POST', 'GET'])
+def toggle_playpause():
+    """Toggle between play and pause."""
+    new_state = cast_manager.toggle_play_pause()
+    return jsonify({
+        "message": f"Playback toggled to {new_state}",
+        "playback_state": new_state,
+        "status": cast_manager.status,
+    }), 200
+
+
+@cast_bp.route('/status', methods=['GET'])
+def status():
+    """Return the current casting state, live stream throughput, and IPTV update version."""
+    state = cast_manager.get_status()
+    state["stream_stats"] = stream_tracker.get_active_stats()
+    state.update(health_registry.get_event_info())
+    return jsonify(state), 200
+
+
+@cast_bp.route('/stop', methods=['GET', 'POST'])
+def stop():
+    """Stop current streaming playback without clearing the queue."""
+    cast_manager.stop_cast()
+    try:
+        from routes.stream import stop_all_relays
+        stop_all_relays()
+    except Exception:
+        pass
+    return jsonify({"message": "Cast stopped", "status": "idle"}), 200
+
+
+@cast_bp.route('/cast_stream.ts', methods=['GET'])
+def cast_stream():
+    """Remux the extracted stream URL(s) directly into MPEG-TS for the Orsay TV player."""
+    import time
+
+    curr = cast_manager.current_item()
+    if not curr:
+        return "No stream ready to cast", 400
+
+    # If background extraction is in progress, wait up to 10 seconds instead of immediately failing with 400
+    for _ in range(50):
+        if cast_manager.status == 'extracting' or (curr and curr.status == 'extracting'):
+            time.sleep(0.2)
+        else:
+            break
+
+    inputs = cast_manager.get_stream_inputs()
+    if not inputs:
+        if curr and curr.error:
+            return f"Extraction failed: {curr.error}", 500
+        return "No stream ready to cast", 400
+
+    media_type = cast_manager.get_media_type()
+    has_video = getattr(curr, 'has_video', True)
+    video_codec = str(getattr(curr, 'video_codec', '') or '').lower()
+    is_h264 = (not video_codec) or ('avc1' in video_codec) or ('h264' in video_codec)
+    print(f"[OrsayCast] Remuxing stream (type={media_type}, has_video={has_video}, vcodec={video_codec}, inputs={len(inputs)})")
+
+    user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+
+    # Note: Do NOT pass -fflags +nobuffer or -flags low_delay on dual-input DASH streams;
+    # nobuffer causes audio packets to dump seconds ahead of video keyframes, triggering
+    # MEDIA_ERR_SRC_NOT_SUPPORTED (4) on Samsung Orsay Maple2012 <video>.
+    ffmpeg_cmd = [
+        get_ffmpeg_binary(),
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-probesize', '1000000',
+        '-analyzeduration', '1500000',
+    ]
+
+    def _http_input_opts(inp: str) -> list:
+        return [
+            '-rw_timeout', '15000000',
+            '-reconnect', '1',
+            '-reconnect_streamed', '1',
+            '-reconnect_delay_max', '4',
+            '-reconnect_on_http_error', '4xx,5xx',
+            '-user_agent', user_agent,
+            '-i', inp,
+        ]
+
+    # Samsung Orsay HTML5 <video> hardware decoder pipeline requires video frames (H.264 Annex-B SPS/PPS)
+    # even when playing audio-only music tracks to initialize surface preroll and clock synchronization.
+    if not has_video and len(inputs) == 1:
+        ffmpeg_cmd.extend([
+            '-re', '-f', 'lavfi', '-i', 'color=c=black:s=640x360:r=5',
+        ])
+        ffmpeg_cmd.extend(_http_input_opts(inputs[0]))
+        ffmpeg_cmd.extend([
+            '-shortest',
+            '-map', '0:v:0',
+            '-map', '1:a:0?',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'stillimage', '-pix_fmt', 'yuv420p',
+        ])
+    else:
+        for inp in inputs:
+            ffmpeg_cmd.extend(_http_input_opts(inp))
+        if len(inputs) >= 2:
+            ffmpeg_cmd.extend(['-map', '0:v:0?', '-map', '1:a:0?'])
+        else:
+            ffmpeg_cmd.extend(['-map', '0:v:0?', '-map', '0:a?'])
+        if is_h264:
+            ffmpeg_cmd.extend(['-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb'])
+        else:
+            ffmpeg_cmd.extend([
+                '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+                '-pix_fmt', 'yuv420p', '-vf', "scale='min(1280,iw)':-2",
+            ])
+
+    ffmpeg_cmd.extend([
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        '-ar', '44100',
+        '-ac', '2',
+        '-avoid_negative_ts', 'make_zero',
+        '-max_muxing_queue_size', '1024',
+        '-f', 'mpegts',
+        '-flush_packets', '1',
+        '-max_delay', '500000',
+        '-mpegts_flags', '+resend_headers+initial_discontinuity',
+        'pipe:1'
+    ])
+
+    popen_kwargs = {
+        'stdout': subprocess.PIPE,
+        'stderr': subprocess.DEVNULL  # Critical: Prevents OOM memory leak from pipe buffers
+    }
+    if os.name != 'nt':
+        popen_kwargs['start_new_session'] = True
+
+    proc = subprocess.Popen(ffmpeg_cmd, **popen_kwargs)
+    cast_manager.set_active_process(proc)
+    sid = stream_tracker.begin_stream(
+        title=getattr(curr, 'title', 'Cast') or 'Cast',
+        kind=media_type,
+        url=getattr(curr, 'url', '') or '',
+    )
+
+    cleaned_up = [False]
+
+    def cleanup():
+        if cleaned_up[0]:
+            return
+        cleaned_up[0] = True
+        cast_manager.stop_active_stream(proc)
+        stream_tracker.end_stream(sid)
+
+    def generate():
+        read_chunk = getattr(proc.stdout, 'read1', proc.stdout.read)
+        try:
+            while True:
+                data = read_chunk(65536)
+                if not data:
+                    break
+                stream_tracker.record_chunk(sid, len(data))
+                yield data
+        except GeneratorExit:
+            pass
+        finally:
+            cleanup()
+
+    response = Response(generate(), mimetype='video/MP2T')
+    response.call_on_close(cleanup)
+    response.headers['Content-Disposition'] = 'inline; filename="cast_stream.ts"'
+    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    response.headers['X-Accel-Buffering'] = 'no'
+    response.headers['Accept-Ranges'] = 'none'
+    response.headers['Access-Control-Allow-Origin'] = '*'
+
+    return response

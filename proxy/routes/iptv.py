@@ -1,0 +1,488 @@
+"""IPTV Playlist (M3U/M3U8) Management Blueprint."""
+import base64
+import hashlib
+import json
+import os
+import re
+import ssl
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+from flask import Blueprint, Response, jsonify, request
+
+from core.channel_health import (
+    channel_id_for_url,
+    health_registry,
+    normalize_category,
+    parse_quality_from_name,
+)
+
+PLAYLISTS_DIR = Path(os.environ.get("PLAYLISTS_DIR", "/app/playlists"))
+CACHE_DIR = PLAYLISTS_DIR / "_cache"
+SOURCES_FILE = PLAYLISTS_DIR / "sources.json"
+
+iptv_bp = Blueprint("iptv", __name__, url_prefix="/api/iptv")
+
+_ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
+_GH_BLOB_RE = re.compile(r'^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$')
+_GIST_RE = re.compile(r'^https?://gist\.github\.com/([^/]+)/([0-9a-fA-F]+)(?:/.*)?$')
+
+
+def _normalize_playlist_url(url: str) -> str:
+    """Convert GitHub/Gist HTML URLs into direct raw download URLs."""
+    u = url.strip().split("#", 1)[0]
+    m_blob = _GH_BLOB_RE.match(u)
+    if m_blob:
+        owner, repo, rest = m_blob.groups()
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{rest}"
+    m_gist = _GIST_RE.match(u)
+    if m_gist:
+        user, gist_id = m_gist.groups()
+        return f"https://gist.githubusercontent.com/{user}/{gist_id}/raw"
+    return u
+
+
+def _cache_file_for_url(url: str) -> Path:
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+    return CACHE_DIR / f"{digest}.m3u"
+
+
+def _load_sources() -> List[Dict[str, str]]:
+    """Load saved remote M3U sources from sources.json."""
+    PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
+    if not SOURCES_FILE.is_file():
+        return []
+    try:
+        data = json.loads(SOURCES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_sources(sources: List[Dict[str, str]]) -> None:
+    """Persist remote M3U sources to sources.json."""
+    PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
+    SOURCES_FILE.write_text(json.dumps(sources, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _parse_m3u(text: str, source_name: str, max_items: int = 2000, priority: int = 0) -> List[Dict[str, Any]]:
+    """Parse M3U/M3U8 text into enriched channel dicts with category and quality."""
+    channels: List[Dict[str, Any]] = []
+    pending_name = ""
+    pending_group = source_name
+    pending_logo = ""
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            attrs = dict(_ATTR_RE.findall(line))
+            pending_group = attrs.get("group-title") or source_name
+            pending_logo = attrs.get("tvg-logo") or ""
+            comma_idx = line.find(",")
+            pending_name = line[comma_idx + 1:].strip() if comma_idx != -1 else "Canal"
+        elif line.startswith("#"):
+            continue
+        elif line.startswith("http://") or line.startswith("https://") or line.startswith("rtsp://"):
+            b64_stream = base64.b64encode(line.encode("utf-8")).decode("ascii")
+            logo_proxy = ""
+            if pending_logo:
+                b64_logo = base64.b64encode(pending_logo.encode("utf-8")).decode("ascii")
+                logo_proxy = f"/logo?b64={b64_logo}"
+            cname = pending_name or line
+            rec = health_registry.get_record(line)
+            probed_h = int(rec.get("height") or 0)
+            qual_label, height = parse_quality_from_name(cname, probed_h)
+            category = normalize_category(pending_group)
+            health_status = rec.get("status") or "unknown"
+            channels.append({
+                "id": channel_id_for_url(line),
+                "name": cname,
+                "group": category,
+                "rawGroup": pending_group or "Geral",
+                "quality": qual_label,
+                "height": height,
+                "health": health_status,
+                "avgKbps": rec.get("avg_kbps") or 0,
+                "stalls": rec.get("stalls") or 0,
+                "ttfbMs": rec.get("ttfb_ms") or 0,
+                "priority": priority,
+                "logo": logo_proxy,
+                "url": line,
+                "streamPath": f"/stream.ts?b64={b64_stream}",
+            })
+            pending_name = ""
+            pending_group = source_name
+            pending_logo = ""
+            if len(channels) >= max_items:
+                break
+
+    return channels
+
+
+def _fetch_and_cache_remote(url: str, source_name: str, max_items: int = 1200) -> Tuple[List[Dict[str, str]], str]:
+    """Stream-download remote M3U (handling large GitHub lists safely) and cache locally."""
+    norm_url = _normalize_playlist_url(url)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    req = urllib.request.Request(norm_url, headers={"User-Agent": "Mozilla/5.0"})
+    lines_buf: List[str] = ["#EXTM3U"]
+    pending_ext = ""
+    count = 0
+    bytes_read = 0
+    max_bytes = 16 * 1024 * 1024
+
+    with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+        while bytes_read < max_bytes and count < max_items:
+            raw_line = resp.readline(65536)
+            if not raw_line:
+                break
+            bytes_read += len(raw_line)
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+            if line.startswith("#EXTINF:"):
+                pending_ext = line
+            elif line.startswith("http://") or line.startswith("https://") or line.startswith("rtsp://"):
+                if not pending_ext:
+                    pending_ext = f"#EXTINF:-1 group-title=\"{source_name}\",Canal {count + 1}"
+                lines_buf.append(pending_ext)
+                lines_buf.append(line)
+                pending_ext = ""
+                count += 1
+
+    text = "\n".join(lines_buf) + "\n"
+    channels = _parse_m3u(text, source_name, max_items=max_items)
+    if channels:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _cache_file_for_url(norm_url).write_text(text, encoding="utf-8")
+    return channels, norm_url
+
+
+def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Collect channels across remote user sources and local .m3u playlists."""
+    PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
+    all_channels: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    for src in _load_sources():
+        raw_url = (src.get("url") or "").strip()
+        name = (src.get("name") or "IPTV").strip()
+        if not raw_url:
+            continue
+        norm_url = _normalize_playlist_url(raw_url)
+        cache_path = _cache_file_for_url(norm_url)
+        try:
+            if cache_path.is_file() and cache_path.stat().st_size > 20:
+                content = cache_path.read_text(encoding="utf-8", errors="ignore")
+                all_channels.extend(_parse_m3u(content, name, priority=0))
+            else:
+                parsed, _ = _fetch_and_cache_remote(norm_url, name)
+                all_channels.extend(parsed)
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+
+    local_files = sorted(
+        PLAYLISTS_DIR.glob("*.m3u*"),
+        key=lambda p: (1 if p.name == "br_gratis.m3u" else 0, p.name.lower()),
+    )
+    for m3u_file in local_files:
+        prio = 2 if m3u_file.name == "br_gratis.m3u" else 1
+        try:
+            content = m3u_file.read_text(encoding="utf-8", errors="ignore")
+            all_channels.extend(_parse_m3u(content, m3u_file.stem, priority=prio))
+        except Exception as exc:
+            errors.append(f"{m3u_file.name}: {exc}")
+
+    return all_channels, errors
+
+
+@iptv_bp.route("/channels", methods=["GET"])
+def list_channels():
+    """Return channels filtered by category, quality, search query, and health qualification."""
+    all_channels, errors = _collect_all_channels()
+
+    hide_bad = request.args.get("hide_bad", "1") != "0"
+    hide_unstable = request.args.get("hide_unstable", "0") == "1"
+    category_filter = (request.args.get("cat") or "").strip()
+    quality_filter = (request.args.get("qual") or "").strip().lower()
+    health_filter = (request.args.get("health") or "").strip().lower()
+    query = (request.args.get("q") or "").strip().lower()
+    allowed_health = {s.strip() for s in health_filter.split(",") if s.strip()} if health_filter else set()
+    if "bad" in allowed_health:
+        hide_bad = False
+
+    hidden_bad = 0
+    unstable_count = 0
+    ok_count = 0
+    visible_base: List[Dict[str, Any]] = []
+
+    for ch in all_channels:
+        h = ch["health"]
+        if h == "bad":
+            hidden_bad += 1
+            if hide_bad:
+                continue
+        elif h == "unstable":
+            unstable_count += 1
+            if hide_unstable:
+                continue
+        elif h == "ok":
+            ok_count += 1
+        visible_base.append(ch)
+
+    # Category & quality facets derived from active non-bad channels
+    cat_counts: Dict[str, int] = {}
+    qual_counts: Dict[str, int] = {}
+    for ch in visible_base:
+        cat_counts[ch["group"]] = cat_counts.get(ch["group"], 0) + 1
+        qual_counts[ch["quality"]] = qual_counts.get(ch["quality"], 0) + 1
+
+    filtered = visible_base
+    if category_filter and category_filter.lower() != "todas":
+        cf = category_filter.lower()
+        filtered = [c for c in filtered if c["group"].lower() == cf]
+
+    if quality_filter and quality_filter != "todas":
+        if quality_filter == "estaveis":
+            filtered = [c for c in filtered if c["health"] in ("ok", "unknown")]
+        elif quality_filter == "hd":
+            filtered = [c for c in filtered if c["quality"] in ("4K", "1080p", "720p")]
+        else:
+            filtered = [c for c in filtered if c["quality"].lower() == quality_filter]
+
+    if allowed_health:
+        filtered = [c for c in filtered if c["health"] in allowed_health]
+
+    if query:
+        filtered = [
+            c for c in filtered
+            if query in c["name"].lower() or query in c["group"].lower() or query in c["quality"].lower()
+        ]
+
+    # When reviewing unstable/bad specifically, prioritize unstable first; otherwise ok > unknown > unstable
+    if allowed_health and "unstable" in allowed_health:
+        review_rank = {"unstable": 0, "bad": 1, "unknown": 2, "ok": 3}
+        filtered.sort(key=lambda c: (review_rank.get(c["health"], 2), c["priority"]))
+    else:
+        health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
+        filtered.sort(key=lambda c: (c["priority"], health_rank.get(c["health"], 1)))
+
+    limit = min(500, max(1, int(request.args.get("limit", "300") or 300)))
+    categories_list = [
+        {"name": k, "count": v}
+        for k, v in sorted(cat_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    ]
+    qual_order = ["4K", "1080p", "720p", "480p", "SD", "Auto"]
+    qualities_list = [
+        {"name": qn, "count": qual_counts[qn]}
+        for qn in qual_order if qual_counts.get(qn)
+    ]
+
+    summary = health_registry.get_summary()
+    return jsonify({
+        "channels": filtered[:limit],
+        "total": len(filtered),
+        "categories": categories_list,
+        "qualities": qualities_list,
+        "stats": {
+            "raw_total": len(all_channels),
+            "hidden_bad": hidden_bad,
+            "unstable": unstable_count,
+            "ok": ok_count,
+            "iptv_version": summary["iptv_version"],
+            "cleanup": summary["cleanup"],
+        },
+        "sources": _load_sources(),
+        "errors": errors,
+    }), 200
+
+
+@iptv_bp.route("/playlist", methods=["POST"])
+def add_playlist():
+    """Save and immediately validate/cache an M3U playlist URL or raw M3U text."""
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    name = (payload.get("name") or "Minha Lista").strip()
+    url = (payload.get("url") or "").strip()
+    raw_text = (payload.get("content") or "").strip()
+
+    if raw_text:
+        parsed = _parse_m3u(raw_text, name)
+        if not parsed:
+            return jsonify({"error": "Nenhum canal valido encontrado no conteudo M3U."}), 400
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", name) or "lista"
+        PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
+        (PLAYLISTS_DIR / f"{safe_name}.m3u").write_text(raw_text, encoding="utf-8")
+        ver = health_registry.bump_iptv_version(f"Lista {name} adicionada (+{len(parsed)} canais)")
+        return jsonify({"ok": True, "saved_file": f"{safe_name}.m3u", "channels_found": len(parsed), "iptv_version": ver}), 200
+
+    if not url or not (url.startswith("http://") or url.startswith("https://")):
+        return jsonify({"error": "Informe uma URL http/https valida ou conteudo M3U"}), 400
+
+    try:
+        parsed, norm_url = _fetch_and_cache_remote(url, name)
+    except Exception as exc:
+        return jsonify({"error": f"Falha ao baixar lista: {exc}"}), 400
+
+    if not parsed:
+        return jsonify({"error": "Nenhum canal encontrado nessa URL (verifique se e um arquivo .m3u/.m3u8 direto)."}), 400
+
+    sources = [s for s in _load_sources() if _normalize_playlist_url(s.get("url") or "") != norm_url]
+    sources.insert(0, {"name": name, "url": norm_url})
+    _save_sources(sources)
+    ver = health_registry.bump_iptv_version(f"Lista {name} atualizada (+{len(parsed)} canais)")
+    # Auto-verify first batch of newly added list in background without blocking response
+    health_registry.start_background_cleanup(parsed[:150], probe_resolution=False)
+    return jsonify({
+        "ok": True,
+        "url": norm_url,
+        "channels_found": len(parsed),
+        "sources": sources,
+        "iptv_version": ver,
+    }), 200
+
+
+@iptv_bp.route("/playlist/remove", methods=["POST"])
+def remove_playlist():
+    """Remove one saved remote M3U URL and its cache."""
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    url = _normalize_playlist_url((payload.get("url") or "").strip())
+    sources = [s for s in _load_sources() if _normalize_playlist_url(s.get("url") or "") != url]
+    _save_sources(sources)
+    if url:
+        cf = _cache_file_for_url(url)
+        if cf.is_file():
+            cf.unlink(missing_ok=True)
+    ver = health_registry.bump_iptv_version("Lista removida")
+    return jsonify({"ok": True, "sources": sources, "iptv_version": ver}), 200
+
+
+@iptv_bp.route("/playlist/clear", methods=["POST", "DELETE"])
+def clear_playlists():
+    """Remove all saved remote M3U URLs and cached files."""
+    _save_sources([])
+    if CACHE_DIR.is_dir():
+        for cf in CACHE_DIR.glob("*.m3u"):
+            cf.unlink(missing_ok=True)
+    ver = health_registry.bump_iptv_version("Listas limpas")
+    return jsonify({"ok": True, "iptv_version": ver}), 200
+
+
+@iptv_bp.route("/feedback", methods=["POST"])
+def channel_feedback():
+    """Record live TV playback or reviewer qualification event."""
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    rec = health_registry.record_feedback(
+        url=(payload.get("url") or "").strip(),
+        cid=(payload.get("id") or "").strip(),
+        name=(payload.get("name") or "").strip(),
+        event=(payload.get("event") or "ok").strip(),
+        kbps=float(payload.get("kbps") or 0),
+        ttfb_ms=int(payload.get("ttfb_ms") or 0),
+        height=int(payload.get("height") or 0),
+        notify=bool(payload.get("notify", True)),
+    )
+    if not rec:
+        return jsonify({"error": "Informe 'id' ou 'url' do canal"}), 400
+    return jsonify({"ok": True, "record": rec, **health_registry.get_event_info()}), 200
+
+
+@iptv_bp.route("/review-slow", methods=["GET", "POST"])
+def review_slow_connections():
+    """Inspect or trigger the Slow-Connection Reviewer service."""
+    from core.slow_reviewer import CMD_FILE, STATUS_FILE, SlowConnectionReviewer
+    import threading
+    import time as _time
+
+    def _read_status() -> Dict[str, Any]:
+        try:
+            if STATUS_FILE.is_file():
+                data = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+                data["service_online"] = (int(_time.time()) - int(data.get("last_heartbeat") or 0)) <= 20
+                return data
+        except Exception:
+            pass
+        return {"service": "orsay-slow-reviewer", "service_online": False, "running": False}
+
+    if request.method == "GET":
+        return jsonify({"reviewer": _read_status(), "health": health_registry.get_summary()}), 200
+
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    action = (payload.get("action") or "start").strip().lower()
+    if action == "notify":
+        summary = (payload.get("summary") or "Revisao de conexoes concluida").strip()
+        recovered = int(payload.get("recovered") or 0)
+        ver = health_registry.notify_iptv_summary(summary, bump_version=(recovered > 0))
+        return jsonify({"ok": True, "iptv_version": ver}), 200
+
+    scope = (payload.get("scope") or "slow_and_bad").strip().lower()
+    st = _read_status()
+    if st.get("service_online"):
+        STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CMD_FILE.write_text(json.dumps({"scope": scope, "ts": int(_time.time())}), encoding="utf-8")
+        return jsonify({"ok": True, "dispatched": "orsay-slow-reviewer", "scope": scope, "reviewer": st}), 200
+
+    # Fallback in-process trigger if standalone reviewer container is stopped
+    def _bg() -> None:
+        SlowConnectionReviewer(proxy_url="http://127.0.0.1:7833").run_pass(
+            scope=scope, ignore_playback_pause=True
+        )
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return jsonify({"ok": True, "dispatched": "in_process_fallback", "scope": scope}), 200
+
+
+@iptv_bp.route("/cleanup", methods=["GET", "POST"])
+def cleanup_channels():
+    """Inspect health summary or launch background dead-channel/resolution cleanup."""
+    if request.method == "GET":
+        return jsonify(health_registry.get_summary()), 200
+
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    mode = (payload.get("mode") or "scan").strip().lower()
+    if mode == "reset":
+        health_registry.reset_qualifications()
+        return jsonify({"ok": True, **health_registry.get_summary()}), 200
+
+    all_channels, _ = _collect_all_channels()
+    target_list = all_channels[:400]
+    started = health_registry.start_background_cleanup(
+        target_list,
+        probe_resolution=(mode == "scan_res"),
+    )
+    return jsonify({
+        "ok": True,
+        "started": started,
+        **health_registry.get_summary(),
+    }), 200
+
+
+@iptv_bp.route("/events", methods=["GET"])
+def iptv_events_sse():
+    """Server-Sent Events stream pushing instant IPTV updates and cleanup notices to the TV."""
+    def event_stream():
+        info = health_registry.get_event_info()
+        last_ver = info["iptv_version"]
+        yield f"event: hello\ndata: {json.dumps(info)}\n\n"
+        try:
+            while True:
+                evt = health_registry.wait_for_event(last_ver, timeout=15.0)
+                if evt:
+                    last_ver = evt["iptv_version"]
+                    yield f"event: iptv_update\ndata: {json.dumps(evt)}\n\n"
+                else:
+                    yield ": keepalive\n\n"
+        except GeneratorExit:
+            return
+
+    resp = Response(event_stream(), mimetype="text/event-stream")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["X-Accel-Buffering"] = "no"
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
+health_registry.start_auto_scheduler(_collect_all_channels)
