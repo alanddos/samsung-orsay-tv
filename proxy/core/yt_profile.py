@@ -2,10 +2,12 @@
 import base64
 from datetime import datetime, timezone
 import json
+import math
 import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -59,6 +61,11 @@ def _default_profile() -> Dict[str, Any]:
         "watched_vids": [],
         "updated_at": 0,
     }
+
+
+def _norm_txt(raw: str) -> str:
+    s = unicodedata.normalize("NFKD", str(raw or ""))
+    return "".join(ch for ch in s if not unicodedata.combining(ch)).strip().lower()
 
 
 def _load_profile_locked() -> Dict[str, Any]:
@@ -189,12 +196,13 @@ def _ranked_channels_locked(profile: Dict[str, Any]) -> List[Tuple[str, Dict[str
     for key, rec in (profile.get("channels") or {}).items():
         if not isinstance(rec, dict):
             continue
-        base_score = float(rec.get("score") or rec.get("plays") or 1.0)
+        plays = max(1, int(rec.get("plays") or 1))
+        # Sublinear affinity so binging one channel or topic does not erase older favorite channels
+        base_score = min(4.5, 1.0 + math.log2(1.0 + plays))
         age_days = max(0.0, (now - float(rec.get("last_ts") or now)) / 86400.0)
-        # Mild recency boost + decay over weeks
-        eff_score = base_score * (1.0 / (1.0 + age_days * 0.12))
+        eff_score = base_score * (1.0 / (1.0 + age_days * 0.05))
         ranked.append((key, rec, eff_score))
-    ranked.sort(key=lambda item: item[2], reverse=True)
+    ranked.sort(key=lambda item: (item[2], int(item[1].get("last_ts") or 0)), reverse=True)
     return ranked
 
 
@@ -350,8 +358,8 @@ def refresh_feed_sync(
         fav_channels_meta: List[Dict[str, str]] = []
         channel_buckets: List[List[Dict[str, Any]]] = []
 
-        # 1) Fetch newest uploads for top 4 watched/favorite channels
-        for key, rec, _ in ranked[:4]:
+        # 1) Fetch newest uploads across up to 8 diverse watched/favorite channels
+        for key, rec, _ in ranked[:8]:
             cname = rec.get("name") or key
             cid = rec.get("channel_id") or ""
             if not cid and rec.get("last_vid"):
@@ -371,85 +379,125 @@ def refresh_feed_sync(
             uploads: List[Dict[str, Any]] = []
             if cid:
                 try:
-                    uploads = _fetch_channel_rss(cid, fallback_name=cname, limit=6)
+                    uploads = _fetch_channel_rss(cid, fallback_name=cname, limit=3)
                 except Exception:
                     uploads = []
             if not uploads and cname:
                 try:
-                    for it in search_fn(cname, 5):
+                    for it in search_fn(cname, 3):
                         uploads.append({**it, "source": "favorite_channel"})
                 except Exception:
                     pass
             if uploads:
                 channel_buckets.append(uploads)
 
-        # 2) Fetch similar channels / related recommendations from recent watched video(s)
-        similar_bucket: List[Dict[str, Any]] = []
-        for rv_vid in watched_list[:2]:
+        # 2) Fetch diverse similar/related recommendations across distinct favorite channels (not just the last click)
+        similar_buckets: List[List[Dict[str, Any]]] = []
+        seed_vids: List[str] = []
+        for _, rec, _ in ranked[:4]:
+            lv = (rec.get("last_vid") or "").strip()
+            if lv and lv not in seed_vids:
+                seed_vids.append(lv)
+        for wv in watched_list[:3]:
+            if len(seed_vids) >= 4:
+                break
+            if wv and wv not in seed_vids:
+                seed_vids.append(wv)
+
+        for rv_vid in seed_vids[:4]:
             try:
-                rels = related_fn(rv_vid, 8)
-                for it in rels:
-                    similar_bucket.append({**it, "source": "similar"})
+                rels = related_fn(rv_vid, 4)
+                if rels:
+                    similar_buckets.append([{**it, "source": "similar"} for it in rels])
             except Exception:
                 pass
 
-        # 3) History fallback bucket if watched profile has few channels
-        history_bucket: List[Dict[str, Any]] = []
-        if len(channel_buckets) < 2 and history:
-            for q in history[:2]:
+        # 3) Always blend recent saved search topics not already covered by watched channels (e.g. "pegadinhas")
+        history_buckets: List[List[Dict[str, Any]]] = []
+        fav_name_norms = [_norm_txt(m.get("name") or "") for m in fav_channels_meta if m.get("name")]
+        if history:
+            distinct_hist: List[str] = []
+            for q in history:
+                ql = _norm_txt(q)
+                if not ql or any(ql in fn or fn in ql for fn in fav_name_norms):
+                    continue
+                distinct_hist.append(q)
+                if len(distinct_hist) >= 3:
+                    break
+            if not distinct_hist and len(channel_buckets) < 2:
+                distinct_hist = history[:2]
+            for q in distinct_hist:
                 try:
-                    for it in search_fn(q, 6):
-                        history_bucket.append({**it, "source": "history"})
+                    q_items = [{**it, "source": "history"} for it in search_fn(q, 3)]
+                    if q_items:
+                        history_buckets.append(q_items)
                 except Exception:
                     pass
 
-        # Interleave: newest unwatched uploads from favorite channels first, then similar channels & history
+        # Balanced interleaving: cap max 2 items per channel so Page 1 (6 cards) represents ALL favorite interests
+        MAX_PER_CHANNEL_IN_FEED = 2
         combined: List[Dict[str, Any]] = []
         seen_vids: Set[str] = set()
+        channel_counts: Dict[str, int] = {}
 
-        def _append_if_new(item: Dict[str, Any], skip_watched: bool = True) -> None:
+        def _append_if_new(item: Dict[str, Any], skip_watched: bool = True, enforce_cap: bool = True) -> bool:
             vid = item.get("videoId") or ""
             if not vid or vid in seen_vids:
-                return
+                return False
             is_w = vid in watched_set
             if skip_watched and is_w:
-                return
+                return False
+            ch_key = (item.get("channelId") or item.get("channel") or "").strip().lower()
+            if enforce_cap and ch_key and channel_counts.get(ch_key, 0) >= MAX_PER_CHANNEL_IN_FEED:
+                return False
             seen_vids.add(vid)
+            if ch_key:
+                channel_counts[ch_key] = channel_counts.get(ch_key, 0) + 1
             clean_it = dict(item)
             clean_it.pop("sort_ts", None)
             clean_it["watched"] = is_w
             combined.append(clean_it)
+            return True
 
-        # Round-robin across favorite channels (unwatched first)
-        max_len = max((len(b) for b in channel_buckets), default=0)
-        for idx in range(max_len):
-            for bucket in channel_buckets:
+        # Round 1 & Round 2: mix favorite channels + distinct history searches evenly
+        primary_buckets = list(channel_buckets)
+        # Interleave search-history buckets gently alongside watched channels (1 slot per round)
+        for hb in history_buckets:
+            primary_buckets.append(hb)
+
+        max_primary = max((len(b) for b in primary_buckets), default=0)
+        for idx in range(max_primary):
+            for bucket in primary_buckets:
                 if idx < len(bucket):
-                    _append_if_new(bucket[idx], skip_watched=True)
+                    _append_if_new(bucket[idx], skip_watched=True, enforce_cap=True)
 
-        # Mix similar channels & history (unwatched)
-        for it in similar_bucket:
-            _append_if_new(it, skip_watched=True)
-        for it in history_bucket:
-            _append_if_new(it, skip_watched=True)
+        # Interleave capped diverse similar items after core channels/interests (up to 1 per channel in similar)
+        max_sim = max((len(b) for b in similar_buckets), default=0)
+        sim_added = 0
+        for idx in range(max_sim):
+            for sb in similar_buckets:
+                if idx < len(sb) and sim_added < 5:
+                    if _append_if_new(sb[idx], skip_watched=True, enforce_cap=True):
+                        sim_added += 1
 
-        # If user watched everything recent from favorite channels, backfill watched ones clearly marked
+        # Backfill with watched items or fallback buckets if feed still sparse (< 8)
         if len(combined) < 8:
-            for bucket in channel_buckets:
+            for bucket in primary_buckets:
                 for it in bucket:
-                    _append_if_new(it, skip_watched=False)
-            for it in similar_bucket:
-                _append_if_new(it, skip_watched=False)
+                    _append_if_new(it, skip_watched=False, enforce_cap=True)
+            for sb in similar_buckets:
+                for it in sb:
+                    _append_if_new(it, skip_watched=False, enforce_cap=True)
 
         mode = "default"
         if channel_buckets:
             mode = "personalized"
-        elif history_bucket:
+        elif history_buckets:
             mode = "history"
         else:
             try:
                 for it in search_fn("podcasts futebol noticias brasil", limit):
-                    _append_if_new(it, skip_watched=False)
+                    _append_if_new(it, skip_watched=False, enforce_cap=True)
             except Exception:
                 pass
 

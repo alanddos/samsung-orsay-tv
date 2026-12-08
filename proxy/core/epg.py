@@ -12,6 +12,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 import urllib.request
+import zlib
 
 from core.config import CACHE_DIR
 
@@ -20,7 +21,8 @@ WINDOW_PAST_SEC = 600   # keep programs active within last 10m
 WINDOW_FUTURE_SEC = 10 * 3600
 MAX_SLOTS_PER_CHANNEL = 8
 SHORT_EPG_TTL_SEC = 600
-MAX_XMLTV_BYTES = 24 * 1024 * 1024  # 24MB safety cap per feed
+MAX_XMLTV_BYTES = 6 * 1024 * 1024  # 6MB decompressed XMLTV safety cap (~600 channels)
+MAX_XMLTV_READ_SEC = 20.0          # Bounded network budget per EPG refresh
 
 _XTREAM_STREAM_RE = re.compile(
     r"^(https?://[^/\r\n]+)/(?:live/|movie/|series/)?([^/\r\n]+)/([^/\r\n]+)/(\d+)\.(?:ts|m3u8|mp4)(?:\?[^\r\n]*)?\r?$",
@@ -191,19 +193,33 @@ def _parse_xmltv_stream(
         f"{host}/xmltv.php?"
         f"username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}"
     )
-    req = urllib.request.Request(xmltv_url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
+    req = urllib.request.Request(
+        xmltv_url,
+        headers={
+            "User-Agent": "VLC/3.0.18 LibVLC/3.0.18",
+            "Accept-Encoding": "gzip, deflate",
+        },
+    )
     min_stop = now_ts - WINDOW_PAST_SEC
     max_start = now_ts + WINDOW_FUTURE_SEC
 
     buf = ""
     total_read = 0
     progs_kept = 0
+    t_start = time.monotonic()
+    decomp = None
 
-    with urllib.request.urlopen(req, timeout=25, context=_SSL_CTX) as resp:
-        while total_read < MAX_XMLTV_BYTES:
-            chunk = resp.read(65536)
-            if not chunk:
+    with urllib.request.urlopen(req, timeout=15, context=_SSL_CTX) as resp:
+        cenc = (resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in cenc or "deflate" in cenc:
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS if "gzip" in cenc else zlib.MAX_WBITS)
+        while total_read < MAX_XMLTV_BYTES and (time.monotonic() - t_start) < MAX_XMLTV_READ_SEC:
+            raw_chunk = resp.read(32768)
+            if not raw_chunk:
                 break
+            chunk = decomp.decompress(raw_chunk) if decomp else raw_chunk
+            if not chunk:
+                continue
             total_read += len(chunk)
             buf += chunk.decode("utf-8", errors="ignore")
 

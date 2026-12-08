@@ -779,7 +779,7 @@ var Main = {
         this.usbTypedInSearch = false;
         this.searchFocusIdx = 0;
         this.updateFocusUI();
-        if (hadText && (this.activeTab === 2 || this.activeTab === 3)) {
+        if (hadText && (this.activeTab === 0 || this.activeTab === 2 || this.activeTab === 3)) {
             this.reloadCurrentTab();
         }
     },
@@ -1475,7 +1475,8 @@ var Main = {
     playItemObj: function(it, skipHistoryPush) {
         if (!it) return;
         if (it.kind === "direct_ts") {
-            this.castMode = false;
+            var wasCast = this.castMode;
+        this.castMode = false;
             this.relatedItems = [];
             this.activeCastItem = null;
             this.openPlayer(it.title, it.sub, it.streamUrl, it);
@@ -1725,6 +1726,7 @@ var Main = {
         this.castSeekOffset = 0;
         this.castDuration = 0;
         this.pendingSeekTarget = null;
+        var wasCast = this.castMode;
         this.castMode = false;
         this.castHasNext = false;
         this.castQueueCount = 0;
@@ -1745,6 +1747,12 @@ var Main = {
         this.view = "browse";
         document.getElementById("playerView").style.display = "none";
         document.getElementById("browseView").style.display = "block";
+        if (wasCast) {
+            this.trayFeedItems = null;
+            if (this.activeTab === 0 && (!this.tabQueries[0] || this.tabQueries[0] === "")) {
+                this.loadTab(0, "");
+            }
+        }
         this.focusAnchor();
         this.updateFocusUI();
     },
