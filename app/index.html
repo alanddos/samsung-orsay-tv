@@ -45,6 +45,8 @@
             <span class="update-banner-btn">AZUL / OK: Atualizar</span>
         </div>
 
+        <div id="ytHistoryBar" class="iptv-filters" style="display:none;"></div>
+
         <div id="iptvFilters" class="iptv-filters" style="display:none;">
             <span id="filterBtn-0" class="filter-chip" onclick="Main.cycleCategory();"><span class="dot red"></span> Cat: Todas</span>
             <span id="filterBtn-1" class="filter-chip" onclick="Main.cycleQuality();"><span class="dot green"></span> Qual: Todas</span>
@@ -98,13 +100,14 @@
             <div class="loading-hint" id="loadHint">VERMELHO: Marcar canal ruim | VOLTAR: Fechar player</div>
         </div>
 
-        <div id="sideMenu" class="side-menu" style="display:none;">
-            <div class="side-menu-head">
-                <div class="side-menu-title" id="sideMenuTitle">CANAIS / LISTA</div>
-                <div class="side-menu-sub">CIM/BAIXO: Escolher | OK: Trocar | ESQ/VOLTAR: Ocultar</div>
+        <div id="bottomTray" class="bottom-tray" style="display:none;">
+            <div class="tray-head">
+                <span class="tray-title" id="trayTitle">RECOMENDADOS</span>
+                <span class="tray-counter" id="trayCounter">0 / 0</span>
+                <span class="tray-sub">ESQ/DIR: Escolher | OK: Tocar | CIMA: Abas/Buscas | VOLTAR: Fechar</span>
             </div>
-            <div id="sideMenuList" class="side-menu-list"></div>
-            <div id="sideMenuFoot" class="side-menu-foot">0 / 0</div>
+            <div id="traySections" class="tray-sections"></div>
+            <div id="trayCards" class="tray-cards"></div>
         </div>
 
         <div id="playerOsd" class="player-osd">
@@ -119,7 +122,7 @@
                 </div>
                 <div class="osd-controls">
                     <span id="osdTime">0:00 / --:--</span>
-                    <span class="osd-tips">CIMA/BAIXO: Trocar Canal | OK: Play/Pause | VERMELHO: Ruim | VOLTAR: Sair</span>
+                    <span class="osd-tips">BAIXO: Miniaturas &amp; Buscas | OK: Play/Pause | VERMELHO: Ruim | VOLTAR: Sair</span>
                 </div>
             </div>
         </div>

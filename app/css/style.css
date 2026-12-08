@@ -269,6 +269,7 @@ html, body {
 }
 
 .card-thumb-box {
+    position: relative;
     width: 100%;
     height: 98px;
     background-color: #0b0f17;
@@ -276,6 +277,42 @@ html, body {
     overflow: hidden;
     margin-bottom: 6px;
     text-align: center;
+}
+
+.badge-date {
+    position: absolute;
+    left: 4px;
+    bottom: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: bold;
+    background-color: rgba(15, 23, 42, 0.92);
+    color: #fde68a;
+    border: 1px solid #d97706;
+    line-height: 14px;
+}
+
+.badge-dur {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: bold;
+    background-color: rgba(0, 0, 0, 0.85);
+    color: #ffffff;
+    line-height: 14px;
+}
+
+.yt-hist-lbl {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: bold;
+    color: #93c5fd;
+    margin-right: 8px;
+    vertical-align: middle;
 }
 
 .card-thumb {
@@ -500,85 +537,150 @@ html, body {
     color: #94a3b8;
 }
 
-.side-menu {
+.bottom-tray {
     position: absolute;
     left: 0;
-    top: 0;
-    width: 320px;
-    height: 540px;
-    background-color: rgba(11, 15, 23, 0.94);
-    border-right: 2px solid #3b82f6;
-    z-index: 30;
-    padding: 12px 14px;
+    bottom: 0;
+    width: 960px;
+    height: 274px;
+    background-color: rgba(8, 12, 22, 0.96);
+    border-top: 2px solid #3b82f6;
+    z-index: 35;
+    padding: 10px 24px;
+    overflow: hidden;
 }
 
-.side-menu-head {
-    padding-bottom: 8px;
-    border-bottom: 1px solid #1e293b;
-    margin-bottom: 8px;
+.tray-head {
+    height: 24px;
+    line-height: 24px;
+    margin-bottom: 6px;
+    overflow: hidden;
 }
 
-.side-menu-title {
-    font-size: 16px;
+.tray-title {
+    font-size: 15px;
     font-weight: bold;
+    color: #ffffff;
+    margin-right: 12px;
+}
+
+.tray-counter {
+    float: right;
+    font-size: 13px;
+    font-weight: bold;
+    color: #93c5fd;
+    margin-left: 12px;
+}
+
+.tray-sub {
+    float: right;
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+.tray-sections {
+    width: 912px;
+    height: 32px;
+    margin-bottom: 8px;
+    overflow: hidden;
+    white-space: nowrap;
+}
+
+.tray-sec-btn {
+    display: inline-block;
+    height: 28px;
+    line-height: 24px;
+    padding: 0 10px;
+    margin-right: 6px;
+    font-size: 12px;
+    font-weight: bold;
+    border-radius: 5px;
+    background-color: #161e2e;
+    border: 2px solid #334155;
+    color: #cbd5e1;
+}
+
+.tray-sec-btn.active {
+    background-color: #1d4ed8;
+    border-color: #3b82f6;
     color: #ffffff;
 }
 
-.side-menu-sub {
-    font-size: 11px;
-    color: #93c5fd;
-    margin-top: 2px;
+.tray-sec-btn.focused {
+    background-color: #1e3a5f;
+    border-color: #fde68a;
+    color: #ffffff;
 }
 
-.side-menu-list {
-    height: 444px;
+.tray-cards {
+    width: 924px;
+    height: 186px;
     overflow: hidden;
 }
 
-.side-item {
-    height: 46px;
-    padding: 5px 10px;
-    margin-bottom: 3px;
-    border-radius: 5px;
-    background-color: #111827;
-    border: 2px solid transparent;
+.tray-card {
+    float: left;
+    width: 219px;
+    height: 182px;
+    margin-right: 12px;
+    padding: 6px;
+    border-radius: 8px;
+    background-color: #161e2e;
+    border: 3px solid #1e293b;
     overflow: hidden;
 }
 
-.side-item.current {
+.tray-card.current {
     border-color: #10b981;
 }
 
-.side-item.focused {
+.tray-card.focused {
     background-color: #1e3a5f;
     border-color: #60a5fa;
 }
 
-.side-item-name {
+.tray-thumb-box {
+    position: relative;
+    width: 100%;
+    height: 108px;
+    background-color: #0b0f17;
+    border-radius: 4px;
+    overflow: hidden;
+    margin-bottom: 6px;
+    text-align: center;
+}
+
+.tray-thumb {
+    width: 100%;
+    height: 108px;
+}
+
+.tray-tag {
+    width: 100%;
+    height: 108px;
+    line-height: 108px;
+    font-size: 18px;
+    font-weight: bold;
+    color: #60a5fa;
+    background-color: #0f172a;
+}
+
+.tray-card-title {
     font-size: 13px;
     font-weight: bold;
     color: #f8fafc;
-    height: 17px;
-    line-height: 17px;
+    height: 36px;
+    line-height: 18px;
     overflow: hidden;
-    white-space: nowrap;
 }
 
-.side-item-sub {
+.tray-card-sub {
     font-size: 11px;
     color: #94a3b8;
-    height: 15px;
-    line-height: 15px;
+    height: 16px;
+    line-height: 16px;
     overflow: hidden;
     white-space: nowrap;
-}
-
-.side-menu-foot {
-    padding-top: 6px;
-    border-top: 1px solid #1e293b;
-    font-size: 12px;
-    color: #94a3b8;
-    text-align: right;
 }
 
 .tv-kb-overlay {

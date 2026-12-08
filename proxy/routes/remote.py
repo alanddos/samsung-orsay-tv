@@ -87,6 +87,8 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <label>Buscar no YouTube pelo celular/PC e mandar para a TV</label>
       <input id="ytQuery" placeholder="Ex: Podpah, lo-fi, documentario..." onkeydown="if(event.key==='Enter') searchYt();" />
       <button onclick="searchYt()">Buscar</button>
+      <button class="sec" onclick="addYtHistoryFromInput()">Salvar Atalho na TV</button>
+      <div id="ytHistoryBox" class="meta" style="margin-top:8px;"></div>
       <div id="ytResults"></div>
     </div>
 
@@ -266,6 +268,11 @@ function playYt(idx) {
 function searchYt() {
   var q = document.getElementById('ytQuery').value.trim();
   if (!q) return;
+  fetch('/api/youtube/history', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({query: q})
+  }).then(() => loadYtHistory()).catch(() => {});
   document.getElementById('ytResults').innerHTML = 'Buscando...';
   fetch('/api/youtube/search?q=' + encodeURIComponent(q)).then(r => r.json()).then(list => {
     if (!Array.isArray(list) || !list.length) {
@@ -275,10 +282,55 @@ function searchYt() {
     window._ytItems = list;
     document.getElementById('ytResults').innerHTML = list.map((v, idx) =>
       '<div class="item"><div><div>' + esc(v.title) + '</div><div class="meta">' +
-      esc(v.channel || '') + (v.duration ? ' • ' + esc(v.duration) : '') +
+      esc(v.channel || '') +
+      (v.published ? ' • <strong style="color:#fde68a;">' + esc(v.published) + '</strong>' : '') +
+      (v.duration ? ' • ' + esc(v.duration) : '') +
       '</div></div><button onclick="playYt(' + idx + ')">Tocar</button></div>'
     ).join('');
   });
+}
+
+function loadYtHistory() {
+  fetch('/api/youtube/history').then(r => r.json()).then(d => {
+    var hist = (d && d.history) || [];
+    window._ytHistList = hist;
+    var box = document.getElementById('ytHistoryBox');
+    if (!box) return;
+    if (!hist.length) {
+      box.innerHTML = 'Atalhos na TV: <em>nenhum ainda (pesquise ou salve acima para aparecer no app da TV)</em>';
+      return;
+    }
+    box.innerHTML = 'Atalhos na TV: ' + hist.map((term, idx) =>
+      '<span style="display:inline-flex;align-items:center;gap:4px;margin:2px 6px 2px 0;padding:3px 8px;border-radius:999px;background:#0f172a;border:1px solid #334155;">' +
+      '<a href="javascript:void(0)" onclick="runHistSearch(' + idx + ')" style="color:#93c5fd;text-decoration:none;font-weight:600;">' + esc(term) + '</a>' +
+      '<a href="javascript:void(0)" onclick="delYtHistoryItem(' + idx + ')" style="color:#f87171;text-decoration:none;font-weight:700;margin-left:3px;" title="Remover">&times;</a>' +
+      '</span>'
+    ).join('');
+  }).catch(() => {});
+}
+
+function runHistSearch(idx) {
+  var term = (window._ytHistList || [])[idx];
+  if (!term) return;
+  document.getElementById('ytQuery').value = term;
+  searchYt();
+}
+
+function addYtHistoryFromInput() {
+  var q = document.getElementById('ytQuery').value.trim();
+  if (!q) return;
+  fetch('/api/youtube/history', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({query: q})
+  }).then(() => loadYtHistory());
+}
+
+function delYtHistoryItem(idx) {
+  var term = (window._ytHistList || [])[idx];
+  if (!term) return;
+  fetch('/api/youtube/history?q=' + encodeURIComponent(term), {method: 'DELETE'})
+    .then(() => loadYtHistory());
 }
 
 function loadM3uInfo() {
@@ -627,6 +679,7 @@ document.getElementById('chkAutoCleanup').addEventListener('change', function() 
 
 refreshStatus();
 loadM3uInfo();
+loadYtHistory();
 refreshSystem();
 setInterval(refreshStatus, 4000);
 setInterval(() => {
@@ -708,8 +761,8 @@ TV_PREVIEW_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="note">
-    <strong>Teclado do PC funciona direto na TV:</strong> Setas (&larr;&uarr;&darr;&rarr;), Enter = OK, Esc = Voltar, F1/F2/F3/F4 = Cores, letras/numeros pesquisam direto.
-    <em>Obs:</em> no Chrome o &lt;video&gt; HTML5 nao decodifica MPEG-TS ao vivo (na TV Samsung roda normal), mas toda a interface, busca YouTube, grades, menu e controle funcionam identicos.
+    <strong>Teclado do PC funciona direto na TV:</strong> Setas (&larr;&uarr;&darr;&rarr;), Enter = OK, Esc = Voltar, F1/F2/F3/F4 = Cores. No player, aperte <strong>&darr; (Baixo)</strong> para abrir a grade de miniaturas + pesquisas recentes.
+    <em>Obs:</em> no Chrome o &lt;video&gt; HTML5 nao decodifica MPEG-TS ao vivo (na TV Samsung roda normal), mas toda a interface, datas do YouTube, grades, pesquisas e controle funcionam identicos.
   </div>
 
 <script>

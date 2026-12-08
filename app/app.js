@@ -131,9 +131,16 @@ var Main = {
     isDiscovering: false,
     lastDiscoveryTs: 0,
     pollFailCount: 0,
+    ytHistory: [],
+    ytHistoryIdx: 0,
     sideMenuOpen: false,
     sideMenuIdx: 0,
     sideMenuTimer: null,
+    trayFocusArea: "cards",
+    traySections: [],
+    traySectionIdx: 0,
+    trayQueryCache: {},
+    trayLoading: false,
     evtSource: null,
     relatedItems: [],
     castHasNext: false,
@@ -177,6 +184,7 @@ var Main = {
         } catch (e2) {}
 
         this.focusAnchor();
+        this.loadLocalYtHistory();
         this.updateFocusUI();
         this.updateRemoteHint();
 
@@ -184,6 +192,7 @@ var Main = {
         this.resolveProxy(true, function(found) {
             if (found) {
                 logToPC("meutv_v2_onload proxy=" + PROXY_URL);
+                self.syncYtHistoryFromServer();
                 var tabIdx = self.activeTab;
                 var initQ = (tabIdx === 0)
                     ? ((self.tabQueries && self.tabQueries[0]) ? self.tabQueries[0] : "podcasts futebol noticias brasil")
@@ -767,10 +776,101 @@ var Main = {
         }
     },
 
+    loadLocalYtHistory: function() {
+        var raw = readPrefKey("meutv_yt_history");
+        if (!raw) return;
+        try {
+            var arr = JSON.parse(raw);
+            if (arr && arr.length) {
+                var clean = [];
+                for (var i = 0; i < arr.length && clean.length < 12; i++) {
+                    var s = String(arr[i] || "").replace(/^\s+|\s+$/g, "");
+                    if (s) clean.push(s);
+                }
+                this.ytHistory = clean;
+            }
+        } catch (e) {}
+    },
+
+    syncYtHistoryFromServer: function() {
+        var self = this;
+        this.xhrGet(PROXY_URL + "/api/youtube/history?_t=" + (new Date().getTime()), function(st, txt) {
+            if (st !== 200) return;
+            try {
+                var d = JSON.parse(txt);
+                var srv = (d && d.history) ? d.history : [];
+                if (srv.length > 0) {
+                    self.ytHistory = srv.slice(0, 12);
+                    writePrefKey("meutv_yt_history", JSON.stringify(self.ytHistory));
+                    self.updateFocusUI();
+                    if (self.sideMenuOpen) {
+                        self.buildTraySections();
+                        self.renderSideMenu();
+                    }
+                } else if (self.ytHistory && self.ytHistory.length > 0) {
+                    for (var i = self.ytHistory.length - 1; i >= 0; i--) {
+                        self.xhrPost(PROXY_URL + "/api/youtube/history", { query: self.ytHistory[i] });
+                    }
+                }
+            } catch (e) {}
+        });
+    },
+
+    saveYtSearchTerm: function(term) {
+        var clean = String(term || "").replace(/^\s+|\s+$/g, "");
+        if (!clean || clean.toLowerCase() === "podcasts futebol noticias brasil") return;
+        var low = clean.toLowerCase();
+        var next = [clean];
+        for (var i = 0; i < this.ytHistory.length && next.length < 12; i++) {
+            if (String(this.ytHistory[i] || "").toLowerCase() !== low) {
+                next.push(this.ytHistory[i]);
+            }
+        }
+        this.ytHistory = next;
+        this.ytHistoryIdx = 0;
+        writePrefKey("meutv_yt_history", JSON.stringify(next));
+        if (this.proxyOnline) {
+            this.xhrPost(PROXY_URL + "/api/youtube/history", { query: clean });
+        }
+        this.updateFocusUI();
+    },
+
+    getVisibleYtHistory: function() {
+        var out = [];
+        var usedChars = 10;
+        for (var i = 0; i < this.ytHistory.length && out.length < 6; i++) {
+            var t = String(this.ytHistory[i] || "");
+            if (!t) continue;
+            var labelLen = Math.min(18, t.length) + 4;
+            if (out.length >= 2 && (usedChars + labelLen) > 96) break;
+            usedChars += labelLen;
+            out.push(t);
+        }
+        return out;
+    },
+
+    selectYtHistoryChip: function(idx) {
+        var vis = this.getVisibleYtHistory();
+        if (idx < 0 || idx >= vis.length) return;
+        var term = vis[idx];
+        var inp = document.getElementById("searchInput");
+        if (inp) inp.value = term;
+        if (this.tabQueries) this.tabQueries[0] = term;
+        this.saveYtSearchTerm(term);
+        this.focusZone = "grid";
+        this.loadTab(0, term);
+        this.updateFocusUI();
+    },
+
     submitSearch: function() {
         this.usbTypedInSearch = false;
         this.focusAnchor();
         this.focusZone = "grid";
+        if (this.activeTab === 0) {
+            var inp = document.getElementById("searchInput");
+            var q = inp ? inp.value.replace(/^\s+|\s+$/g, "") : "";
+            if (q) this.saveYtSearchTerm(q);
+        }
         this.reloadCurrentTab();
     },
 
@@ -801,10 +901,20 @@ var Main = {
                         var arr = JSON.parse(txt);
                         var mapped = [];
                         for (var i = 0; i < arr.length; i++) {
+                            var pub = arr[i].published || "";
+                            var dur = arr[i].duration || "";
+                            var chName = arr[i].channel || "YouTube";
+                            var subParts = [chName];
+                            if (pub) subParts.push(pub);
+                            else if (dur) subParts.push(dur);
                             mapped.push({
                                 kind: "cast_video",
+                                videoId: arr[i].videoId || "",
                                 title: arr[i].title,
-                                sub: (arr[i].channel || "YouTube") + (arr[i].duration ? " • " + arr[i].duration : ""),
+                                sub: subParts.join(" • "),
+                                channel: chName,
+                                duration: dur,
+                                published: pub,
                                 thumb: arr[i].thumbnail ? (PROXY_URL + arr[i].thumbnail) : "",
                                 url: arr[i].url
                             });
@@ -971,6 +1081,12 @@ var Main = {
             var mediaHtml = it.thumb
                 ? '<img class="card-thumb" src="' + this.esc(it.thumb) + '" alt="" onerror="this.style.display=\'none\';" />'
                 : '<div class="card-tag">PLAY</div>';
+            if (it.published) {
+                mediaHtml += '<span class="badge-date">' + this.esc(it.published) + '</span>';
+            }
+            if (it.duration) {
+                mediaHtml += '<span class="badge-dur">' + this.esc(it.duration) + '</span>';
+            }
             html += '<div id="card-' + i + '" class="card" onclick="Main.playCard(' + i + ');">' +
                 '<div class="card-thumb-box">' + mediaHtml + '</div>' +
                 '<div class="card-title">' + this.esc(it.title) + '</div>' +
@@ -1010,9 +1126,11 @@ var Main = {
         if (rBtn) rBtn.className = (this.focusZone === "search" && this.searchFocusIdx === 4) ? "search-btn focused" : "search-btn";
 
         var fBar = document.getElementById("iptvFilters");
+        var ytBar = document.getElementById("ytHistoryBar");
         var vp = document.getElementById("gridViewport");
         if (fBar && vp) {
             if (this.activeTab === 2) {
+                if (ytBar) ytBar.style.display = "none";
                 fBar.style.display = "block";
                 vp.className = "grid-viewport with-filters";
                 var fb0 = document.getElementById("filterBtn-0");
@@ -1030,8 +1148,28 @@ var Main = {
                     fb2.innerHTML = '<span class="dot yellow"></span> Ocultar lentos: ' + (this.hideUnstable ? "SIM" : "NAO");
                     fb2.className = (this.focusZone === "filters" && this.filterFocusIdx === 2) ? "filter-chip focused" : "filter-chip";
                 }
+            } else if (this.activeTab === 0 && ytBar) {
+                fBar.style.display = "none";
+                var visHist = this.getVisibleYtHistory();
+                if (visHist.length > 0) {
+                    if (this.ytHistoryIdx >= visHist.length) this.ytHistoryIdx = 0;
+                    var yHtml = '<span class="yt-hist-lbl">Recentes:</span>';
+                    for (var hi = 0; hi < visHist.length; hi++) {
+                        var term = visHist[hi];
+                        var shortLbl = (term.length > 18) ? (term.substring(0, 16) + "..") : term;
+                        var hCls = (this.focusZone === "ytHistory" && this.ytHistoryIdx === hi) ? "filter-chip focused" : "filter-chip";
+                        yHtml += '<span class="' + hCls + '" onclick="Main.selectYtHistoryChip(' + hi + ');">' + this.esc(shortLbl) + '</span>';
+                    }
+                    ytBar.innerHTML = yHtml;
+                    ytBar.style.display = "block";
+                    vp.className = "grid-viewport with-filters";
+                } else {
+                    ytBar.style.display = "none";
+                    vp.className = "grid-viewport";
+                }
             } else {
                 fBar.style.display = "none";
+                if (ytBar) ytBar.style.display = "none";
                 vp.className = "grid-viewport";
             }
         }
@@ -1151,12 +1289,22 @@ var Main = {
                         for (var i = 0; i < arr.length; i++) {
                             var rv = arr[i];
                             if (!rv.url) continue;
+                            var rPub = rv.published || "";
+                            var rDur = rv.duration || "";
+                            var rCh = rv.channel || "YouTube";
+                            var rSub = [rCh];
+                            if (rPub) rSub.push(rPub);
+                            else if (rDur) rSub.push(rDur);
                             out.push({
                                 kind: "cast_video",
                                 isRelated: true,
                                 videoId: rv.videoId || "",
                                 title: rv.title,
-                                sub: "Recomendado • " + (rv.channel || "YouTube") + (rv.duration ? " • " + rv.duration : ""),
+                                channel: rCh,
+                                duration: rDur,
+                                published: rPub,
+                                thumb: rv.thumbnail ? (PROXY_URL + rv.thumbnail) : "",
+                                sub: rSub.join(" • "),
                                 url: rv.url
                             });
                         }
@@ -1560,43 +1708,168 @@ var Main = {
         this.renderKeyboard();
     },
 
-    getSideItems: function() {
+    buildTraySections: function(preserveId) {
+        var curId = preserveId || ((this.traySections && this.traySections[this.traySectionIdx]) ? this.traySections[this.traySectionIdx].id : "");
+        var secs = [];
         if (this.castMode) {
-            var combined = [];
+            secs.push({ id: "related", label: "Recomendados", kind: "related", query: "" });
+            if (this.items && this.items.length > 0 && this.activeTab <= 1) {
+                secs.push({ id: "results", label: "Busca Atual", kind: "results", query: "" });
+            }
             if (this.castQueueItems && this.castQueueItems.length > 1) {
-                combined = combined.concat(this.castQueueItems);
+                secs.push({ id: "playlist", label: "Playlist (" + this.castQueueItems.length + ")", kind: "playlist", query: "" });
             }
-            if (this.relatedItems && this.relatedItems.length > 0) {
-                combined = combined.concat(this.relatedItems);
+        } else {
+            var lbl = (this.activeTab === 3) ? "Arquivos PC" : "Canais IPTV";
+            secs.push({ id: "current", label: lbl, kind: "current", query: "" });
+        }
+
+        var maxHist = this.castMode ? 5 : 3;
+        var added = 0;
+        for (var i = 0; i < this.ytHistory.length && added < maxHist; i++) {
+            var q = String(this.ytHistory[i] || "");
+            if (!q) continue;
+            var shortQ = (q.length > 15) ? (q.substring(0, 13) + "..") : q;
+            secs.push({
+                id: "ytq:" + q,
+                label: (this.castMode ? "" : "YT: ") + shortQ,
+                kind: "yt_search",
+                query: q
+            });
+            added++;
+        }
+        this.traySections = secs;
+        if (curId) {
+            for (var k = 0; k < secs.length; k++) {
+                if (secs[k].id === curId) {
+                    this.traySectionIdx = k;
+                    break;
+                }
             }
-            if (combined.length > 0) return combined;
+        }
+        if (this.traySectionIdx >= secs.length) {
+            this.traySectionIdx = 0;
+        }
+        return secs;
+    },
+
+    getActiveTraySection: function() {
+        if (!this.traySections || this.traySections.length === 0) {
+            this.buildTraySections();
+        }
+        return this.traySections[this.traySectionIdx] || { id: "current", label: "Lista", kind: "current", query: "" };
+    },
+
+    getSideItems: function() {
+        var sec = this.getActiveTraySection();
+        if (sec.kind === "playlist") {
+            return this.castQueueItems || [];
+        }
+        if (sec.kind === "related") {
+            if (this.relatedItems && this.relatedItems.length > 0) return this.relatedItems;
+            return (this.activeTab <= 1 && this.items) ? this.items : [];
+        }
+        if (sec.kind === "yt_search") {
+            return (this.trayQueryCache && this.trayQueryCache[sec.query]) ? this.trayQueryCache[sec.query] : [];
         }
         return this.items || [];
     },
 
-    openSideMenu: function() {
-        var menu = document.getElementById("sideMenu");
-        if (!menu) return;
-        this.sideMenuOpen = true;
-        var list = this.getSideItems();
-        if (this.castMode && this.relatedItems && this.relatedItems.length > 0) {
-            this.sideMenuIdx = 0;
-        } else {
-            this.sideMenuIdx = (this.cardIdx >= 0 && this.cardIdx < list.length) ? this.cardIdx : 0;
+    selectTraySection: function(idx, dropToCards) {
+        if (!this.traySections || idx < 0 || idx >= this.traySections.length) return;
+        this.traySectionIdx = idx;
+        this.sideMenuIdx = 0;
+        var sec = this.traySections[idx];
+        var self = this;
+
+        if (sec.kind === "current" || sec.kind === "results") {
+            if (!this.castMode && sec.kind === "current" && this.items && this.cardIdx >= 0 && this.cardIdx < this.items.length) {
+                this.sideMenuIdx = this.cardIdx;
+            }
         }
-        menu.style.display = "block";
+
+        if (sec.kind === "yt_search") {
+            var chosenId = sec.id;
+            var qStr = sec.query;
+            this.saveYtSearchTerm(qStr);
+            this.buildTraySections(chosenId);
+            if (!this.trayQueryCache[qStr]) {
+                this.trayLoading = true;
+                if (dropToCards) this.trayFocusArea = "cards";
+                this.renderSideMenu();
+                this.resetSideMenuTimer();
+                this.xhrGet(PROXY_URL + "/api/youtube/search?limit=12&q=" + encodeURIComponent(qStr), function(st, txt) {
+                    self.trayLoading = false;
+                    if (st === 200) {
+                        try {
+                            var arr = JSON.parse(txt);
+                            var mapped = [];
+                            for (var i = 0; i < arr.length; i++) {
+                                var pub = arr[i].published || "";
+                                var dur = arr[i].duration || "";
+                                var ch = arr[i].channel || "YouTube";
+                                var subParts = [ch];
+                                if (pub) subParts.push(pub);
+                                else if (dur) subParts.push(dur);
+                                mapped.push({
+                                    kind: "cast_video",
+                                    isRelated: true,
+                                    videoId: arr[i].videoId || "",
+                                    title: arr[i].title,
+                                    channel: ch,
+                                    duration: dur,
+                                    published: pub,
+                                    thumb: arr[i].thumbnail ? (PROXY_URL + arr[i].thumbnail) : "",
+                                    sub: subParts.join(" • "),
+                                    url: arr[i].url
+                                });
+                            }
+                            self.trayQueryCache[qStr] = mapped;
+                        } catch (e) {}
+                    }
+                    if (self.sideMenuOpen) self.renderSideMenu();
+                });
+                return;
+            }
+        }
+
+        this.trayLoading = false;
+        if (dropToCards) this.trayFocusArea = "cards";
+        this.renderSideMenu();
+        this.resetSideMenuTimer();
+    },
+
+    openSideMenu: function() {
+        var tray = document.getElementById("bottomTray");
+        if (!tray) return;
+        this.sideMenuOpen = true;
+        this.trayFocusArea = "cards";
+        this.trayLoading = false;
+        this.traySectionIdx = 0;
+        this.traySections = [];
+        this.buildTraySections(this.castMode ? "related" : "current");
+        var list = this.getSideItems();
+        if (!this.castMode && this.cardIdx >= 0 && this.cardIdx < list.length) {
+            this.sideMenuIdx = this.cardIdx;
+        } else {
+            this.sideMenuIdx = 0;
+        }
+        var osd = document.getElementById("playerOsd");
+        if (osd) osd.style.display = "none";
+        tray.style.display = "block";
         this.renderSideMenu();
         this.resetSideMenuTimer();
     },
 
     closeSideMenu: function() {
         this.sideMenuOpen = false;
+        this.trayLoading = false;
         if (this.sideMenuTimer) {
             clearTimeout(this.sideMenuTimer);
             this.sideMenuTimer = null;
         }
-        var menu = document.getElementById("sideMenu");
-        if (menu) menu.style.display = "none";
+        var tray = document.getElementById("bottomTray");
+        if (tray) tray.style.display = "none";
     },
 
     resetSideMenuTimer: function() {
@@ -1605,60 +1878,83 @@ var Main = {
             if (Main.view === "player" && Main.sideMenuOpen) {
                 Main.closeSideMenu();
             }
-        }, 9000);
+        }, 15000);
     },
 
     renderSideMenu: function() {
-        var listEl = document.getElementById("sideMenuList");
-        var footEl = document.getElementById("sideMenuFoot");
-        var titleEl = document.getElementById("sideMenuTitle");
-        if (!listEl) return;
+        var secEl = document.getElementById("traySections");
+        var cardsEl = document.getElementById("trayCards");
+        var countEl = document.getElementById("trayCounter");
+        var titleEl = document.getElementById("trayTitle");
+        if (!cardsEl) return;
+
+        var secs = this.buildTraySections();
+        var activeSec = this.getActiveTraySection();
+
+        if (secEl) {
+            var sHtml = "";
+            for (var si = 0; si < secs.length; si++) {
+                var sCls = "tray-sec-btn";
+                if (si === this.traySectionIdx) sCls += " active";
+                if (this.trayFocusArea === "sections" && si === this.traySectionIdx) sCls += " focused";
+                sHtml += '<span class="' + sCls + '" onclick="Main.selectTraySection(' + si + ', true);">' + this.esc(secs[si].label) + '</span>';
+            }
+            secEl.innerHTML = sHtml;
+        }
 
         var list = this.getSideItems();
         var total = list.length;
         if (titleEl) {
-            if (this.castMode && this.castQueueItems && this.castQueueItems.length > 1) {
-                titleEl.innerHTML = "PLAYLIST (" + this.castQueueItems.length + ")";
-            } else if (this.castMode && this.relatedItems && this.relatedItems.length > 0) {
-                titleEl.innerHTML = "RECOMENDADOS (" + total + ")";
-            } else {
-                var tabNames = ["YouTube", "Musica", "Canais IPTV", "Arquivos PC"];
-                titleEl.innerHTML = this.esc(tabNames[this.activeTab] || "Lista") + " (" + total + ")";
-            }
+            titleEl.innerHTML = this.esc(activeSec.label.toUpperCase()) + " (" + total + ")";
         }
 
-        if (total === 0) {
-            listEl.innerHTML = '<div class="empty-msg" style="padding:20px;font-size:14px;">Lista vazia. Use o menu principal para buscar.</div>';
-            if (footEl) footEl.innerHTML = "0 / 0";
+        if (this.trayLoading && total === 0) {
+            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:16px;">Buscando videos no YouTube...</div>';
+            if (countEl) countEl.innerHTML = "...";
             return;
         }
 
-        var winSize = 9;
-        var half = 4;
-        var start = Math.max(0, this.sideMenuIdx - half);
-        var end = Math.min(total, start + winSize);
-        if (end - start < winSize) {
-            start = Math.max(0, end - winSize);
+        if (total === 0) {
+            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:15px;">Sem itens aqui ainda. Use CIMA para trocar de pesquisa ou VOLTAR.</div>';
+            if (countEl) countEl.innerHTML = "0 / 0";
+            return;
         }
+
+        if (this.sideMenuIdx >= total) this.sideMenuIdx = 0;
+        var winSize = 4;
+        var start = Math.floor(this.sideMenuIdx / winSize) * winSize;
+        var end = Math.min(total, start + winSize);
 
         var html = "";
         for (var i = start; i < end; i++) {
             var it = list[i];
-            var cls = "side-item";
-            var isCur = it.isQueue ? (it.queueIndex === this.castQueueIndex) : (!it.isRelated && !this.castMode && i === this.cardIdx);
+            var cls = "tray-card";
+            var isCur = it.isQueue ? (it.queueIndex === this.castQueueIndex) : (activeSec.kind === "current" && !this.castMode && i === this.cardIdx);
             if (isCur) cls += " current";
-            if (i === this.sideMenuIdx) cls += " focused";
-            var prefix = isCur ? "&#9654; " : (it.isQueue ? ((it.queueIndex + 1) + ". ") : (it.isRelated ? "[REC] " : ((i + 1) + ". ")));
+            if (this.trayFocusArea === "cards" && i === this.sideMenuIdx) cls += " focused";
+
+            var thumbHtml = it.thumb
+                ? '<img class="tray-thumb" src="' + this.esc(it.thumb) + '" alt="" onerror="this.style.display=\'none\';" />'
+                : '<div class="tray-tag">' + (it.kind === "direct_ts" ? "TV" : "PLAY") + '</div>';
+            if (it.published) {
+                thumbHtml += '<span class="badge-date">' + this.esc(it.published) + '</span>';
+            }
+            if (it.duration) {
+                thumbHtml += '<span class="badge-dur">' + this.esc(it.duration) + '</span>';
+            }
+            var prefix = isCur ? "&#9654; " : "";
             html += '<div class="' + cls + '" onclick="Main.selectSideItem(' + i + ');">' +
-                '<div class="side-item-name">' + prefix + this.esc(it.title) + '</div>' +
-                '<div class="side-item-sub">' + this.esc(it.sub) + '</div>' +
+                '<div class="tray-thumb-box">' + thumbHtml + '</div>' +
+                '<div class="tray-card-title">' + prefix + this.esc(it.title) + '</div>' +
+                '<div class="tray-card-sub">' + this.esc(it.sub) + '</div>' +
                 '</div>';
         }
-        listEl.innerHTML = html;
-        if (footEl) footEl.innerHTML = (this.sideMenuIdx + 1) + " / " + total;
+        cardsEl.innerHTML = html;
+        if (countEl) countEl.innerHTML = (this.sideMenuIdx + 1) + " / " + total;
     },
 
     selectSideItem: function(idx) {
+        var sec = this.getActiveTraySection();
         var list = this.getSideItems();
         if (idx < 0 || idx >= list.length) return;
         this.closeSideMenu();
@@ -1671,7 +1967,7 @@ var Main = {
             });
             return;
         }
-        if (!chosen.isRelated && !(this.castMode && this.relatedItems.length > 0)) {
+        if (sec.kind === "current" || sec.kind === "results") {
             this.cardIdx = idx;
         }
         this.playItemObj(chosen);
@@ -1999,7 +2295,30 @@ var Main = {
             }
             if (this.sideMenuOpen) {
                 var sideList = this.getSideItems();
-                if (isUp) {
+                if (isReturn) {
+                    this.closeSideMenu();
+                    return false;
+                }
+                if (this.trayFocusArea === "sections") {
+                    var secCount = (this.traySections && this.traySections.length) ? this.traySections.length : 0;
+                    if (isLeft && secCount > 0) {
+                        var nextSecL = (this.traySectionIdx > 0) ? (this.traySectionIdx - 1) : (secCount - 1);
+                        this.selectTraySection(nextSecL, false);
+                    } else if (isRight && secCount > 0) {
+                        var nextSecR = (this.traySectionIdx + 1) % secCount;
+                        this.selectTraySection(nextSecR, false);
+                    } else if (isDown) {
+                        this.trayFocusArea = "cards";
+                        this.renderSideMenu();
+                        this.resetSideMenuTimer();
+                    } else if (isEnter) {
+                        this.selectTraySection(this.traySectionIdx, true);
+                    } else if (isUp) {
+                        this.closeSideMenu();
+                    }
+                    return false;
+                }
+                if (isLeft) {
                     if (sideList.length > 0) {
                         this.sideMenuIdx = (this.sideMenuIdx > 0) ? (this.sideMenuIdx - 1) : (sideList.length - 1);
                         this.renderSideMenu();
@@ -2007,7 +2326,7 @@ var Main = {
                     this.resetSideMenuTimer();
                     return false;
                 }
-                if (isDown) {
+                if (isRight) {
                     if (sideList.length > 0) {
                         this.sideMenuIdx = (this.sideMenuIdx + 1) % sideList.length;
                         this.renderSideMenu();
@@ -2015,12 +2334,24 @@ var Main = {
                     this.resetSideMenuTimer();
                     return false;
                 }
-                if (isEnter) {
-                    this.selectSideItem(this.sideMenuIdx);
+                if (isUp) {
+                    this.trayFocusArea = "sections";
+                    this.renderSideMenu();
+                    this.resetSideMenuTimer();
                     return false;
                 }
-                if (isLeft || isRight || isReturn) {
-                    this.closeSideMenu();
+                if (isDown) {
+                    if (sideList.length > 4) {
+                        this.sideMenuIdx = (this.sideMenuIdx + 4) % sideList.length;
+                        this.renderSideMenu();
+                    } else {
+                        this.closeSideMenu();
+                    }
+                    this.resetSideMenuTimer();
+                    return false;
+                }
+                if (isEnter) {
+                    this.selectSideItem(this.sideMenuIdx);
                     return false;
                 }
                 if (code === KEY_STOP || code === 413) {
@@ -2197,6 +2528,9 @@ var Main = {
                 if (this.activeTab === 2) {
                     this.focusZone = "filters";
                     this.filterFocusIdx = 0;
+                } else if (this.activeTab === 0 && this.getVisibleYtHistory().length > 0) {
+                    this.focusZone = "ytHistory";
+                    this.ytHistoryIdx = 0;
                 } else {
                     this.focusZone = (this.items.length > 0) ? "grid" : "tabs";
                 }
@@ -2248,7 +2582,7 @@ var Main = {
         }
 
         if (isReturn) {
-            if (this.focusZone === "grid" || this.focusZone === "filters") {
+            if (this.focusZone === "grid" || this.focusZone === "filters" || this.focusZone === "ytHistory") {
                 this.focusZone = "tabs";
                 this.updateFocusUI();
             } else if (widgetAPI && widgetAPI.sendReturnEvent) {
@@ -2296,6 +2630,10 @@ var Main = {
                     this.focusZone = "filters";
                     this.filterFocusIdx = 0;
                     this.updateFocusUI();
+                } else if (this.activeTab === 0 && this.getVisibleYtHistory().length > 0) {
+                    this.focusZone = "ytHistory";
+                    this.ytHistoryIdx = 0;
+                    this.updateFocusUI();
                 } else if (this.items.length > 0) {
                     this.focusZone = "grid";
                     this.updateFocusUI();
@@ -2305,6 +2643,29 @@ var Main = {
                 else if (this.searchFocusIdx === 2) this.submitSearch();
                 else if (this.searchFocusIdx === 3) this.clearSearch();
                 else if (this.searchFocusIdx === 4) this.reloadCurrentTab();
+            }
+            return false;
+        }
+
+        if (this.focusZone === "ytHistory") {
+            var visH = this.getVisibleYtHistory();
+            if (isLeft && visH.length > 0) {
+                this.ytHistoryIdx = (this.ytHistoryIdx > 0) ? (this.ytHistoryIdx - 1) : (visH.length - 1);
+                this.updateFocusUI();
+            } else if (isRight && visH.length > 0) {
+                this.ytHistoryIdx = (this.ytHistoryIdx + 1) % visH.length;
+                this.updateFocusUI();
+            } else if (isUp) {
+                this.focusZone = "search";
+                this.searchFocusIdx = 1;
+                this.updateFocusUI();
+            } else if (isDown) {
+                if (this.items.length > 0) {
+                    this.focusZone = "grid";
+                    this.updateFocusUI();
+                }
+            } else if (isEnter) {
+                this.selectYtHistoryChip(this.ytHistoryIdx);
             }
             return false;
         }
@@ -2346,6 +2707,9 @@ var Main = {
                 } else if (this.activeTab === 2) {
                     this.focusZone = "filters";
                     this.filterFocusIdx = 0;
+                } else if (this.activeTab === 0 && this.getVisibleYtHistory().length > 0) {
+                    this.focusZone = "ytHistory";
+                    this.ytHistoryIdx = 0;
                 } else {
                     this.focusZone = "search";
                     this.searchFocusIdx = 1;
