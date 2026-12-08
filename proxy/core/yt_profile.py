@@ -447,7 +447,8 @@ def refresh_feed_sync(
             is_w = vid in watched_set
             if skip_watched and is_w:
                 return False
-            ch_key = (item.get("channelId") or item.get("channel") or "").strip().lower()
+            # Key by normalized channel name so RSS (with channelId) and search/related (name only) share the cap
+            ch_key = _norm_txt(item.get("channel") or item.get("channelId") or "")
             if enforce_cap and ch_key and channel_counts.get(ch_key, 0) >= MAX_PER_CHANNEL_IN_FEED:
                 return False
             seen_vids.add(vid)
