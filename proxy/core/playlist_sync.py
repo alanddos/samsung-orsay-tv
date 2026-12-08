@@ -226,6 +226,30 @@ def _count_extinf_channels(text: str) -> int:
     return sum(1 for ln in text.splitlines() if ln.strip().startswith("#EXTINF:"))
 
 
+def _trim_m3u_entries(text: str, max_items: int = 2000) -> Tuple[str, int]:
+    """Keep #EXTM3U header plus up to max_items channel entries so mobile CPU parses <0.5s."""
+    out_lines: List[str] = ["#EXTM3U"]
+    kept = 0
+    seen_entry = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.upper().startswith("#EXTM3U"):
+            continue
+        out_lines.append(line)
+        if not line.startswith("#") and (
+            line.startswith("http://") or line.startswith("https://") or line.startswith("rtsp://")
+        ):
+            kept += 1
+            seen_entry = True
+            if kept >= max_items:
+                break
+        elif line.startswith("#EXTINF:"):
+            seen_entry = True
+    if not seen_entry:
+        return text, 0
+    return "\n".join(out_lines) + "\n", kept
+
+
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -358,24 +382,25 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
                     force_download=file_missing or (c_status == "ok" and entry["sha"] != prev_sha),
                 )
                 if r_status == "ok":
-                    cnt = _count_extinf_channels(txt)
-                    if cnt >= 1:
+                    raw_cnt = _count_extinf_channels(txt)
+                    if raw_cnt >= 1:
+                        trimmed_txt, kept_cnt = _trim_m3u_entries(txt, max_items=2000)
                         old_text = ""
                         try:
                             if tpath.is_file():
                                 old_text = tpath.read_text(encoding="utf-8", errors="ignore")
                         except Exception:
                             pass
-                        changed_bytes = (txt != old_text)
+                        changed_bytes = (trimmed_txt != old_text)
                         if changed_bytes or file_missing:
-                            _write_atomic(tpath, txt)
+                            _write_atomic(tpath, trimmed_txt)
                             entry["last_updated"] = now_ts
                             entry["last_status"] = "updated"
-                            updated_labels.append(f"{tgt['label']} ({cnt})")
+                            updated_labels.append(f"{tgt['label']} ({kept_cnt})")
                         else:
                             entry["last_status"] = "unchanged"
                             unchanged_count += 1
-                        entry["channels_count"] = cnt
+                        entry["channels_count"] = kept_cnt or raw_cnt
                         if new_raw_etag:
                             entry["raw_etag"] = new_raw_etag
                     else:
