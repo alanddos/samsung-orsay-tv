@@ -14,10 +14,12 @@ import os
 import re
 import ssl
 import threading
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.config import ytdlp_cookie_opts
 from core.process import kill_process, release_os_memory
 
 
@@ -377,6 +379,7 @@ class CastManager:
                 'playlistend': 25,
                 'ignoreerrors': True,
             }
+            ydl_opts.update(ytdlp_cookie_opts())
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 data = ydl.extract_info(url, download=False)
             entries = (data or {}).get('entries') or []
@@ -630,13 +633,30 @@ class CastManager:
                 'no_warnings': True,
                 'noplaylist': True,
                 'remote_components': ['ejs:github'],
+                # tv_embedded/android avoid the web client's "Sign in to confirm you're not a bot"
+                # wall and return H.264 (avc1) + AAC formats ideal for the Samsung Orsay decoder.
+                'extractor_args': {'youtube': {'player_client': ['tv_embedded', 'android']}},
             }
+            ydl_opts.update(ytdlp_cookie_opts())
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if not info:
-                    raise ValueError("yt-dlp returned empty metadata")
+            info = None
+            last_err = None
+            for _attempt in range(3):
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=False)
+                    if info:
+                        break
+                except Exception as _e:
+                    last_err = _e
+                    info = None
+                    time.sleep(0.8)
+            if not info:
+                if last_err is not None:
+                    raise last_err
+                raise ValueError("yt-dlp returned empty metadata")
 
+            if info:
                 title = info.get('title')
                 duration = info.get('duration')
                 thumbnail = info.get('thumbnail')
@@ -705,7 +725,7 @@ class CastManager:
                         self.error_message = None
                         print(f"[OrsayCast] #{item_id} ready ({media_type}): {title} by {artist} (lyrics={bool(lyrics)})")
 
-                should_record = (media_type == 'video' and (info.get('id') or artist or info.get('channel_id')))
+                should_record = (media_type in ('video', 'music') and (info.get('id') or artist or info.get('channel_id')))
                 with self.lock:
                     still_valid = (self.status != 'idle' and self._cast_epoch == expected_epoch)
                 if should_record and still_valid:

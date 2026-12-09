@@ -68,6 +68,41 @@ def _norm_txt(raw: str) -> str:
     return "".join(ch for ch in s if not unicodedata.combining(ch)).strip().lower()
 
 
+_GERMAN_UMLAUTS = re.compile(r"[äöüßÄÖÜ]")
+_FOREIGN_MARKERS = (
+    "sagen", "moskau", "danke", "bitte", " offiziell", "musikvideo",
+    " und ", " der ", " die ", " das ", " mit ", " für ", " nicht",
+    " ich ", " sie ", " ein ", " eine ", " was ", " ist ", " wie ",
+)
+
+
+def _looks_foreign_title(title: str) -> bool:
+    """True when a title is clearly not Portuguese/English/Spanish (German, Cyrillic, CJK...).
+
+    Used to keep the personalized feed free of drifted foreign content that has
+    nothing to do with the user's watched interests.
+    """
+    t = str(title or "").strip()
+    if not t:
+        return False
+    if _GERMAN_UMLAUTS.search(t):
+        return True
+    low = t.lower()
+    for marker in _FOREIGN_MARKERS:
+        if marker in low:
+            return True
+    for ch in t:
+        o = ord(ch)
+        if (
+            0x0400 <= o <= 0x04FF  # Cyrillic
+            or 0x4E00 <= o <= 0x9FFF  # CJK
+            or 0x0600 <= o <= 0x06FF  # Arabic
+            or 0x0590 <= o <= 0x05FF  # Hebrew
+        ):
+            return True
+    return False
+
+
 def _load_profile_locked() -> Dict[str, Any]:
     try:
         if PROFILE_FILE.is_file():
@@ -199,8 +234,11 @@ def _ranked_channels_locked(profile: Dict[str, Any]) -> List[Tuple[str, Dict[str
         plays = max(1, int(rec.get("plays") or 1))
         # Sublinear affinity so binging one channel or topic does not erase older favorite channels
         base_score = min(4.5, 1.0 + math.log2(1.0 + plays))
-        age_days = max(0.0, (now - float(rec.get("last_ts") or now)) / 86400.0)
-        eff_score = base_score * (1.0 / (1.0 + age_days * 0.05))
+        # Strong recency decay (hours) so what you watched NOW dominates the feed
+        # and stale interests (old prank/search binges) stop crowding out fresh ones.
+        age_hours = max(0.0, (now - float(rec.get("last_ts") or now)) / 3600.0)
+        recency = 1.0 / (1.0 + age_hours * 0.25)
+        eff_score = base_score * recency
         ranked.append((key, rec, eff_score))
     ranked.sort(key=lambda item: (item[2], int(item[1].get("last_ts") or 0)), reverse=True)
     return ranked
@@ -391,44 +429,48 @@ def refresh_feed_sync(
             if uploads:
                 channel_buckets.append(uploads)
 
-        # 2) Fetch diverse similar/related recommendations across distinct favorite channels (not just the last click)
+        # 2) Fetch a few similar/related recommendations seeded ONLY by the user's top
+        # interests (most-watched channels), so the feed never drifts into unrelated
+        # foreign content.
         similar_buckets: List[List[Dict[str, Any]]] = []
         seed_vids: List[str] = []
-        for _, rec, _ in ranked[:4]:
+        for _, rec, _ in ranked[:2]:
             lv = (rec.get("last_vid") or "").strip()
             if lv and lv not in seed_vids:
                 seed_vids.append(lv)
-        for wv in watched_list[:3]:
-            if len(seed_vids) >= 4:
+        for wv in watched_list[:1]:
+            if len(seed_vids) >= 2:
                 break
             if wv and wv not in seed_vids:
                 seed_vids.append(wv)
 
-        for rv_vid in seed_vids[:4]:
+        for rv_vid in seed_vids[:2]:
             try:
-                rels = related_fn(rv_vid, 4)
+                rels = related_fn(rv_vid, 3)
                 if rels:
                     similar_buckets.append([{**it, "source": "similar"} for it in rels])
             except Exception:
                 pass
 
-        # 3) Always blend recent saved search topics not already covered by watched channels (e.g. "pegadinhas")
+        # 3) Blend a SINGLE recent saved search topic only as a light accent, and only
+        # when watched channels are sparse — stale searches (old prank/nomade binges)
+        # must never crowd out the channels you're actually watching now.
         history_buckets: List[List[Dict[str, Any]]] = []
         fav_name_norms = [_norm_txt(m.get("name") or "") for m in fav_channels_meta if m.get("name")]
-        if history:
+        if history and len(channel_buckets) < 3:
             distinct_hist: List[str] = []
             for q in history:
                 ql = _norm_txt(q)
                 if not ql or any(ql in fn or fn in ql for fn in fav_name_norms):
                     continue
                 distinct_hist.append(q)
-                if len(distinct_hist) >= 3:
+                if len(distinct_hist) >= 1:
                     break
             if not distinct_hist and len(channel_buckets) < 2:
-                distinct_hist = history[:2]
+                distinct_hist = history[:1]
             for q in distinct_hist:
                 try:
-                    q_items = [{**it, "source": "history"} for it in search_fn(q, 3)]
+                    q_items = [{**it, "source": "history"} for it in search_fn(q, 2)]
                     if q_items:
                         history_buckets.append(q_items)
                 except Exception:
@@ -443,6 +485,10 @@ def refresh_feed_sync(
         def _append_if_new(item: Dict[str, Any], skip_watched: bool = True, enforce_cap: bool = True) -> bool:
             vid = item.get("videoId") or ""
             if not vid or vid in seen_vids:
+                return False
+            # Keep the feed free of drifted foreign content (German/cyrillic/CJK titles)
+            # that has nothing to do with the user's watched interests.
+            if _looks_foreign_title(item.get("title") or ""):
                 return False
             is_w = vid in watched_set
             if skip_watched and is_w:
@@ -477,7 +523,7 @@ def refresh_feed_sync(
         sim_added = 0
         for idx in range(max_sim):
             for sb in similar_buckets:
-                if idx < len(sb) and sim_added < 5:
+                if idx < len(sb) and sim_added < 3:
                     if _append_if_new(sb[idx], skip_watched=True, enforce_cap=True):
                         sim_added += 1
 

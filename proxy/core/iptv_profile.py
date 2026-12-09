@@ -118,6 +118,7 @@ def record_iptv_watch(
                 "name": resolved_name,
                 "group": resolved_group,
                 "logo": (logo or "").strip(),
+                "url": clean_url,
                 "watch_sec": 0.0,
                 "sessions": 0,
                 "last_watched": now_ts,
@@ -125,6 +126,7 @@ def record_iptv_watch(
             channels[cid] = cur
 
         cur["cid"] = cid
+        cur["url"] = clean_url
         if resolved_name:
             cur["name"] = resolved_name
         if resolved_group:
@@ -230,6 +232,7 @@ def get_favorites_summary(limit: int = 30) -> List[Dict[str, Any]]:
                 "name": entry.get("name") or f"Canal {cid[:6]}",
                 "group": entry.get("group") or "IPTV",
                 "logo": entry.get("logo") or "",
+                "url": entry.get("url") or "",
                 "watch_sec": wsec,
                 "watch_label": fmt_watch_time(wsec),
                 "sessions": int(entry.get("sessions") or 0),
@@ -237,6 +240,71 @@ def get_favorites_summary(limit: int = 30) -> List[Dict[str, Any]]:
             })
         items.sort(key=lambda c: (-c["watch_sec"], -c["last_watched"]))
         return items[:limit]
+
+
+def is_favorite_channel(cid: str = "", url: str = "") -> bool:
+    """Return True if a channel is currently marked or tracked in Favorites."""
+    clean_url = (url or "").strip()
+    key = (cid or "").strip() or (channel_id_for_url(clean_url) if clean_url else "")
+    if not key:
+        return False
+    with _lock:
+        data = _load_profile_locked()
+        entry = (data.get("channels") or {}).get(key)
+        if not isinstance(entry, dict):
+            return False
+        return bool(entry.get("manual_fav")) or float(entry.get("watch_sec") or 0) > 0
+
+
+def add_favorite_channel(
+    url: str = "",
+    cid: str = "",
+    name: str = "",
+    group: str = "",
+    logo: str = "",
+) -> Dict[str, Any] | None:
+    """Pin or add an IPTV channel directly to Favorites (survives across Home/App/Tray)."""
+    clean_url = (url or "").strip()
+    key = (cid or "").strip() or (channel_id_for_url(clean_url) if clean_url else "")
+    if not key:
+        return None
+    rec = health_registry.get_record(clean_url) if clean_url else None
+    rec_name = (rec.get("name") or "") if isinstance(rec, dict) else ""
+    rec_group = (rec.get("group") or "") if isinstance(rec, dict) else ""
+    resolved_name = (name or rec_name or "").strip()
+    resolved_group = (group or rec_group or "IPTV").strip()
+    now_ts = int(time.time())
+    with _lock:
+        data = _load_profile_locked()
+        channels = data.setdefault("channels", {})
+        cur = channels.get(key)
+        if not isinstance(cur, dict):
+            cur = {
+                "cid": key,
+                "name": resolved_name,
+                "group": resolved_group,
+                "logo": (logo or "").strip(),
+                "url": clean_url,
+                "watch_sec": 60.0,
+                "sessions": 1,
+                "last_watched": now_ts,
+            }
+            channels[key] = cur
+        cur["cid"] = key
+        if clean_url:
+            cur["url"] = clean_url
+        if resolved_name:
+            cur["name"] = resolved_name
+        if resolved_group:
+            cur["group"] = resolved_group
+        if logo:
+            cur["logo"] = logo.strip()
+        cur["manual_fav"] = True
+        cur["watch_sec"] = max(float(cur.get("watch_sec") or 0.0), 60.0)
+        cur["last_watched"] = now_ts
+        _trim_channels_locked(channels)
+        _save_profile_locked(data)
+        return dict(cur)
 
 
 def remove_favorite_channel(cid: str) -> bool:
@@ -258,3 +326,20 @@ def clear_favorites() -> None:
     """Reset all tracked IPTV watch durations."""
     with _lock:
         _save_profile_locked(_default_profile())
+
+
+def backfill_favorite_urls(cid_url_map: Dict[str, str]) -> None:
+    """Persist real stream URLs for favorites that predate the URL field."""
+    if not cid_url_map:
+        return
+    with _lock:
+        data = _load_profile_locked()
+        channels = data.get("channels") or {}
+        changed = False
+        for cid, url in cid_url_map.items():
+            entry = channels.get(cid)
+            if isinstance(entry, dict) and not (entry.get("url") or "").strip() and url:
+                entry["url"] = url
+                changed = True
+        if changed:
+            _save_profile_locked(data)

@@ -6,6 +6,7 @@ import os
 import re
 import ssl
 import threading
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -26,11 +27,14 @@ from core.epg import (
     start_epg_refresh,
 )
 from core.iptv_profile import (
+    add_favorite_channel,
+    backfill_favorite_urls,
     clear_favorites,
     fmt_watch_time,
     get_category_scores,
     get_favorites_summary,
     get_watch_map,
+    is_favorite_channel,
     record_category_access,
     remove_favorite_channel,
     update_channel_meta,
@@ -142,7 +146,12 @@ def _parse_m3u(text: str, source_name: str, max_items: int = 6000, priority: int
                 "logo": logo_proxy,
                 "tvgId": pending_tvg_id,
                 "url": line,
-                "streamPath": f"/stream.ts?b64={b64_stream}",
+                "streamPath": (
+                    f"/stream.ts?b64={b64_stream}"
+                    f"&name={urllib.parse.quote(cname)}"
+                    f"&group={urllib.parse.quote(category)}"
+                    + (f"&logo={urllib.parse.quote(logo_proxy)}" if logo_proxy else "")
+                ),
             })
             pending_name = ""
             pending_group = source_name
@@ -219,6 +228,39 @@ def _parse_cached_file(path: Path, source_name: str, priority: int, max_items: i
     return parsed
 
 
+_last_collect_stats: Dict[str, int] = {"duplicates_removed": 0}
+_HEALTH_RANK = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
+
+
+def _dedupe_channels(items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+    """Drop repeated stream URLs, keeping the best-ranked entry for each one."""
+    best: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    removed = 0
+
+    def rank(ch: Dict[str, Any]) -> Tuple[int, int, int]:
+        return (
+            int(ch.get("priority") or 0),
+            _HEALTH_RANK.get(ch.get("health") or "unknown", 1),
+            0 if ch.get("logo") else 1,
+        )
+
+    for ch in items:
+        url = (ch.get("url") or "").strip()
+        if not url:
+            continue
+        prev = best.get(url)
+        if prev is None:
+            best[url] = ch
+            order.append(url)
+            continue
+        removed += 1
+        if rank(ch) < rank(prev):
+            best[url] = ch
+
+    return [best[url] for url in order], removed
+
+
 def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
     """Collect channels across remote user sources and local .m3u playlists with RAM mtime cache."""
     PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -254,6 +296,9 @@ def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
             raw_items.extend(_parse_cached_file(src_file, m3u_file.stem, priority=prio, max_items=6000))
         except Exception as exc:
             errors.append(f"{m3u_file.name}: {exc}")
+
+    raw_items, duplicates_removed = _dedupe_channels(raw_items)
+    _last_collect_stats["duplicates_removed"] = duplicates_removed
 
     # Refresh volatile health/metrics on shallow copies in ~2ms without reparsing M3U files
     all_channels: List[Dict[str, Any]] = []
@@ -297,6 +342,21 @@ def list_channels():
     ok_count = 0
     visible_base: List[Dict[str, Any]] = []
 
+    def _attach_epg(ch: Dict[str, Any]) -> None:
+        if "nowProgram" in ch:
+            return
+        epg = lookup_now_next(ch.get("tvgId") or "", ch.get("name") or "")
+        now_epg = epg.get("now")
+        next_epg = epg.get("next")
+        ch["nowProgram"] = now_epg.get("title") if now_epg else ""
+        ch["nowTimeRange"] = now_epg.get("time_range") if now_epg else ""
+        ch["nextProgram"] = (
+            f"{next_epg.get('title')} ({next_epg.get('start_hm')})"
+            if next_epg and next_epg.get("title") else ""
+        )
+        ch["epgProgress"] = int(now_epg.get("progress_pct") or 0) if now_epg else 0
+
+    cat_watch: Dict[str, int] = {}
     for ch in all_channels:
         h = ch["health"]
         if h == "bad":
@@ -313,17 +373,8 @@ def list_channels():
         w_sec = int(w_entry.get("watch_sec") or 0) if w_entry else 0
         ch["watchSec"] = w_sec
         ch["watchLabel"] = fmt_watch_time(w_sec) if w_sec > 0 else ""
-
-        epg = lookup_now_next(ch.get("tvgId") or "", ch.get("name") or "")
-        now_epg = epg.get("now")
-        next_epg = epg.get("next")
-        ch["nowProgram"] = now_epg.get("title") if now_epg else ""
-        ch["nowTimeRange"] = now_epg.get("time_range") if now_epg else ""
-        ch["nextProgram"] = (
-            f"{next_epg.get('title')} ({next_epg.get('start_hm')})"
-            if next_epg and next_epg.get("title") else ""
-        )
-        ch["epgProgress"] = int(now_epg.get("progress_pct") or 0) if now_epg else 0
+        if w_sec > 0:
+            cat_watch[ch["group"]] = cat_watch.get(ch["group"], 0) + w_sec
         visible_base.append(ch)
 
     # Category & quality facets derived from active non-bad channels
@@ -357,13 +408,19 @@ def list_channels():
         filtered = [c for c in filtered if c["health"] in allowed_health]
 
     if query:
-        filtered = [
-            c for c in filtered
-            if query in c["name"].lower()
-            or query in c["group"].lower()
-            or query in c["quality"].lower()
-            or query in (c.get("nowProgram") or "").lower()
-        ]
+        matched_q: List[Dict[str, Any]] = []
+        for c in filtered:
+            if (
+                query in c["name"].lower()
+                or query in c["group"].lower()
+                or query in c["quality"].lower()
+            ):
+                matched_q.append(c)
+            else:
+                _attach_epg(c)
+                if query in (c.get("nowProgram") or "").lower():
+                    matched_q.append(c)
+        filtered = matched_q
 
     # When reviewing unstable/bad specifically, prioritize unstable first;
     # in Favoritos, rank by cumulative playback time DESC; otherwise ok > unknown > unstable
@@ -375,17 +432,19 @@ def list_channels():
         filtered.sort(key=lambda c: (review_rank.get(c["health"], 2), c["priority"]))
     else:
         health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
-        filtered.sort(key=lambda c: (c["priority"], health_rank.get(c["health"], 1)))
+        # Most-watched channels first within each category, then stable/live over the rest
+        filtered.sort(key=lambda c: (-c.get("watchSec", 0), c["priority"], health_rank.get(c["health"], 1)))
 
     if category_filter and not is_fav_filter and category_filter.lower() != "todas" and not query:
         record_category_access(category_filter, 1.0)
 
     cat_scores = get_category_scores()
-    # Keep Premiere pinned near the front + rank other categories by user access, then core live TV over radio/VOD
+    # Most-watched categories first; Premiere/live TV act as the fallback ordering
+    # until enough watch time is recorded.
     def _cat_sort_key(kv: Tuple[str, int]) -> Tuple[int, float, int, int, str]:
         cname, ccount = kv
         low = cname.strip().lower()
-        usage = cat_scores.get(low, 0.0)
+        usage = float(cat_watch.get(cname, 0)) + cat_scores.get(low, 0.0)
         is_premiere = 1 if "premiere" in low else 0
         has_usage = 1 if usage > 0 else 0
         if "radios" in low or "rádios" in low:
@@ -398,12 +457,19 @@ def list_channels():
             base_tier = 1
         else:
             base_tier = 2
-        # Order: (usage > 0 or premiere), exact usage/premiere priority, live-TV tier, count desc
-        pinned = 1 if (has_usage or is_premiere) else 0
-        eff_usage = usage + (1000.0 if (is_premiere and usage == 0) else (25.0 if is_premiere else 0.0))
+        # Order: categories with watch time first (highest first), then fallback tier, count desc
+        pinned = 1 if has_usage else 0
+        eff_usage = usage + (0.5 if (is_premiere and usage > 0) else 0.0)
         return (-pinned, -eff_usage, base_tier, -ccount, low)
 
-    limit = min(500, max(1, int(request.args.get("limit", "300") or 300)))
+    try:
+        limit = min(500, max(1, int(request.args.get("limit", "300") or 300)))
+    except (TypeError, ValueError):
+        limit = 300
+    try:
+        offset = max(0, int(request.args.get("offset", "0") or 0))
+    except (TypeError, ValueError):
+        offset = 0
     categories_list: List[Dict[str, Any]] = []
     if fav_count > 0:
         categories_list.append({"name": "Favoritos", "count": fav_count})
@@ -419,15 +485,21 @@ def list_channels():
 
     summary = health_registry.get_summary()
     epg_stat = get_epg_status()
+    page_items = filtered[offset : offset + limit]
+    for ch in page_items:
+        _attach_epg(ch)
     return jsonify({
-        "channels": filtered[:limit],
+        "channels": page_items,
         "total": len(filtered),
+        "offset": offset,
+        "has_more": (offset + len(page_items)) < len(filtered),
         "favorites_count": fav_count,
         "categories": categories_list,
         "qualities": qualities_list,
         "epg": epg_stat,
         "stats": {
             "raw_total": len(all_channels),
+            "duplicates_removed": _last_collect_stats.get("duplicates_removed", 0),
             "hidden_bad": hidden_bad,
             "unstable": unstable_count,
             "ok": ok_count,
@@ -533,16 +605,56 @@ def channel_feedback():
     return jsonify({"ok": True, "record": rec, **health_registry.get_event_info()}), 200
 
 
-@iptv_bp.route("/favorites", methods=["GET", "DELETE"])
+def _resolve_b64_url(raw_url: str, raw_b64: str) -> str:
+    u = (raw_url or "").strip()
+    if not u and raw_b64:
+        try:
+            u = base64.b64decode(raw_b64.strip()).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            u = ""
+    return u
+
+
+@iptv_bp.route("/favorites", methods=["GET", "POST", "DELETE"])
 def iptv_favorites():
-    """List or remove favorite IPTV channels ranked by watch duration."""
+    """List, add/toggle, or remove favorite IPTV channels."""
+    if request.method == "POST":
+        payload: Dict[str, Any] = request.get_json(silent=True) or {}
+        url = _resolve_b64_url(payload.get("url") or "", payload.get("b64") or "")
+        cid = (payload.get("cid") or payload.get("id") or "").strip()
+        if not cid and url:
+            cid = channel_id_for_url(url)
+        if not cid:
+            return jsonify({"error": "Informe 'cid', 'url' ou 'b64' do canal"}), 400
+        action = (payload.get("action") or "add").strip().lower()
+        if action == "toggle" and is_favorite_channel(cid=cid, url=url):
+            remove_favorite_channel(cid)
+            return jsonify({"ok": True, "is_favorite": False, "cid": cid}), 200
+        entry = add_favorite_channel(
+            url=url,
+            cid=cid,
+            name=(payload.get("name") or "").strip(),
+            group=(payload.get("group") or "").strip(),
+            logo=(payload.get("logo") or "").strip(),
+        )
+        if not entry:
+            return jsonify({"error": "Nao foi possivel favoritar o canal"}), 400
+        return jsonify({"ok": True, "is_favorite": True, "cid": entry.get("cid") or cid, "favorite": entry}), 200
+
     if request.method == "DELETE":
         if request.args.get("clear") == "1":
             clear_favorites()
-            return jsonify({"ok": True, "favorites": []}), 200
-        cid = (request.args.get("cid") or "").strip()
+            return jsonify({"ok": True, "favorites": [], "is_favorite": False}), 200
+        payload = request.get_json(silent=True) or {}
+        url = _resolve_b64_url(
+            request.args.get("url") or payload.get("url") or "",
+            request.args.get("b64") or payload.get("b64") or "",
+        )
+        cid = (request.args.get("cid") or payload.get("cid") or "").strip()
+        if not cid and url:
+            cid = channel_id_for_url(url)
         removed = remove_favorite_channel(cid)
-        return jsonify({"ok": True, "removed": removed, "favorites": get_favorites_summary()}), 200
+        return jsonify({"ok": True, "removed": removed, "is_favorite": False, "cid": cid, "favorites": get_favorites_summary()}), 200
 
     limit = min(50, max(1, int(request.args.get("limit", "25") or 25)))
     favs = get_favorites_summary(limit=limit)
@@ -551,6 +663,7 @@ def iptv_favorites():
         ensure_epg_loaded()
         all_channels, _ = _collect_all_channels()
         by_cid = {c["id"]: c for c in all_channels}
+        url_backfill: Dict[str, str] = {}
         for fav in favs:
             ch = by_cid.get(fav["cid"])
             if ch:
@@ -560,26 +673,39 @@ def iptv_favorites():
                     fav["group"] = ch["group"]
                 fav["tvgId"] = ch.get("tvgId") or ""
                 fav["streamPath"] = ch.get("streamPath") or ""
+                sp = ch.get("streamPath") or ""
+                b64 = sp.split("b64=", 1)[1] if "b64=" in sp else ""
+                if b64:
+                    try:
+                        url_backfill[fav["cid"]] = base64.b64decode(b64).decode("utf-8")
+                    except Exception:
+                        pass
             epg = lookup_now_next(fav.get("tvgId") or "", fav.get("name") or "")
-            fav["nowProgram"] = epg["now"]["title"] if epg.get("now") else ""
-            fav["nowTimeRange"] = epg["now"]["time_range"] if epg.get("now") else ""
+            now_epg = epg.get("now")
+            next_epg = epg.get("next")
+            fav["nowProgram"] = now_epg["title"] if now_epg else ""
+            fav["nowTimeRange"] = now_epg["time_range"] if now_epg else ""
+            fav["nextProgram"] = (
+                f"{next_epg.get('title')} ({next_epg.get('start_hm')})"
+                if next_epg and next_epg.get("title") else ""
+            )
+            fav["epgProgress"] = int(now_epg.get("progress_pct") or 0) if now_epg else 0
+        backfill_favorite_urls(url_backfill)
     return jsonify({"favorites": favs, "total": len(favs)}), 200
 
 
 @iptv_bp.route("/epg", methods=["GET"])
 def iptv_epg_lookup():
-    """Return Now/Next EPG info for a specific channel (with Xtream short-EPG fallback)."""
-    url = (request.args.get("url") or "").strip()
-    if not url:
-        b64 = (request.args.get("b64") or "").strip()
-        if b64:
-            try:
-                url = base64.b64decode(b64).decode("utf-8", errors="ignore")
-            except Exception:
-                url = ""
+    """Return Now/Next EPG info + upcoming schedule + favorite state for a channel."""
+    url = _resolve_b64_url(request.args.get("url") or "", request.args.get("b64") or "")
+    cid = (request.args.get("cid") or "").strip()
+    if not cid and url:
+        cid = channel_id_for_url(url)
     tvg_id = (request.args.get("tvg_id") or "").strip()
     name = (request.args.get("name") or "").strip()
     res = get_epg_for_channel(url=url, tvg_id=tvg_id, name=name)
+    res["is_favorite"] = is_favorite_channel(cid=cid, url=url)
+    res["cid"] = cid
     return jsonify({**res, "status": get_epg_status()}), 200
 
 

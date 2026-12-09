@@ -39,29 +39,6 @@ def _is_hls_url(url: str) -> bool:
     return ".m3u8" in lower or "/hls/" in lower or "playlist.m3u" in lower
 
 
-def _relay_account_key(url: str) -> Optional[Tuple[str, str]]:
-    """Identify Xtream (host, username) credential scope; None for open/public streams."""
-    try:
-        pu = urllib.parse.urlsplit((url or "").strip())
-        host = (pu.hostname or pu.netloc or "").lower()
-        parts = [p for p in pu.path.split("/") if p]
-        idx = 1 if parts and parts[0].lower() in ("live", "movie", "series") else 0
-        if (
-            len(parts) == idx + 3
-            and parts[idx]
-            and parts[idx + 1]
-            and re.match(
-                r"^\d+(?:\.(?:ts|m3u8|mp4|mkv))?$" if idx == 1 else r"^\d+(?:\.(?:ts|mp4|mkv))?$",
-                parts[idx + 2],
-                re.I,
-            )
-        ):
-            return (host, parts[idx])
-    except Exception:
-        pass
-    return None
-
-
 def _candidate_upstream_urls(url: str) -> List[str]:
     """For Xtream-style /user/pass/id.ts URLs that close TCP every ~2-3s, try HLS /live/...m3u8 first with raw .ts fallback."""
     cleaned = (url or "").strip()
@@ -133,14 +110,19 @@ def _parse_media_playlist(text: str, base_url: str) -> Tuple[bool, bool, Optiona
 class StreamRelay:
     """Single-upstream FFmpeg relay shared across dual TV WebKit/native-player connections."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, name: str = "", group: str = "", logo: str = "") -> None:
         self.url = url
+        self.name = (name or "").strip()
+        self.group = (group or "").strip()
+        self.logo = (logo or "").strip()
         self.candidate_urls = _candidate_upstream_urls(url)
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.chunks: deque = deque(maxlen=512)  # ~16MB sliding buffer avoids dropping frames on TV Wi-Fi
         self.seq = 0
         self.subscribers = 0
+        self.real_subscribers = 0
+        self._saw_real_subscriber = False
         self.empty_since: Optional[float] = None
         self.done = False
         self.proc: Optional[subprocess.Popen] = None
@@ -406,13 +388,16 @@ class StreamRelay:
                             first_byte_ts = time.time()
                         else:
                             watched_now = time.time() - first_byte_ts
-                            if watched_now >= MIN_WATCH_SESSION_SEC and (watched_now - self._reported_watch_sec) >= 15.0:
+                            if self.real_subscribers > 0 and watched_now >= MIN_WATCH_SESSION_SEC and (watched_now - self._reported_watch_sec) >= 15.0:
                                 delta = watched_now - self._reported_watch_sec
                                 self._reported_watch_sec = watched_now
                                 try:
                                     record_iptv_watch(
                                         self.url,
                                         delta,
+                                        name=self.name,
+                                        group=self.group,
+                                        logo=self.logo,
                                         new_session=not self._watch_session_counted,
                                     )
                                     self._watch_session_counted = True
@@ -478,19 +463,28 @@ class StreamRelay:
             avg_kbps = stats.get("avg_kbps", 0.0)
             ttfb_ms = stats.get("ttfb_ms", 0)
             stalls = stats.get("stalls", 0)
-            if bytes_sent > 0 and elapsed >= MIN_WATCH_SESSION_SEC:
+            if self._saw_real_subscriber and bytes_sent > 0 and elapsed >= MIN_WATCH_SESSION_SEC:
                 rem_watch = float(elapsed) - self._reported_watch_sec
                 if rem_watch >= 1.0:
                     try:
                         record_iptv_watch(
                             self.url,
                             rem_watch,
+                            name=self.name,
+                            group=self.group,
+                            logo=self.logo,
                             new_session=not self._watch_session_counted,
                         )
                         self._watch_session_counted = True
                         self._reported_watch_sec = float(elapsed)
                     except Exception:
                         pass
+
+            # Only let a REAL viewer's stream affect channel health. Background
+            # previews (preview=1) share the phone and can fail from local CPU
+            # contention; that must never mark a working channel offline/unstable.
+            if not self._saw_real_subscriber:
+                return
 
             if bytes_sent == 0 and (not self._stop_flag or self._offline_timeout):
                 if self.err_lines:
@@ -513,9 +507,21 @@ class StreamRelay:
                     ttfb_ms=ttfb_ms,
                 )
 
-    def subscribe(self) -> int:
+    def set_meta(self, name: str = "", group: str = "", logo: str = "") -> None:
+        with self.lock:
+            if name and not self.name:
+                self.name = name.strip()
+            if group and not self.group:
+                self.group = group.strip()
+            if logo and not self.logo:
+                self.logo = logo.strip()
+
+    def subscribe(self, preview: bool = False) -> int:
         with self.lock:
             self.subscribers += 1
+            if not preview:
+                self.real_subscribers += 1
+                self._saw_real_subscriber = True
             self.empty_since = None
             if not self.chunks:
                 return 0
@@ -525,9 +531,11 @@ class StreamRelay:
                 return first_seq
             return max(first_seq, self.seq - 10)
 
-    def unsubscribe(self) -> None:
+    def unsubscribe(self, preview: bool = False) -> None:
         with self.lock:
             self.subscribers = max(0, self.subscribers - 1)
+            if not preview:
+                self.real_subscribers = max(0, self.real_subscribers - 1)
             if self.subscribers == 0:
                 self.empty_since = time.time()
 
@@ -536,7 +544,7 @@ class StreamRelay:
         if self.proc:
             unregister_stream(self.proc)
 
-    def iter_chunks(self, start_seq: int, on_close=None):
+    def iter_chunks(self, start_seq: int, on_close=None, preview: bool = False):
         next_seq = start_seq
         try:
             while True:
@@ -564,17 +572,17 @@ class StreamRelay:
             if on_close:
                 on_close()
             else:
-                self.unsubscribe()
+                self.unsubscribe(preview)
 
 
 def active_viewer_count() -> int:
-    """Number of clients actively pulling a channel stream right now."""
+    """Number of clients actually watching a channel right now (not background previews)."""
     with _relays_lock:
         relays = list(_active_relays.values())
     total = 0
     for r in relays:
         with r.lock:
-            total += r.subscribers
+            total += r.real_subscribers
     return total
 
 
@@ -601,36 +609,14 @@ def stop_idle_relays() -> int:
     return len(idle)
 
 
-def _get_or_create_relay(url: str) -> StreamRelay:
-    stale_relays = []
-    new_acct = _relay_account_key(url)
+def _get_or_create_relay(url: str, name: str = "", group: str = "", logo: str = "") -> StreamRelay:
     with _relays_lock:
         relay = _active_relays.get(url)
         if relay is not None and not relay.done:
-            return relay
-        # Evict only relays sharing the same credentialed IPTV account so 1-screen servers don't kick,
-        # while allowing different IPTV accounts or public/open streams to run concurrently.
-        if new_acct is not None:
-            for other_url in list(_active_relays.keys()):
-                if other_url != url and _relay_account_key(other_url) == new_acct:
-                    stale_relays.append(_active_relays.pop(other_url))
-
-    for stale in stale_relays:
-        stale.force_stop()
-        if stale.proc:
-            try:
-                kill_process(stale.proc)
-            except Exception:
-                pass
-    if stale_relays:
-        time.sleep(0.15)
-
-    with _relays_lock:
-        relay = _active_relays.get(url)
-        if relay is not None and not relay.done:
+            relay.set_meta(name, group, logo)
             return relay
         print(f"Splicing and proxying (shared relay): {url}")
-        relay = StreamRelay(url)
+        relay = StreamRelay(url, name=name, group=group, logo=logo)
         _active_relays[url] = relay
         return relay
 
@@ -648,14 +634,18 @@ def stream():
         return "Invalid Base64", 400
 
     fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
-    relay = _get_or_create_relay(url)
-    start_seq = relay.subscribe()
+    preview = (request.args.get('preview') == '1')
+    name = (request.args.get('name') or '').strip()
+    group = (request.args.get('group') or '').strip()
+    logo = (request.args.get('logo') or '').strip()
+    relay = _get_or_create_relay(url, name=name, group=group, logo=logo)
+    start_seq = relay.subscribe(preview)
     unsub_done = [False]
 
     def unsub_once():
         if not unsub_done[0]:
             unsub_done[0] = True
-            relay.unsubscribe()
+            relay.unsubscribe(preview)
 
     if fmt == 'mp4':
         # Zero-CPU remux from shared MPEG-TS relay to fragmented MP4 for desktop Chrome /tv simulator
@@ -686,7 +676,7 @@ def stream():
 
         def feed_ts():
             try:
-                for chunk in relay.iter_chunks(start_seq, on_close=unsub_once):
+                for chunk in relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview):
                     if stop_feed[0] or not mp4_proc.stdin:
                         break
                     mp4_proc.stdin.write(chunk)
@@ -719,7 +709,7 @@ def stream():
         response.call_on_close(cleanup_mp4)
         response.headers['Content-Disposition'] = 'inline; filename="stream.mp4"'
     else:
-        response = Response(relay.iter_chunks(start_seq, on_close=unsub_once), mimetype='video/MP2T')
+        response = Response(relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview), mimetype='video/MP2T')
         response.call_on_close(unsub_once)
         response.headers['Content-Disposition'] = 'inline; filename="stream.ts"'
 

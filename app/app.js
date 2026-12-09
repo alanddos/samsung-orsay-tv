@@ -99,9 +99,9 @@ try {
 var Main = {
     view: "browse",           // "browse" | "player"
     focusZone: "tabs",        // "tabs" | "search" | "filters" | "grid"
-    activeTab: 0,             // 0=YouTube, 1=IPTV, 2=Musica, 3=Arquivos PC
+    activeTab: 0,             // 0=YouTube, 1=IPTV, 2=Arquivos PC
     tabFocusIdx: 0,
-    tabQueries: ["", "", "", ""],
+    tabQueries: ["", "", ""],
     searchFocusIdx: 0,        // 0=input, 1=Apagar, 2=Buscar, 3=Limpar, 4=Atualizar
     filterFocusIdx: 0,        // Index in iptvCategories pill strip
     iptvCatScrollStart: 0,
@@ -162,16 +162,28 @@ var Main = {
     sideMenuOpen: false,
     sideMenuIdx: 0,
     sideMenuTimer: null,
+    playOrigin: "home",
+    osdFocusRow: "bottom",
+    osdFocusIdx: 1,
+    epgGuideOpen: false,
+    epgGuideBtnIdx: 0,
+    epgGuideScroll: 0,
     trayFocusArea: "cards",
+    trayRowOffset: 0,
     traySections: [],
     traySectionIdx: 0,
+    traySearchQuery: "",
+    trayPaginated: {},
     trayQueryCache: {},
     trayIptvCatCache: {},
     trayFeedItems: null,
     trayLoading: false,
+    kbTarget: "global",
     evtSource: null,
     relatedItems: [],
     relatedForKey: "",
+    relatedLoading: false,
+    relatedExhausted: false,
     activeCastItem: null,
     castHistory: [],
     castSeekOffset: 0,
@@ -182,6 +194,8 @@ var Main = {
     castQueueCount: 0,
     castQueueIndex: -1,
     castQueueItems: [],
+    castPlayPending: false,
+    castPlayPendingTs: 0,
     kbOpen: false,
     kbText: "",
     kbRow: 3,
@@ -270,10 +284,7 @@ var Main = {
                     var payload = JSON.parse(ev.data || "{}");
                     if (payload.iptv_version && payload.iptv_version > self.knownIptvVersion) {
                         self.pendingUpdate = true;
-                        var ub = document.getElementById("updateBanner");
-                        var ut = document.getElementById("updateBannerText");
-                        if (ut) ut.innerHTML = self.esc(payload.iptv_event || "Lista IPTV atualizada no PC!");
-                        if (ub) ub.style.display = "block";
+                        self.showVolToast(payload.iptv_event || "Lista IPTV atualizada no PC!");
                     }
                 } catch (ep) {}
             });
@@ -816,7 +827,7 @@ var Main = {
         this.usbTypedInSearch = false;
         this.searchFocusIdx = 0;
         this.updateFocusUI();
-        if (hadText && (this.activeTab === 0 || this.activeTab === 1 || this.activeTab === 3)) {
+        if (hadText && (this.activeTab === 0 || this.activeTab === 1 || this.activeTab === 2)) {
             this.reloadCurrentTab();
         }
     },
@@ -996,7 +1007,7 @@ var Main = {
         var self = this;
         var query = this.ytMoreQueries[this.ytMoreIdx++];
         this.ytMoreLoading = true;
-        this.renderGridPage();
+        this.notifyYtGrid();
         this.xhrGet(PROXY_URL + "/api/youtube/search?limit=12&q=" + encodeURIComponent(query), function(st, txt) {
             self.ytMoreLoading = false;
             if (self.activeTab !== 0) return;
@@ -1017,8 +1028,16 @@ var Main = {
                 } catch (e) {}
             }
             if (self.items.length >= 60 || self.ytMoreIdx >= self.ytMoreQueries.length) self.ytMoreExhausted = true;
-            self.renderGridPage();
+            self.notifyYtGrid();
         });
+    },
+
+    notifyYtGrid: function() {
+        if (typeof UI !== "undefined" && UI.renderAppGrid && UI.screen === "app" && this.activeTab === 0) {
+            UI.renderAppGrid();
+            UI.updateAppGridScroll();
+            UI.refreshFocus();
+        }
     },
 
     loadTab: function(tabIdx, query) {
@@ -1039,7 +1058,7 @@ var Main = {
             var ytQ = (query || "").replace(/^\s+|\s+$/g, "");
             if (!ytQ) {
                 this.setStatusText("Para Voce", "Carregando...");
-                this.xhrTabGet(PROXY_URL + "/api/youtube/feed?limit=12", function(st, txt) {
+                this.xhrTabGet(PROXY_URL + "/api/youtube/feed?limit=24", function(st, txt) {
                     if (self.activeTab !== 0) return;
                     if (st === 200) {
                         try {
@@ -1048,8 +1067,8 @@ var Main = {
                             self.setStatusText("Para Voce", "");
                             var mapped = self.mapYtArray(arr, false);
                             self.trayFeedItems = self.mapYtArray(arr, true);
-                            self.setItems(mapped, "Nenhum video encontrado.");
                             if (mapped.length > 0) self.startYtMoreLoading(false);
+                            self.setItems(mapped, "Nenhum video encontrado.");
                         } catch (e) { self.setItems([], "Erro ao ler recomendacoes."); }
                     } else {
                         self.setItems([], "Erro HTTP " + st + " no proxy :7833");
@@ -1109,8 +1128,6 @@ var Main = {
                         if (stats.iptv_version) {
                             self.knownIptvVersion = stats.iptv_version;
                             self.pendingUpdate = false;
-                            var ub = document.getElementById("updateBanner");
-                            if (ub) ub.style.display = "none";
                         }
 
                         var mapped = self.mapIptvArray(data.channels || []);
@@ -1127,35 +1144,9 @@ var Main = {
                 }
             });
         } else if (tabIdx === 2) {
-            var mQ = query || "Top Hits Brasil";
-            this.setStatusText(query ? ("Musica: " + mQ) : "Musica", "Buscando...");
-            this.xhrTabGet(PROXY_URL + "/api/music/search?q=" + encodeURIComponent(mQ), function(st, txt) {
-                if (self.activeTab !== 2) return;
-                if (st === 200) {
-                    try {
-                        var arr = JSON.parse(txt);
-                        var mapped = [];
-                        for (var i = 0; i < arr.length; i++) {
-                            var vid = arr[i].videoId;
-                            var tb = arr[i].thumbnail ? self.safeB64(arr[i].thumbnail) : "";
-                            mapped.push({
-                                kind: "cast_music",
-                                title: arr[i].title,
-                                sub: arr[i].artist || "Musica",
-                                thumb: tb ? (PROXY_URL + "/logo?b64=" + tb) : "",
-                                url: "https://music.youtube.com/watch?v=" + vid
-                            });
-                        }
-                        self.setItems(mapped, "Nenhuma musica encontrada.");
-                    } catch (e) { self.setItems([], "Erro ao ler resposta."); }
-                } else {
-                    self.setItems([], "Erro HTTP " + st + " no proxy :7833");
-                }
-            });
-        } else if (tabIdx === 3) {
             this.setStatusText("Arquivos PC", "Listando arquivos...");
             this.xhrTabGet(PROXY_URL + "/api/local/list?q=" + encodeURIComponent(query || ""), function(st, txt) {
-                if (self.activeTab !== 3) return;
+                if (self.activeTab !== 2) return;
                 if (st === 200) {
                     try {
                         var data = JSON.parse(txt);
@@ -1164,6 +1155,7 @@ var Main = {
                         for (var i = 0; i < list.length; i++) {
                             mapped.push({
                                 kind: "direct_ts",
+                                source: "files",
                                 title: list[i].name,
                                 sub: list[i].folder + " • " + list[i].sizeMb + " MB",
                                 thumb: "",
@@ -1193,10 +1185,12 @@ var Main = {
             }
             mapped.push({
                 kind: "direct_ts",
+                source: "iptv",
                 id: ch.id || "",
                 url: ch.url || "",
                 tvgId: ch.tvgId || "",
                 title: ch.name,
+                group: cleanGroup,
                 quality: ch.quality || "Auto",
                 health: ch.health || "unknown",
                 watchSec: ch.watchSec || 0,
@@ -1204,9 +1198,11 @@ var Main = {
                 nowProgram: ch.nowProgram || "",
                 nowTimeRange: ch.nowTimeRange || "",
                 nextProgram: ch.nextProgram || "",
+                epgProgress: ch.epgProgress || 0,
                 epgBadge: epgLine,
                 sub: subTxt,
-                thumb: ch.logo ? (PROXY_URL + ch.logo) : (ch.id ? (PROXY_URL + "/api/iptv/thumb/" + ch.id) : ""),
+                thumb: (ch.watchSec > 0 && ch.id) ? (PROXY_URL + "/api/iptv/thumb/" + ch.id) : (ch.logo ? (PROXY_URL + ch.logo) : (ch.id ? (PROXY_URL + "/api/iptv/thumb/" + ch.id) : "")),
+                fallbackThumb: ch.logo ? (PROXY_URL + ch.logo) : "",
                 streamUrl: PROXY_URL + ch.streamPath
             });
         }
@@ -1550,8 +1546,6 @@ var Main = {
 
     applyPendingUpdate: function() {
         this.pendingUpdate = false;
-        var ub = document.getElementById("updateBanner");
-        if (ub) ub.style.display = "none";
         if (this.activeTab !== 1) {
             this.selectTab(1);
         } else {
@@ -1599,9 +1593,10 @@ var Main = {
         }
     },
 
-            playCard: function(idx) {
+    playCard: function(idx) {
         var it = this.items[idx];
         if (!it) return;
+        this.playOrigin = "app";
         this.cardIdx = idx;
         this.playItemObj(it);
     },
@@ -1614,23 +1609,43 @@ var Main = {
         return (m2 && m2[1]) ? m2[1] : "";
     },
 
+    normTitle: function(s) {
+        return String(s || "").toLowerCase()
+            .replace(/[áàãâä]/g, "a").replace(/[éèêë]/g, "e")
+            .replace(/[íìîï]/g, "i").replace(/[óòôõö]/g, "o")
+            .replace(/[úùûü]/g, "u").replace(/ç/g, "c")
+            .replace(/[^\w\s\u00c0-\u00ff]/g, " ")
+            .replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "");
+    },
+
     fetchRelatedFor: function(it, targetKey) {
         var self = this;
         var keyNow = targetKey || ((it.url || "") + "::" + (it.title || ""));
         this.relatedForKey = keyNow;
         this.relatedItems = [];
+        this.relatedLoading = false;
+        this.relatedExhausted = false;
+        this.relatedSeedVid = it.videoId || this.extractVideoId(it.url);
+        this.relatedIsMusic = (it.kind === "cast_music");
         var vid = it.videoId || this.extractVideoId(it.url);
         if (!vid && !it.title) return;
+        var curTitleNorm = this.normTitle(it.title || "");
 
         if (it.kind === "cast_music" && vid) {
-            this.xhrGet(PROXY_URL + "/api/music/related?limit=10&videoId=" + encodeURIComponent(vid), function(st, txt) {
+            this.xhrGet(PROXY_URL + "/api/music/related?limit=15&videoId=" + encodeURIComponent(vid), function(st, txt) {
                 if (st === 200) {
                     try {
                         var arr = JSON.parse(txt);
                         var out = [];
+                        var seen = {};
                         for (var i = 0; i < arr.length; i++) {
                             var tr = arr[i];
                             if (!tr.videoId || tr.videoId === vid) continue;
+                            var tn = self.normTitle(tr.title || "");
+                            if (curTitleNorm && tn === curTitleNorm) continue;
+                            if (seen[tr.videoId] || (tn && seen["t:" + tn])) continue;
+                            seen[tr.videoId] = true;
+                            seen["t:" + tn] = true;
                             out.push({
                                 kind: "cast_music",
                                 isRelated: true,
@@ -1646,16 +1661,22 @@ var Main = {
                 }
             });
         } else {
-            var rUrl = PROXY_URL + "/api/youtube/related?limit=10&video_id=" + encodeURIComponent(vid) + "&q=" + encodeURIComponent(it.title || "");
+            var rUrl = PROXY_URL + "/api/youtube/related?limit=15&video_id=" + encodeURIComponent(vid) + "&q=" + encodeURIComponent(it.title || "");
             this.xhrGet(rUrl, function(st, txt) {
                 if (st === 200) {
                     try {
                         var arr = JSON.parse(txt);
                         var out = [];
+                        var seen = {};
                         for (var i = 0; i < arr.length; i++) {
                             var rv = arr[i];
                             if (!rv.url) continue;
                             if (vid && rv.videoId === vid) continue;
+                            var tn = self.normTitle(rv.title || "");
+                            if (curTitleNorm && tn === curTitleNorm) continue;
+                            if ((rv.videoId && seen[rv.videoId]) || (tn && seen["t:" + tn])) continue;
+                            if (rv.videoId) seen[rv.videoId] = true;
+                            seen["t:" + tn] = true;
                             var rPub = rv.published || "";
                             var rDur = rv.duration || "";
                             var rCh = rv.channel || "YouTube";
@@ -1683,6 +1704,84 @@ var Main = {
         }
     },
 
+    fetchMoreRelated: function() {
+        var self = this;
+        if (this.relatedLoading || this.relatedExhausted) return;
+        var items = this.relatedItems || [];
+        var seed = null;
+        for (var i = items.length - 1; i >= 0; i--) {
+            var v = items[i].videoId || this.extractVideoId(items[i].url);
+            if (v) { seed = v; break; }
+        }
+        if (!seed) { this.relatedExhausted = true; return; }
+        this.relatedLoading = true;
+        this.renderSideMenu();
+        var cb = function(st, txt) {
+            self.relatedLoading = false;
+            if (st === 200) {
+                try {
+                    var arr = JSON.parse(txt) || [];
+                    var seenVid = {};
+                    var seenTitle = {};
+                    for (var k = 0; k < self.relatedItems.length; k++) {
+                        var ek = self.relatedItems[k];
+                        var ev = ek.videoId || self.extractVideoId(ek.url);
+                        if (ev) seenVid[ev] = true;
+                        var et = self.normTitle(ek.title || "");
+                        if (et) seenTitle[et] = true;
+                    }
+                    var added = 0;
+                    for (var j = 0; j < arr.length; j++) {
+                        var rv = arr[j];
+                        var vid2 = rv.videoId || "";
+                        if (!vid2 || seenVid[vid2]) continue;
+                        var tn = self.normTitle(rv.title || "");
+                        if (tn && seenTitle[tn]) continue;
+                        if (self.relatedIsMusic) {
+                            self.relatedItems.push({
+                                kind: "cast_music",
+                                isRelated: true,
+                                videoId: vid2,
+                                title: rv.title,
+                                sub: "Recomendado • " + (rv.artist || "Musica"),
+                                url: "https://music.youtube.com/watch?v=" + vid2
+                            });
+                        } else {
+                            var rPub = rv.published || "";
+                            var rDur = rv.duration || "";
+                            var rCh = rv.channel || "YouTube";
+                            var rSub = [rCh];
+                            if (rPub) rSub.push(rPub);
+                            else if (rDur) rSub.push(rDur);
+                            self.relatedItems.push({
+                                kind: "cast_video",
+                                isRelated: true,
+                                videoId: vid2,
+                                title: rv.title,
+                                channel: rCh,
+                                duration: rDur,
+                                published: rPub,
+                                thumb: rv.thumbnail ? (PROXY_URL + rv.thumbnail) : "",
+                                sub: rSub.join(" • "),
+                                url: rv.url || ("https://www.youtube.com/watch?v=" + vid2)
+                            });
+                        }
+                        seenVid[vid2] = true;
+                        if (tn) seenTitle[tn] = true;
+                        added++;
+                    }
+                    if (added === 0) self.relatedExhausted = true;
+                } catch (e) { self.relatedExhausted = true; }
+            }
+            if (self.sideMenuOpen) self.renderSideMenu();
+        };
+        if (this.relatedIsMusic) {
+            this.xhrGet(PROXY_URL + "/api/music/related?limit=15&videoId=" + encodeURIComponent(seed), cb);
+        } else {
+            this.xhrGet(PROXY_URL + "/api/youtube/related?limit=15&video_id=" + encodeURIComponent(seed), cb);
+        }
+    },
+
     playNextRecommended: function() {
         var self = this;
         if (this.castHasNext) {
@@ -1693,12 +1792,23 @@ var Main = {
             return true;
         }
         var curUrl = this.activeCastItem ? (this.activeCastItem.url || "") : "";
+        var curTitleNorm = this.normTitle(this.activeCastItem ? (this.activeCastItem.title || "") : "");
+        var histUrl = {};
+        var histTitle = {};
+        for (var h = 0; h < (this.castHistory || []).length; h++) {
+            var hh = this.castHistory[h];
+            if (hh && hh.url) histUrl[hh.url] = true;
+            if (hh) histTitle[this.normTitle(hh.title || "")] = true;
+        }
         while (this.relatedItems && this.relatedItems.length > 0) {
             var nextRec = this.relatedItems.shift();
-            if (nextRec && nextRec.url && nextRec.url !== curUrl) {
-                this.playItemObj(nextRec);
-                return true;
-            }
+            if (!nextRec || !nextRec.url) continue;
+            if (nextRec.url === curUrl) continue;
+            var nt = this.normTitle(nextRec.title || "");
+            if (curTitleNorm && nt === curTitleNorm) continue;
+            if (histUrl[nextRec.url] || (nt && histTitle[nt])) continue;
+            this.playItemObj(nextRec);
+            return true;
         }
         if (this.items && this.items.length > 1) {
             var nextIdx = (this.cardIdx + 1) % this.items.length;
@@ -1744,7 +1854,8 @@ var Main = {
         this.castMode = false;
             this.relatedItems = [];
             this.activeCastItem = null;
-            this.openPlayer(it.title, it.sub, it.streamUrl, it);
+            var badgeLbl = (it.source === "files" || String(it.streamUrl || "").indexOf("/local_stream") !== -1) ? "ARQUIVO" : "AO VIVO";
+            this.openPlayer(badgeLbl, it.nowProgram || it.title, it.streamUrl, it);
         } else {
             var mediaType = (it.kind === "cast_music") ? "music" : "video";
             if (!skipHistoryPush && this.activeCastItem && this.activeCastItem.url && this.activeCastItem.url !== it.url) {
@@ -1772,6 +1883,8 @@ var Main = {
             }
             var targetKey = (it.url || "") + "::" + (it.title || "");
             this.fetchRelatedFor(it, targetKey);
+            this.castPlayPending = true;
+            this.castPlayPendingTs = new Date().getTime();
             var self = this;
             this.xhrPost(PROXY_URL + "/cast", {
                 url: it.url,
@@ -1790,7 +1903,13 @@ var Main = {
         if (!panel) return;
         this.offlinePromptOpen = false;
         panel.className = "loading-panel";
-        panel.style.display = "block";
+        if (this.sideMenuOpen) {
+            this._loadingWasOpen = true;
+            panel.style.display = "none";
+        } else {
+            this._loadingWasOpen = false;
+            panel.style.display = "block";
+        }
         var bEl = document.getElementById("loadBadge");
         if (bEl) {
             bEl.className = "osd-badge";
@@ -1849,6 +1968,7 @@ var Main = {
 
     hideLoadingPanel: function() {
         this.offlinePromptOpen = false;
+        this._loadingWasOpen = false;
         var panel = document.getElementById("playerLoadingPanel");
         if (panel) {
             panel.className = "loading-panel";
@@ -1926,8 +2046,265 @@ var Main = {
         }
     },
 
+    isLiveChannel: function() {
+        if (this.castMode || !this.currentChannelMeta) return false;
+        if (this.currentChannelMeta.source === "files") return false;
+        if (String(this.currentStreamUrl || "").indexOf("/local_stream") !== -1) return false;
+        return true;
+    },
+
+    isOsdVisible: function() {
+        var osd = document.getElementById("playerOsd");
+        return !!(osd && osd.style.display !== "none");
+    },
+
+    osdBottomIds: function() {
+        return this.isLiveChannel()
+            ? ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn", "osdEpgBtn", "osdFavBtn"]
+            : ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn"];
+    },
+
+    updateOsdFocusUI: function() {
+        var isLive = this.isLiveChannel();
+        var epgBtn = document.getElementById("osdEpgBtn");
+        var favBtn = document.getElementById("osdFavBtn");
+        if (epgBtn) epgBtn.style.display = isLive ? "inline-block" : "none";
+        if (favBtn) favBtn.style.display = isLive ? "inline-block" : "none";
+
+        var ids = this.osdBottomIds();
+        if (this.osdFocusIdx < 0 || this.osdFocusIdx >= ids.length) this.osdFocusIdx = 1;
+        if (this.osdFocusIdx >= ids.length) this.osdFocusIdx = 0;
+
+        var vBtn = document.getElementById("osdVoltarBtn");
+        if (vBtn) {
+            vBtn.className = "mc-po-voltar" + (this.osdFocusRow === "top" ? " focused" : "");
+        }
+
+        var isFav = !!(this.currentChannelMeta && this.currentChannelMeta.isFavorite);
+        var allBottom = ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn", "osdEpgBtn", "osdFavBtn"];
+        for (var i = 0; i < allBottom.length; i++) {
+            var el = document.getElementById(allBottom[i]);
+            if (!el) continue;
+            var base = String(el.className || "").replace(/\s*focused/g, "").replace(/\s*fav-on/g, "");
+            if (allBottom[i] === "osdFavBtn" && isFav) base += " fav-on";
+            if (this.osdFocusRow === "bottom" && ids[this.osdFocusIdx] === allBottom[i]) {
+                base += " focused";
+            }
+            el.className = base;
+        }
+    },
+
+    moveOsdFocus: function(delta) {
+        if (this.osdFocusRow === "top") {
+            this.osdFocusRow = "bottom";
+        } else {
+            var ids = this.osdBottomIds();
+            if (ids.length > 0) {
+                this.osdFocusIdx = (this.osdFocusIdx + delta + ids.length) % ids.length;
+            }
+        }
+        this.showEpgOverlay();
+        this.updateOsdFocusUI();
+    },
+
+    activateOsdControl: function() {
+        if (this.osdFocusRow === "top") {
+            this.stopPlayback(true);
+            return;
+        }
+        var ids = this.osdBottomIds();
+        var id = ids[this.osdFocusIdx] || "osdPauseBtn";
+        if (id === "osdChPrevBtn") this.zapRelative(-1);
+        else if (id === "osdPauseBtn") this.togglePlayPause();
+        else if (id === "osdChNextBtn") this.zapRelative(1);
+        else if (id === "osdStopBtn") this.stopPlayback(true);
+        else if (id === "osdEpgBtn") this.openEpgGuide();
+        else if (id === "osdFavBtn") this.toggleChannelFavorite();
+    },
+
+    toggleChannelFavorite: function() {
+        if (!this.isLiveChannel() || !this.currentChannelMeta) return;
+        var meta = this.currentChannelMeta;
+        var urlParam = meta.url || "";
+        var b64Match = (!urlParam && meta.streamUrl) ? String(meta.streamUrl).match(/[?&]b64=([^&]+)/) : null;
+        var b64Param = (b64Match && b64Match[1]) ? decodeURIComponent(b64Match[1]) : "";
+        var self = this;
+        var targetId = meta.id || "";
+        var targetStream = meta.streamUrl || "";
+        this.xhrPost(PROXY_URL + "/api/iptv/favorites", {
+            action: "toggle",
+            cid: meta.id || "",
+            url: urlParam,
+            b64: b64Param,
+            name: meta.title || "",
+            group: meta.group || ""
+        }, function(st, txt) {
+            if (st !== 200) {
+                self.showVolToast("Erro ao salvar favorito");
+                return;
+            }
+            try {
+                var res = JSON.parse(txt || "{}");
+                var cur = self.currentChannelMeta;
+                if (!cur || (cur.id || "") !== targetId || (cur.streamUrl || "") !== targetStream) return;
+                cur.isFavorite = !!res.is_favorite;
+                if (res.cid && !cur.id) cur.id = res.cid;
+                if (cur.isFavorite) {
+                    cur.watchSec = Math.max(cur.watchSec || 0, 60);
+                    if (!cur.watchLabel) cur.watchLabel = "1m";
+                } else {
+                    cur.watchSec = 0;
+                    cur.watchLabel = "";
+                }
+                if (self.trayIptvCatCache && self.trayIptvCatCache["Favoritos"]) {
+                    delete self.trayIptvCatCache["Favoritos"];
+                }
+                if (self.trayPaginated && self.trayPaginated["iptv_fav"]) {
+                    delete self.trayPaginated["iptv_fav"];
+                }
+                if (typeof UI !== "undefined" && UI.home) {
+                    UI.home.loaded = 0;
+                }
+                self.updateOsdFocusUI();
+                if (self.isOsdVisible()) self.showOsd();
+                if (self.epgGuideOpen) self.renderEpgGuide();
+                self.showVolToast(cur.isFavorite ? "Adicionado aos Favoritos" : "Removido dos Favoritos");
+            } catch (e) {}
+        });
+    },
+
+    openEpgGuide: function() {
+        if (!this.isLiveChannel()) {
+            this.openSideMenu();
+            return;
+        }
+        this.closeSideMenu();
+        var osd = document.getElementById("playerOsd");
+        if (osd) osd.style.display = "none";
+        this.epgGuideOpen = true;
+        this.epgGuideBtnIdx = 0;
+        this.epgGuideScroll = 0;
+        var panel = document.getElementById("epgGuidePanel");
+        if (panel) panel.style.display = "block";
+        this.renderEpgGuide();
+        var meta = this.currentChannelMeta;
+        if (meta && (!meta.epgFetchedAt || !meta.epgSchedule || meta.epgSchedule.length === 0)) {
+            this.fetchIptvEpg(meta, true);
+        }
+    },
+
+    closeEpgGuide: function() {
+        this.epgGuideOpen = false;
+        var panel = document.getElementById("epgGuidePanel");
+        if (panel) panel.style.display = "none";
+    },
+
+    refreshChannelEpgGuide: function() {
+        var meta = this.currentChannelMeta;
+        if (!meta) return;
+        this.showVolToast("Atualizando guia EPG...");
+        var self = this;
+        this.xhrPost(PROXY_URL + "/api/iptv/epg/refresh", {}, function() {
+            if (self.currentChannelMeta === meta) {
+                meta.epgFetchedAt = 0;
+                self.fetchIptvEpg(meta, true);
+            }
+        });
+    },
+
+    getEpgGuideSlots: function(meta) {
+        if (!meta) return [];
+        if (meta.epgSchedule && meta.epgSchedule.length > 0) return meta.epgSchedule;
+        var out = [];
+        if (meta.nowProgram) {
+            out.push({
+                title: meta.nowProgram,
+                time_range: meta.nowTimeRange || "",
+                desc: meta.epgDesc || "",
+                progress_pct: meta.epgProgress || 0,
+                is_now: true
+            });
+        }
+        if (meta.nextProgram) {
+            out.push({
+                title: meta.nextProgram,
+                time_range: "",
+                desc: "",
+                progress_pct: 0,
+                is_now: false
+            });
+        }
+        return out;
+    },
+
+    renderEpgGuide: function() {
+        var panel = document.getElementById("epgGuidePanel");
+        if (!panel || !this.epgGuideOpen) return;
+        var meta = this.currentChannelMeta || {};
+        var chEl = document.getElementById("epgGuideChannel");
+        if (chEl) chEl.innerHTML = this.esc(meta.title || "Canal");
+        var metaEl = document.getElementById("epgGuideMeta");
+        if (metaEl) {
+            var mParts = [];
+            if (meta.group) mParts.push(meta.group);
+            if (meta.quality && meta.quality !== "Auto") mParts.push(meta.quality);
+            metaEl.innerHTML = this.esc(mParts.join(" • "));
+        }
+        var slots = this.getEpgGuideSlots(meta);
+        var listEl = document.getElementById("epgGuideList");
+        if (listEl) {
+            if (slots.length === 0) {
+                listEl.innerHTML = '<div class="mc-epg-empty">' +
+                    (meta.epgFetchedAt ? "Guia EPG indisponivel para este canal no momento." : "Carregando programacao EPG...") +
+                    '</div>';
+            } else {
+                var maxVis = 3;
+                if (this.epgGuideScroll > Math.max(0, slots.length - maxVis)) {
+                    this.epgGuideScroll = Math.max(0, slots.length - maxVis);
+                }
+                if (this.epgGuideScroll < 0) this.epgGuideScroll = 0;
+                var end = Math.min(slots.length, this.epgGuideScroll + maxVis);
+                var html = "";
+                for (var i = this.epgGuideScroll; i < end; i++) {
+                    var sl = slots[i];
+                    var isNow = !!sl.is_now;
+                    var tag = isNow ? "AGORA" : (i === 1 && slots[0].is_now ? "A SEGUIR" : "PROGRAMA");
+                    html += '<div class="mc-epg-slot' + (isNow ? ' now' : '') + '">' +
+                        '<div class="mc-epg-slot-top">' +
+                        '<span class="mc-epg-slot-tag">' + tag + '</span>' +
+                        '<span class="mc-epg-slot-time">' + this.esc(sl.time_range || (sl.start_hm ? (sl.start_hm + (sl.stop_hm ? ("-" + sl.stop_hm) : "")) : "")) + '</span>' +
+                        '</div>' +
+                        '<div class="mc-epg-slot-title">' + this.esc(sl.title || "Programa") + '</div>' +
+                        (sl.desc ? ('<div class="mc-epg-slot-desc">' + this.esc(sl.desc) + '</div>') : '') +
+                        (isNow ? ('<div class="mc-epg-prog"><div class="mc-epg-prog-fill" style="width:' + Math.min(100, Math.max(0, sl.progress_pct || 0)) + '%;"></div></div>') : '') +
+                        '</div>';
+                }
+                listEl.innerHTML = html;
+            }
+        }
+        var favBtn = document.getElementById("epgBtnFav");
+        var favLbl = document.getElementById("epgBtnFavLabel");
+        var isFav = !!meta.isFavorite;
+        if (favLbl) favLbl.innerHTML = isFav ? "Nos Favoritos" : "Favoritar";
+        var btnIds = ["epgBtnFav", "epgBtnTray", "epgBtnRefresh", "epgBtnClose"];
+        for (var bi = 0; bi < btnIds.length; bi++) {
+            var bEl = document.getElementById(btnIds[bi]);
+            if (!bEl) continue;
+            var cls = "mc-epg-btn" + (bi === 3 ? " last" : "");
+            if (bi === 0 && isFav) cls += " fav-on";
+            if (bi === this.epgGuideBtnIdx) cls += " focused";
+            bEl.className = cls;
+        }
+        if (favBtn && isFav && this.epgGuideBtnIdx !== 0) {
+            favBtn.className = "mc-epg-btn fav-on";
+        }
+    },
+
     showPlayerShell: function(badge, title, stateLabel, qualLabel) {
         this.view = "player";
+        this.osdFocusRow = "bottom";
+        this.osdFocusIdx = 1;
+        this.closeEpgGuide();
         var mviews = document.getElementsByClassName ? document.getElementsByClassName("mc-view") : null;
         if (mviews && mviews.length) {
             for (var mvi = 0; mvi < mviews.length; mvi++) mviews[mvi].style.display = "none";
@@ -1935,20 +2312,57 @@ var Main = {
             document.getElementById("browseView").style.display = "none";
         }
         document.getElementById("playerView").style.display = "block";
-        document.getElementById("osdType").innerHTML = this.esc(badge || "VIDEO");
+        var typeEl = document.getElementById("osdType");
+        typeEl.innerHTML = this.esc(badge || "VIDEO");
+        var b = String(badge || "").toUpperCase();
+        typeEl.className = "mc-badge-live" +
+            (b.indexOf("YOUTUBE") !== -1 ? " mc-badge-yt" :
+             (b.indexOf("MÚSICA") !== -1 || b.indexOf("MUSICA") !== -1 ? " mc-badge-yellow" :
+              (b.indexOf("AO VIVO") !== -1 ? "" : " mc-badge-blue")));
         document.getElementById("osdTitle").innerHTML = this.esc(title || "Reproduzindo");
         document.getElementById("osdState").innerHTML = this.esc(stateLabel || "");
+        document.getElementById("osdState").className = "mc-po-status";
+        var meta = this.currentChannelMeta;
+        var chEl = document.getElementById("osdChannel");
+        if (chEl) {
+            var chName = (meta && (meta.title || meta.name)) || "";
+            if (!chName && this.castMode && this.activeCastItem) chName = this.activeCastItem.channel || "";
+            chEl.innerHTML = this.esc(chName || "");
+        }
+        var metaEl = document.getElementById("osdMeta");
+        if (metaEl) {
+            var qual = (meta && meta.quality) ? meta.quality : (qualLabel || "");
+            var dur = (this.castMode && this.activeCastItem && this.activeCastItem.duration) ? (" • " + this.activeCastItem.duration) : "";
+            metaEl.innerHTML = this.esc((qual || "AUTO") + dur);
+        }
+        var pEl = document.getElementById("osdProgress");
+        if (pEl) {
+            var pct0 = (meta && this.isLiveChannel() && typeof meta.epgProgress === "number" && meta.epgProgress > 0) ? Math.min(100, meta.epgProgress) : 0;
+            pEl.style.width = pct0 + "%";
+        }
+        var liveR = document.getElementById("osdLiveRight");
+        if (liveR) {
+            liveR.innerHTML = this.isLiveChannel() ? this.esc((meta && meta.nowTimeRange) ? meta.nowTimeRange : "AO VIVO") : (this.castMode ? "YOUTUBE" : "ARQUIVO");
+        }
         var epgEl = document.getElementById("osdEpg");
         if (epgEl) epgEl.innerHTML = "";
+        if (meta && typeof meta.isFavorite !== "boolean") {
+            meta.isFavorite = !!(meta.watchSec > 0 || meta.watchLabel);
+        }
+        this.updateOsdFocusUI();
         this.showOsd();
     },
 
-    renderOsdEpg: function(nowTitle, nowRange, nextStr) {
+    renderOsdEpg: function(nowTitle, nowRange, nextStr, progressPct, emptyFallback) {
         var epgEl = document.getElementById("osdEpg");
         if (!epgEl) return;
-        if (this.castMode) {
+        if (this.castMode || !this.isLiveChannel()) {
             epgEl.innerHTML = "";
             return;
+        }
+        if (nowTitle) {
+            var tEl = document.getElementById("osdTitle");
+            if (tEl) tEl.innerHTML = this.esc(nowTitle);
         }
         var parts = [];
         if (nowTitle) {
@@ -1957,23 +2371,44 @@ var Main = {
         if (nextStr) {
             parts.push("A seguir: " + nextStr);
         }
-        epgEl.innerHTML = parts.length ? this.esc(parts.join("  •  ")) : "";
+        epgEl.innerHTML = parts.length ? this.esc(parts.join("  •  ")) : (emptyFallback ? this.esc(emptyFallback) : "");
+        var pEl = document.getElementById("osdProgress");
+        if (pEl && typeof progressPct === "number" && progressPct >= 0) {
+            pEl.style.width = Math.min(100, Math.max(0, progressPct)) + "%";
+        }
+        var liveR = document.getElementById("osdLiveRight");
+        if (liveR) {
+            liveR.innerHTML = nowRange ? this.esc(nowRange) : "AO VIVO";
+        }
     },
 
-    fetchIptvEpg: function(meta) {
-        if (!meta || this.castMode) return;
-        this.renderOsdEpg(meta.nowProgram || "", meta.nowTimeRange || "", meta.nextProgram || "");
+    fetchIptvEpg: function(meta, showFallback) {
+        if (!meta || this.castMode || !this.isLiveChannel()) return;
+        this.renderOsdEpg(
+            meta.nowProgram || "",
+            meta.nowTimeRange || "",
+            meta.nextProgram || "",
+            (typeof meta.epgProgress === "number") ? meta.epgProgress : -1,
+            showFallback ? "Carregando guia EPG..." : ""
+        );
         var urlParam = meta.url || "";
+        var b64Match = (!urlParam && meta.streamUrl) ? String(meta.streamUrl).match(/[?&]b64=([^&]+)/) : null;
+        var b64Param = (b64Match && b64Match[1]) ? decodeURIComponent(b64Match[1]) : "";
         var tvgParam = meta.tvgId || "";
         var nameParam = meta.title || "";
-        if (!urlParam && !tvgParam && !nameParam) return;
+        if (!urlParam && !b64Param && !tvgParam && !nameParam) return;
         var targetUrl = urlParam;
+        var targetId = meta.id || "";
+        var targetStream = meta.streamUrl || "";
         var self = this;
         var reqUrl = PROXY_URL + "/api/iptv/epg?url=" + encodeURIComponent(urlParam) +
+            "&b64=" + encodeURIComponent(b64Param) +
             "&tvg_id=" + encodeURIComponent(tvgParam) +
             "&name=" + encodeURIComponent(nameParam);
         this.xhrGet(reqUrl, function(st, txt) {
-            if (self.castMode || !self.currentChannelMeta || self.currentChannelMeta.url !== targetUrl) return;
+            var curMeta = self.currentChannelMeta;
+            if (self.castMode || !curMeta) return;
+            if ((curMeta.url || "") !== targetUrl || (curMeta.id || "") !== targetId || (curMeta.streamUrl || "") !== targetStream) return;
             if (st === 200) {
                 try {
                     var res = JSON.parse(txt);
@@ -1982,12 +2417,48 @@ var Main = {
                     var nowT = nObj ? (nObj.title || "") : "";
                     var nowR = nObj ? (nObj.time_range || "") : "";
                     var nextT = (nxObj && nxObj.title) ? (nxObj.title + (nxObj.start_hm ? (" (" + nxObj.start_hm + ")") : "")) : "";
-                    if (nowT || nextT) {
-                        self.renderOsdEpg(nowT, nowR, nextT);
+                    var progPct = (nObj && typeof nObj.progress_pct === "number") ? nObj.progress_pct : -1;
+                    curMeta.nowProgram = nowT || curMeta.nowProgram || "";
+                    curMeta.nowTimeRange = nowR || curMeta.nowTimeRange || "";
+                    curMeta.nextProgram = nextT || curMeta.nextProgram || "";
+                    curMeta.epgDesc = nObj ? (nObj.desc || "") : "";
+                    if (res.schedule && res.schedule.length > 0) {
+                        curMeta.epgSchedule = res.schedule;
                     }
+                    if (typeof res.is_favorite === "boolean") {
+                        curMeta.isFavorite = res.is_favorite;
+                        self.updateOsdFocusUI();
+                    }
+                    if (progPct >= 0) curMeta.epgProgress = progPct;
+                    curMeta.epgFetchedAt = new Date().getTime();
+                    if (nowT || nextT) {
+                        self.renderOsdEpg(nowT, nowR, nextT, progPct, "");
+                    } else if (showFallback) {
+                        var fb = (curMeta.group ? (curMeta.group + " • ") : "") + "Guia EPG indisponivel para este canal";
+                        self.renderOsdEpg("", "", "", -1, fb);
+                    }
+                    if (self.epgGuideOpen) self.renderEpgGuide();
                 } catch (e) {}
             }
         });
+    },
+
+    showEpgOverlay: function() {
+        if (!this.isLiveChannel()) return;
+        this.showOsd();
+        var meta = this.currentChannelMeta;
+        if (!meta) return;
+        this.renderOsdEpg(
+            meta.nowProgram || "",
+            meta.nowTimeRange || "",
+            meta.nextProgram || "",
+            (typeof meta.epgProgress === "number") ? meta.epgProgress : -1,
+            meta.epgFetchedAt ? ((meta.group ? (meta.group + " • ") : "") + "Guia EPG indisponivel para este canal") : "Carregando guia EPG..."
+        );
+        var nowMs = new Date().getTime();
+        if (!meta.epgFetchedAt || (nowMs - meta.epgFetchedAt) > 60000) {
+            this.fetchIptvEpg(meta, true);
+        }
     },
 
     openPlayer: function(badge, title, streamUrl, meta, keepRetries) {
@@ -2015,7 +2486,10 @@ var Main = {
             if (this.trayIptvCatCache && this.trayIptvCatCache["Favoritos"]) {
                 delete this.trayIptvCatCache["Favoritos"];
             }
-            this.fetchIptvEpg(meta);
+            if (this.trayPaginated && this.trayPaginated["iptv_fav"]) {
+                delete this.trayPaginated["iptv_fav"];
+            }
+            this.fetchIptvEpg(meta, false);
         }
         this.showLoadingPanel(badge, title, qual, "CONECTANDO AO STREAM...");
         this.isPlaying = true;
@@ -2086,6 +2560,7 @@ var Main = {
         this.castQueueIndex = -1;
         this.castQueueItems = [];
         this.currentChannelMeta = null;
+        this.closeEpgGuide();
         this.closeSideMenu();
         this.hideLoadingPanel();
         if (this.videoEl) {
@@ -2136,16 +2611,31 @@ var Main = {
         if (this.isPaused) {
             try { this.videoEl.play(); } catch (e1) {}
             this.isPaused = false;
-            document.getElementById("osdState").innerHTML = "REPRODUZINDO";
+            this.setOsdPlayState(false);
         } else {
             try { this.videoEl.pause(); } catch (e2) {}
             this.isPaused = true;
-            document.getElementById("osdState").innerHTML = "PAUSADO";
+            this.setOsdPlayState(true);
         }
         if (this.castMode) {
             this.xhrPost(PROXY_URL + "/playpause", {});
         }
         this.showOsd();
+    },
+
+    setOsdPlayState: function(paused) {
+        var st = document.getElementById("osdState");
+        if (st) {
+            st.innerHTML = paused ? "PAUSADO" : "REPRODUZINDO";
+            st.className = "mc-po-status" + (paused ? " paused" : "");
+        }
+        var lbl = document.getElementById("osdPlayLabel");
+        if (lbl) lbl.innerHTML = paused ? "Reproduzir" : "Pausar";
+        var btn = document.getElementById("osdPauseBtn");
+        if (btn) {
+            var use = btn.getElementsByTagName("use")[0];
+            if (use) use.setAttribute("xlink:href", paused ? "#i-play" : "#i-pause");
+        }
     },
 
     applyCastSeek: function(targetSec) {
@@ -2158,6 +2648,10 @@ var Main = {
 
     seekBy: function(deltaSec) {
         if (!this.videoEl) return;
+        if (this.isLiveChannel()) {
+            this.showEpgOverlay();
+            return;
+        }
         if (this.castMode) {
             var basePos = (this.pendingSeekTarget !== null)
                 ? this.pendingSeekTarget
@@ -2200,21 +2694,33 @@ var Main = {
     showOsd: function() {
         var osd = document.getElementById("playerOsd");
         if (osd) osd.style.display = "block";
+        this.updateOsdFocusUI();
         if (this.osdTimer) clearTimeout(this.osdTimer);
         this.osdTimer = setTimeout(function() {
             var el = document.getElementById("playerOsd");
-            if (el && Main.view === "player" && !Main.isPaused) {
+            if (el && Main.view === "player" && !Main.isPaused && !Main.epgGuideOpen) {
                 el.style.display = "none";
             }
-        }, 4500);
+        }, 6000);
     },
 
-    openKeyboard: function() {
+    openKeyboard: function(target) {
         var modal = document.getElementById("tvKeyboard");
         if (!modal) return;
+        this.kbTarget = target || "global";
         this.usbTypedInSearch = false;
-        var inp = document.getElementById("searchInput");
-        this.kbText = inp ? (inp.value || "") : "";
+        if (this.kbTarget === "tray") {
+            this.kbText = this.traySearchQuery || "";
+            if (this.sideMenuTimer) {
+                clearTimeout(this.sideMenuTimer);
+                this.sideMenuTimer = null;
+            }
+            var kbt = document.getElementById("kbTitle");
+            if (kbt) kbt.innerHTML = this.castMode ? "BUSCAR NO YOUTUBE" : "BUSCAR CANAIS / EPG";
+        } else {
+            var inp = document.getElementById("searchInput");
+            this.kbText = inp ? (inp.value || "") : "";
+        }
         this.kbOpen = true;
         this.kbRow = 3;
         this.kbCol = 0;
@@ -2223,16 +2729,27 @@ var Main = {
         this.renderKeyboard();
     },
 
-    closeKeyboard: function(syncValue) {
+    openKeyboardForTray: function() {
+        this.openKeyboard("tray");
+    },
+
+    closeKeyboard: function(syncValue, keepTarget) {
+        var wasTray = (this.kbTarget === "tray");
         this.kbOpen = false;
         var modal = document.getElementById("tvKeyboard");
         if (modal) modal.style.display = "none";
-        if (syncValue) {
+        if (syncValue && !wasTray) {
             var inp = document.getElementById("searchInput");
             if (inp) inp.value = this.kbText;
         }
+        if (!keepTarget && wasTray) {
+            this.kbTarget = "global";
+            if (this.sideMenuOpen) this.resetSideMenuTimer();
+        }
         this.focusAnchor();
-        this.updateFocusUI();
+        if (!wasTray) {
+            this.updateFocusUI();
+        }
     },
 
     renderKeyboard: function() {
@@ -2295,7 +2812,7 @@ var Main = {
 
         if (r === 1) {
             this.kbText = key.toLowerCase();
-            this.closeKeyboard(true);
+            this.closeKeyboard(true, true);
             this.submitSearch();
             return;
         }
@@ -2308,7 +2825,7 @@ var Main = {
         } else if (key === "ESPACO") {
             this.kbText += " ";
         } else if (key === "BUSCAR") {
-            this.closeKeyboard(true);
+            this.closeKeyboard(true, true);
             this.submitSearch();
             return;
         } else {
@@ -2317,13 +2834,42 @@ var Main = {
         this.renderKeyboard();
     },
 
+    submitTraySearch: function(rawQ) {
+        this.kbTarget = "global";
+        var q = String(rawQ || "").replace(/^\s+|\s+$/g, "");
+        this.traySearchQuery = q;
+        if (!this.sideMenuOpen) {
+            this.openSideMenu();
+        }
+        var targetId = this.castMode ? "yt_tray_search" : "iptv_search";
+        if (this.trayPaginated && this.trayPaginated[targetId]) {
+            delete this.trayPaginated[targetId];
+        }
+        if (this.castMode && q && this.trayQueryCache) {
+            delete this.trayQueryCache[q];
+        }
+        var secs = this.buildTraySections(targetId);
+        var foundIdx = 0;
+        for (var i = 0; i < secs.length; i++) {
+            if (secs[i].id === targetId) { foundIdx = i; break; }
+        }
+        this.trayRowOffset = 0;
+        this.sideMenuIdx = 0;
+        this.trayFocusArea = q ? "cards" : "sections";
+        this.selectTraySection(foundIdx, !!q, true);
+    },
+
     buildTraySections: function(preserveId) {
         var curId = preserveId || ((this.traySections && this.traySections[this.traySectionIdx]) ? this.traySections[this.traySectionIdx].id : "");
+        var hasCurrentList = (this.playOrigin === "app") && !!(this.items && this.items.length > 0);
+        var sq = this.traySearchQuery || "";
+        var searchLabel = sq ? ("Buscar: " + (sq.length > 14 ? (sq.substring(0, 12) + "..") : sq)) : "Buscar";
         var secs = [];
         if (this.castMode) {
             secs.push({ id: "related", label: "Recomendados", kind: "related", query: "" });
             secs.push({ id: "feed", label: "Para Voce", kind: "feed", query: "" });
-            if (this.items && this.items.length > 0 && (this.activeTab === 0 || this.activeTab === 2)) {
+            secs.push({ id: "yt_tray_search", label: searchLabel, kind: "yt_tray_search", query: sq });
+            if (hasCurrentList && this.activeTab === 0) {
                 secs.push({ id: "results", label: "Busca Atual", kind: "results", query: "" });
             }
             if (this.castQueueItems && this.castQueueItems.length > 1) {
@@ -2343,23 +2889,28 @@ var Main = {
                 added++;
             }
         } else {
-            var lbl = (this.activeTab === 3) ? "Arquivos PC" : "Lista Atual";
-            secs.push({ id: "current", label: lbl, kind: "current", query: "" });
-            if (this.activeTab !== 3) {
+            if (hasCurrentList) {
+                var lbl = (this.activeTab === 2) ? "Arquivos PC" : "Lista Atual";
+                secs.push({ id: "current", label: lbl, kind: "current", query: "" });
+            }
+            if (!hasCurrentList || this.activeTab !== 2) {
                 secs.push({ id: "iptv_fav", label: "Favoritos", kind: "iptv_fav", query: "Favoritos" });
-                var addedCats = 0;
-                var cats = this.iptvCategories || [];
-                for (var ci = 0; ci < cats.length && addedCats < 5; ci++) {
-                    var cname = String(cats[ci] || "");
-                    if (!cname || cname === "Todas" || cname === "Favoritos") continue;
-                    var shortC = (cname.length > 15) ? (cname.substring(0, 13) + "..") : cname;
-                    secs.push({
-                        id: "iptv_cat:" + cname,
-                        label: shortC,
-                        kind: "iptv_cat",
-                        query: cname
-                    });
-                    addedCats++;
+                secs.push({ id: "iptv_search", label: searchLabel, kind: "iptv_search", query: sq });
+                if (hasCurrentList) {
+                    var addedCats = 0;
+                    var cats = this.iptvCategories || [];
+                    for (var ci = 0; ci < cats.length && addedCats < 5; ci++) {
+                        var cname = String(cats[ci] || "");
+                        if (!cname || cname === "Todas" || cname === "Favoritos") continue;
+                        var shortC = (cname.length > 15) ? (cname.substring(0, 13) + "..") : cname;
+                        secs.push({
+                            id: "iptv_cat:" + cname,
+                            label: shortC,
+                            kind: "iptv_cat",
+                            query: cname
+                        });
+                        addedCats++;
+                    }
                 }
             }
         }
@@ -2383,7 +2934,7 @@ var Main = {
         if (!this.traySections || this.traySections.length === 0) {
             this.buildTraySections();
         }
-        return this.traySections[this.traySectionIdx] || { id: "current", label: "Lista", kind: "current", query: "" };
+        return this.traySections[this.traySectionIdx] || { id: "iptv_fav", label: "Favoritos", kind: "iptv_fav", query: "Favoritos" };
     },
 
     getSideItems: function() {
@@ -2393,24 +2944,111 @@ var Main = {
         }
         if (sec.kind === "related") {
             if (this.relatedItems && this.relatedItems.length > 0) return this.relatedItems;
-            return ((this.activeTab === 0 || this.activeTab === 2) && this.items) ? this.items : [];
+            return (this.playOrigin === "app" && this.activeTab === 0 && this.items) ? this.items : [];
         }
         if (sec.kind === "feed") {
             return this.trayFeedItems || [];
         }
-        if (sec.kind === "yt_search") {
-            return (this.trayQueryCache && this.trayQueryCache[sec.query]) ? this.trayQueryCache[sec.query] : [];
+        if (sec.kind === "yt_search" || sec.kind === "yt_tray_search") {
+            var yq = sec.query || "";
+            return (yq && this.trayQueryCache && this.trayQueryCache[yq]) ? this.trayQueryCache[yq] : [];
         }
-        if (sec.kind === "iptv_fav" || sec.kind === "iptv_cat") {
-            return (this.trayIptvCatCache && this.trayIptvCatCache[sec.query]) ? this.trayIptvCatCache[sec.query] : [];
+        if (sec.kind === "iptv_fav" || sec.kind === "iptv_cat" || sec.kind === "iptv_search") {
+            var st = (this.trayPaginated && this.trayPaginated[sec.id]) ? this.trayPaginated[sec.id] : null;
+            return st ? (st.items || []) : [];
         }
         return this.items || [];
     },
 
-    selectTraySection: function(idx, dropToCards) {
+    fetchTrayChannelsPage: function(sec, offset) {
+        if (!sec) return;
+        if (!this.trayPaginated) this.trayPaginated = {};
+        var st = this.trayPaginated[sec.id];
+        if (!st || offset === 0) {
+            st = { items: [], total: 0, hasMore: false, loading: false, query: sec.query || "" };
+            this.trayPaginated[sec.id] = st;
+        }
+        if (st.loading) return;
+        if (sec.kind === "iptv_search" && !sec.query) return;
+
+        st.loading = true;
+        if (offset === 0) this.trayLoading = true;
+        var reqUrl = PROXY_URL + "/api/iptv/channels?offset=" + offset + "&limit=20";
+        if (sec.kind === "iptv_fav") {
+            reqUrl += "&cat=" + encodeURIComponent("Favoritos");
+        } else if (sec.kind === "iptv_cat") {
+            reqUrl += "&cat=" + encodeURIComponent(sec.query || "");
+        } else if (sec.kind === "iptv_search") {
+            reqUrl += "&q=" + encodeURIComponent(sec.query || "");
+        }
+        var self = this;
+        var stateRef = st;
+        this.xhrGet(reqUrl + "&_t=" + (new Date().getTime()), function(code, txt) {
+            if (!self.trayPaginated || self.trayPaginated[sec.id] !== stateRef) return;
+            stateRef.loading = false;
+            self.trayLoading = false;
+            if (code === 200) {
+                try {
+                    var res = JSON.parse(txt);
+                    var batch = self.mapIptvArray(res.channels || []);
+                    if (offset === 0) stateRef.items = batch;
+                    else {
+                        for (var bi = 0; bi < batch.length; bi++) {
+                            stateRef.items.push(batch[bi]);
+                        }
+                    }
+                    stateRef.total = (typeof res.total === "number") ? res.total : stateRef.items.length;
+                    stateRef.hasMore = !!res.has_more;
+                    if (sec.kind === "iptv_fav") {
+                        self.trayIptvCatCache["Favoritos"] = stateRef.items;
+                    }
+                } catch (e) {}
+            }
+            if (self.sideMenuOpen) self.renderSideMenu();
+        });
+    },
+
+    maybeLazyLoadTray: function() {
+        var sec = this.getActiveTraySection();
+        if (!sec) return;
+        if (sec.kind === "related") {
+            if (this.relatedLoading || this.relatedExhausted) return;
+            var relTotal = this.relatedItems ? this.relatedItems.length : 0;
+            if (relTotal === 0) return;
+            var relRow = Math.floor(this.sideMenuIdx / 4);
+            var relRows = Math.ceil(relTotal / 4);
+            if (relRow >= relRows - 1 || this.sideMenuIdx >= relTotal - 4) {
+                this.fetchMoreRelated();
+            }
+            return;
+        }
+        if (sec.kind !== "iptv_fav" && sec.kind !== "iptv_cat" && sec.kind !== "iptv_search") return;
+        var st = this.trayPaginated ? this.trayPaginated[sec.id] : null;
+        if (!st || st.loading || !st.hasMore) return;
+        var total = st.items ? st.items.length : 0;
+        var focusedRow = Math.floor(this.sideMenuIdx / 4);
+        var totalRows = Math.ceil(total / 4);
+        if (focusedRow >= totalRows - 2 || this.sideMenuIdx >= total - 8) {
+            this.fetchTrayChannelsPage(sec, total);
+        }
+    },
+
+    onTraySectionClick: function(idx) {
+        if (!this.traySections || idx < 0 || idx >= this.traySections.length) return;
+        var sec = this.traySections[idx];
+        if (sec && (sec.kind === "iptv_search" || sec.kind === "yt_tray_search")) {
+            this.traySectionIdx = idx;
+            this.openKeyboardForTray();
+            return;
+        }
+        this.selectTraySection(idx, true);
+    },
+
+    selectTraySection: function(idx, dropToCards, forceFetch) {
         if (!this.traySections || idx < 0 || idx >= this.traySections.length) return;
         this.traySectionIdx = idx;
         this.sideMenuIdx = 0;
+        this.trayRowOffset = 0;
         var sec = this.traySections[idx];
         var self = this;
 
@@ -2440,17 +3078,27 @@ var Main = {
             }
         }
 
-        if (sec.kind === "yt_search") {
+        if (sec.kind === "yt_search" || sec.kind === "yt_tray_search") {
             var chosenId = sec.id;
             var qStr = sec.query;
-            this.saveYtSearchTerm(qStr);
+            if (!qStr) {
+                this.trayLoading = false;
+                if (dropToCards && !forceFetch) {
+                    this.openKeyboardForTray();
+                    return;
+                }
+                this.renderSideMenu();
+                this.resetSideMenuTimer();
+                return;
+            }
+            if (sec.kind === "yt_search") this.saveYtSearchTerm(qStr);
             this.buildTraySections(chosenId);
-            if (!this.trayQueryCache[qStr]) {
+            if (forceFetch || !this.trayQueryCache[qStr]) {
                 this.trayLoading = true;
                 if (dropToCards) this.trayFocusArea = "cards";
                 this.renderSideMenu();
                 this.resetSideMenuTimer();
-                this.xhrGet(PROXY_URL + "/api/youtube/search?limit=12&q=" + encodeURIComponent(qStr), function(st, txt) {
+                this.xhrGet(PROXY_URL + "/api/youtube/search?limit=16&q=" + encodeURIComponent(qStr), function(st, txt) {
                     self.trayLoading = false;
                     if (st === 200) {
                         try {
@@ -2464,23 +3112,23 @@ var Main = {
             }
         }
 
-        if (sec.kind === "iptv_fav" || sec.kind === "iptv_cat") {
-            var catKey = sec.query;
-            if (!this.trayIptvCatCache[catKey]) {
-                this.trayLoading = true;
-                if (dropToCards) this.trayFocusArea = "cards";
+        if (sec.kind === "iptv_fav" || sec.kind === "iptv_cat" || sec.kind === "iptv_search") {
+            if (sec.kind === "iptv_search" && !sec.query) {
+                this.trayLoading = false;
+                if (dropToCards && !forceFetch) {
+                    this.openKeyboardForTray();
+                    return;
+                }
                 this.renderSideMenu();
                 this.resetSideMenuTimer();
-                this.xhrGet(PROXY_URL + "/api/iptv/channels?limit=40&cat=" + encodeURIComponent(catKey), function(st, txt) {
-                    self.trayLoading = false;
-                    if (st === 200) {
-                        try {
-                            var res = JSON.parse(txt);
-                            self.trayIptvCatCache[catKey] = self.mapIptvArray(res.channels || []);
-                        } catch (e) {}
-                    }
-                    if (self.sideMenuOpen) self.renderSideMenu();
-                });
+                return;
+            }
+            var cachedState = this.trayPaginated ? this.trayPaginated[sec.id] : null;
+            if (forceFetch || !cachedState || (!cachedState.loading && cachedState.items.length === 0 && cachedState.total === 0)) {
+                if (dropToCards) this.trayFocusArea = "cards";
+                this.fetchTrayChannelsPage(sec, 0);
+                this.renderSideMenu();
+                this.resetSideMenuTimer();
                 return;
             }
         }
@@ -2497,47 +3145,78 @@ var Main = {
         this.sideMenuOpen = true;
         this.trayFocusArea = "cards";
         this.trayLoading = false;
+        this.trayRowOffset = 0;
         this.traySectionIdx = 0;
         this.traySections = [];
-        this.buildTraySections(this.castMode ? "related" : "current");
-        var list = this.getSideItems();
-        if (!this.castMode && this.cardIdx >= 0 && this.cardIdx < list.length) {
-            this.sideMenuIdx = this.cardIdx;
-        } else {
-            this.sideMenuIdx = 0;
-        }
+        var hasCurrentList = (this.playOrigin === "app") && !!(this.items && this.items.length > 0);
+        var defaultSecId = this.castMode ? "related" : (hasCurrentList ? "current" : "iptv_fav");
+        this.buildTraySections(defaultSecId);
         var osd = document.getElementById("playerOsd");
         if (osd) osd.style.display = "none";
+        var lp = document.getElementById("playerLoadingPanel");
+        this._loadingWasOpen = !!(lp && lp.style.display !== "none" && !this.offlinePromptOpen);
+        if (this._loadingWasOpen && lp) lp.style.display = "none";
         tray.style.display = "block";
-        this.renderSideMenu();
-        this.resetSideMenuTimer();
+        this.selectTraySection(this.traySectionIdx, true);
     },
 
     closeSideMenu: function() {
         this.sideMenuOpen = false;
         this.trayLoading = false;
+        this.trayRowOffset = 0;
         if (this.sideMenuTimer) {
             clearTimeout(this.sideMenuTimer);
             this.sideMenuTimer = null;
         }
         var tray = document.getElementById("bottomTray");
-        if (tray) tray.style.display = "none";
+        if (tray) {
+            tray.style.display = "none";
+            tray.className = "bottom-tray mc-tray rows-1";
+        }
+        var lp = document.getElementById("playerLoadingPanel");
+        if (this._loadingWasOpen && !this.hasStartedPlaying && this.isPlaying && !this.offlinePromptOpen && lp) {
+            lp.style.display = "block";
+        }
+        this._loadingWasOpen = false;
     },
 
     resetSideMenuTimer: function() {
         if (this.sideMenuTimer) clearTimeout(this.sideMenuTimer);
         this.sideMenuTimer = setTimeout(function() {
-            if (Main.view === "player" && Main.sideMenuOpen) {
+            if (Main.view === "player" && Main.sideMenuOpen && !Main.kbOpen) {
                 Main.closeSideMenu();
             }
         }, 15000);
     },
 
+    trayCardIcon: function(it) {
+        if (it.kind === "cast_music") return "music";
+        if (it.kind === "cast_video") return "youtube";
+        if (it.source === "files") return "folder";
+        return "tv";
+    },
+
+    isTrayItemCurrent: function(it, idx, activeSec) {
+        if (!it) return false;
+        if (it.isQueue) return (it.queueIndex === this.castQueueIndex);
+        if (this.castMode) {
+            return !!(this.activeCastItem && it.url && it.url === this.activeCastItem.url);
+        }
+        var cur = this.currentChannelMeta;
+        if (cur) {
+            if (it.id && cur.id && it.id === cur.id) return true;
+            if (it.streamUrl && cur.streamUrl && it.streamUrl === cur.streamUrl) return true;
+        }
+        return (activeSec && activeSec.kind === "current" && idx === this.cardIdx);
+    },
+
     renderSideMenu: function() {
+        var trayEl = document.getElementById("bottomTray");
         var secEl = document.getElementById("traySections");
         var cardsEl = document.getElementById("trayCards");
         var countEl = document.getElementById("trayCounter");
         var titleEl = document.getElementById("trayTitle");
+        var hintEl = document.getElementById("trayHint");
         if (!cardsEl) return;
 
         var secs = this.buildTraySections();
@@ -2546,75 +3225,155 @@ var Main = {
         if (secEl) {
             var sHtml = "";
             for (var si = 0; si < secs.length; si++) {
+                var secObj = secs[si];
                 var sCls = "tray-sec-btn";
+                var isSearchSec = (secObj.kind === "iptv_search" || secObj.kind === "yt_tray_search");
+                if (secObj.kind === "iptv_fav") sCls += " fav";
+                if (isSearchSec) sCls += " search-pill";
                 if (si === this.traySectionIdx) sCls += " active";
                 if (this.trayFocusArea === "sections" && si === this.traySectionIdx) sCls += " focused";
-                sHtml += '<span class="' + sCls + '" onclick="Main.selectTraySection(' + si + ', true);">' + this.esc(secs[si].label) + '</span>';
+                var iconHtml = isSearchSec ? '<svg class="ic"><use xlink:href="#i-search"></use></svg>' : '';
+                sHtml += '<span class="' + sCls + '" onclick="Main.onTraySectionClick(' + si + ');">' + iconHtml + this.esc(secObj.label) + '</span>';
             }
             secEl.innerHTML = sHtml;
         }
 
         var list = this.getSideItems();
         var total = list.length;
+        var pagSt = (this.trayPaginated && this.trayPaginated[activeSec.id]) ? this.trayPaginated[activeSec.id] : null;
+        var totalKnown = (pagSt && typeof pagSt.total === "number" && pagSt.total > total) ? pagSt.total : total;
+        var isLoadingInit = (this.trayLoading || (pagSt && pagSt.loading)) && total === 0;
+        var isLoadingMore = !!(pagSt && pagSt.loading && total > 0);
+
         if (titleEl) {
-            titleEl.innerHTML = this.esc(activeSec.label.toUpperCase()) + " (" + total + ")";
+            var countDisp = totalKnown ? (" (" + totalKnown + ")") : "";
+            titleEl.innerHTML = this.esc(activeSec.label.toUpperCase()) + countDisp;
+        }
+        if (hintEl) {
+            hintEl.innerHTML = (this.trayFocusArea === "sections")
+                ? "ESQ/DIR: Secao | OK: Abrir/Buscar | BAIXO: Lista | CIMA/VOLTAR: Fechar"
+                : "SETAS: Navegar | OK: Tocar | AMARELO: Buscar | VOLTAR: Fechar";
         }
 
-        if (this.trayLoading && total === 0) {
-            var waitMsg = this.castMode ? "Buscando videos no YouTube..." : "Carregando canais IPTV...";
-            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:16px;">' + waitMsg + '</div>';
+        if (isLoadingInit) {
+            if (trayEl) trayEl.className = "bottom-tray mc-tray rows-1";
+            var waitMsg = this.castMode ? "Buscando videos no YouTube..." : "Carregando canais...";
+            cardsEl.innerHTML = '<div class="mc-tray-empty">' + waitMsg + '</div>';
             if (countEl) countEl.innerHTML = "...";
             return;
         }
 
         if (total === 0) {
-            var emptyTray = (activeSec.kind === "iptv_fav")
-                ? "Nenhum canal favorito ainda. Assista um canal para marcar o tempo!"
-                : "Sem itens aqui ainda. Use CIMA para trocar de secao ou VOLTAR.";
-            cardsEl.innerHTML = '<div class="empty-msg" style="padding:55px 20px;font-size:15px;">' + emptyTray + '</div>';
+            if (trayEl) trayEl.className = "bottom-tray mc-tray rows-1";
+            var isSearchEmpty = (activeSec.kind === "iptv_search" || activeSec.kind === "yt_tray_search");
+            var emptyTray = "";
+            if (isSearchEmpty) {
+                emptyTray = activeSec.query
+                    ? ('Nenhum resultado para "' + this.esc(activeSec.query) + '".')
+                    : "Pesquise canais, programas ou conteudos sem sair do video.";
+                emptyTray += '<div><span class="mc-tray-empty-btn" onclick="Main.openKeyboardForTray();">Digitar busca</span></div>';
+            } else if (activeSec.kind === "iptv_fav") {
+                emptyTray = "Nenhum canal favorito ainda. Use Buscar ou assista um canal para marcar!";
+            } else {
+                emptyTray = "Sem itens nesta secao. Use CIMA para trocar de aba ou buscar.";
+            }
+            cardsEl.innerHTML = '<div class="mc-tray-empty">' + emptyTray + '</div>';
             if (countEl) countEl.innerHTML = "0 / 0";
             return;
         }
 
-        if (this.sideMenuIdx >= total) this.sideMenuIdx = 0;
-        var winSize = 4;
-        var start = Math.floor(this.sideMenuIdx / winSize) * winSize;
-        var end = Math.min(total, start + winSize);
+        if (this.sideMenuIdx < 0) this.sideMenuIdx = 0;
+        if (this.sideMenuIdx >= total) this.sideMenuIdx = total - 1;
 
+        var cols = 4;
+        var maxVisibleRows = 3;
+        var totalRows = Math.ceil(total / cols);
+        var focusedRow = Math.floor(this.sideMenuIdx / cols);
+
+        if (this.trayFocusArea === "sections" && focusedRow === 0) {
+            this.trayRowOffset = 0;
+        } else {
+            if (focusedRow < this.trayRowOffset) this.trayRowOffset = focusedRow;
+            if (focusedRow >= this.trayRowOffset + maxVisibleRows) {
+                this.trayRowOffset = focusedRow - maxVisibleRows + 1;
+            }
+        }
+        var maxStartRow = Math.max(0, totalRows - maxVisibleRows);
+        if (this.trayRowOffset > maxStartRow) this.trayRowOffset = maxStartRow;
+        if (this.trayRowOffset < 0) this.trayRowOffset = 0;
+
+        var visibleRows = (this.trayFocusArea === "sections" && this.trayRowOffset === 0)
+            ? 1
+            : ((this.trayRowOffset > 0) ? Math.min(maxVisibleRows, totalRows) : Math.min(maxVisibleRows, Math.max(1, focusedRow + 1)));
+        if (trayEl) trayEl.className = "bottom-tray mc-tray rows-" + visibleRows;
+
+        var startRow = this.trayRowOffset;
+        var endRow = Math.min(totalRows, startRow + visibleRows);
         var html = "";
-        for (var i = start; i < end; i++) {
-            var it = list[i];
-            var cls = "tray-card";
-            var isCur = it.isQueue ? (it.queueIndex === this.castQueueIndex) : (activeSec.kind === "current" && !this.castMode && i === this.cardIdx);
-            if (isCur) cls += " current";
-            if (this.trayFocusArea === "cards" && i === this.sideMenuIdx) cls += " focused";
 
-            var thumbHtml = it.thumb
-                ? '<img class="tray-thumb" src="' + this.esc(it.thumb) + '" alt="" onerror="this.style.display=\'none\';" />'
-                : '<div class="tray-tag">' + (it.kind === "direct_ts" ? "TV" : "PLAY") + '</div>';
-            if (it.published) {
-                thumbHtml += '<span class="badge-date">' + this.esc(it.published) + '</span>';
-            } else if (it.epgBadge) {
-                thumbHtml += '<span class="badge-epg">' + this.esc(it.epgBadge) + '</span>';
+        for (var r = startRow; r < endRow; r++) {
+            var rowCls = "mc-tray-row" + (r === endRow - 1 ? " last-row" : "");
+            html += '<div class="' + rowCls + '">';
+            var rowStart = r * cols;
+            var rowEnd = Math.min(total, rowStart + cols);
+            for (var i = rowStart; i < rowEnd; i++) {
+                var it = list[i];
+                var colIdx = i - rowStart;
+                var isCur = this.isTrayItemCurrent(it, i, activeSec);
+                var cls = "mc-tray-card" + ((colIdx === cols - 1) ? " last" : "");
+                if (isCur) cls += " current";
+                if (this.trayFocusArea === "cards" && i === this.sideMenuIdx) cls += " focused";
+
+                var media = '<div class="mc-card-iconbg"></div>';
+                if (it.fallbackThumb && it.fallbackThumb !== it.thumb) {
+                    media += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(it.fallbackThumb) + '&quot;);"></div>';
+                }
+                if (it.thumb) {
+                    media += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"></div>';
+                } else if (!it.fallbackThumb) {
+                    media += '<div class="mc-card-icon"><svg class="ic"><use xlink:href="#i-' + this.trayCardIcon(it) + '"></use></svg></div>';
+                }
+                media += '<div class="mc-card-shade"></div>';
+
+                var badges = "";
+                if (isCur) {
+                    badges += '<span class="mc-card-badge playing">&#9654; NO AR</span>';
+                } else if (it.kind === "cast_video") {
+                    badges += '<span class="mc-card-badge yt">YOUTUBE</span>';
+                } else if (it.kind === "cast_music") {
+                    badges += '<span class="mc-card-badge">MUSICA</span>';
+                } else if (it.source === "files") {
+                    badges += '<span class="mc-card-badge">ARQUIVO</span>';
+                } else {
+                    badges += '<span class="mc-card-badge live">AO VIVO</span>';
+                }
+
+                if (it.watchLabel) {
+                    badges += '<span class="mc-card-badge fav">&#9733; ' + this.esc(it.watchLabel) + '</span>';
+                } else if (it.duration) {
+                    badges += '<span class="mc-card-badge dur">' + this.esc(it.duration) + '</span>';
+                } else if (it.quality && it.quality !== "Auto") {
+                    badges += '<span class="mc-card-badge dur">' + this.esc(it.quality) + '</span>';
+                }
+
+                var subTxt = it.nowProgram ? ("Agora: " + it.nowProgram) : (it.sub || "");
+                html += '<div class="' + cls + '" onclick="Main.selectSideItem(' + i + ');">' +
+                    media + badges +
+                    '<div class="mc-card-text">' +
+                    '<div class="mc-card-title">' + this.esc(it.title || "Sem titulo") + '</div>' +
+                    '<div class="mc-card-sub">' + this.esc(subTxt) + '</div>' +
+                    '</div></div>';
             }
-            if (it.duration) {
-                thumbHtml += '<span class="badge-dur">' + this.esc(it.duration) + '</span>';
-            }
-            if (it.watchLabel) {
-                thumbHtml += '<span class="badge-fav">&#9733; ' + this.esc(it.watchLabel) + '</span>';
-            }
-            if (it.watched) {
-                thumbHtml += '<span class="badge-watched">VISTO</span>';
-            }
-            var prefix = isCur ? "&#9654; " : "";
-            html += '<div class="' + cls + '" onclick="Main.selectSideItem(' + i + ');">' +
-                '<div class="tray-thumb-box">' + thumbHtml + '</div>' +
-                '<div class="tray-card-title">' + prefix + this.esc(it.title) + '</div>' +
-                '<div class="tray-card-sub">' + this.esc(it.sub) + '</div>' +
-                '</div>';
+            html += '</div>';
         }
         cardsEl.innerHTML = html;
-        if (countEl) countEl.innerHTML = (this.sideMenuIdx + 1) + " / " + total;
+        if (countEl) {
+            var isRelatedSec = (activeSec.kind === "related");
+            var moreArrow = (endRow < totalRows || (pagSt && pagSt.hasMore) || (isRelatedSec && !this.relatedExhausted)) ? "  ↓" : "";
+            var loadingTxt = (isLoadingMore || (isRelatedSec && this.relatedLoading)) ? " • Carregando..." : moreArrow;
+            countEl.innerHTML = (this.sideMenuIdx + 1) + " / " + totalKnown + loadingTxt;
+        }
+        this.maybeLazyLoadTray();
     },
 
     selectSideItem: function(idx) {
@@ -2631,8 +3390,11 @@ var Main = {
             });
             return;
         }
-        if (sec.kind === "current" || sec.kind === "results") {
+        if ((sec.kind === "current" || sec.kind === "results") && this.playOrigin === "app") {
             this.cardIdx = idx;
+        }
+        if (typeof UI !== "undefined" && UI.rememberIptv && chosen.kind === "direct_ts" && chosen.source !== "files") {
+            UI.rememberIptv(chosen);
         }
         this.playItemObj(chosen);
     },
@@ -2653,10 +3415,32 @@ var Main = {
             } else if (this.castHistory && this.castHistory.length > 0) {
                 var prevVid = this.castHistory.pop();
                 this.playItemObj(prevVid, true);
-            } else if (this.items && this.items.length > 1) {
+            } else if (this.playOrigin === "app" && this.items && this.items.length > 1) {
                 var prevIdx = (this.cardIdx - 1 + this.items.length) % this.items.length;
                 this.playCard(prevIdx);
             }
+            return;
+        }
+        if (this.playOrigin !== "app") {
+            var favSt = this.trayPaginated && this.trayPaginated["iptv_fav"];
+            var favList = (favSt && favSt.items && favSt.items.length > 0)
+                ? favSt.items
+                : ((typeof UI !== "undefined" && UI.home && UI.home.favorites && UI.home.favorites.length > 0) ? UI.mapFavs(UI.home.favorites) : []);
+            if (!favList || favList.length === 0) return;
+            var curIdx = -1;
+            var curMeta = this.currentChannelMeta;
+            for (var fi = 0; fi < favList.length; fi++) {
+                if (curMeta && ((curMeta.id && favList[fi].id === curMeta.id) || (curMeta.streamUrl && favList[fi].streamUrl === curMeta.streamUrl))) {
+                    curIdx = fi;
+                    break;
+                }
+            }
+            var nextFavIdx = (curIdx === -1) ? 0 : ((curIdx + delta + favList.length) % favList.length);
+            var nextFav = favList[nextFavIdx];
+            if (!nextFav) return;
+            this.closeSideMenu();
+            if (typeof UI !== "undefined" && UI.rememberIptv) UI.rememberIptv(nextFav);
+            this.playItemObj(nextFav);
             return;
         }
         if (!this.items || this.items.length === 0) return;
@@ -2841,10 +3625,7 @@ var Main = {
                             self.knownIptvVersion = data.iptv_version;
                         } else if (data.iptv_version > self.knownIptvVersion && !self.pendingUpdate) {
                             self.pendingUpdate = true;
-                            var ub = document.getElementById("updateBanner");
-                            var ut = document.getElementById("updateBannerText");
-                            if (ut) ut.innerHTML = self.esc(data.iptv_event || "Lista IPTV atualizada no PC!");
-                            if (ub) ub.style.display = "block";
+                            self.showVolToast(data.iptv_event || "Lista IPTV atualizada!");
                         }
                     }
                     if (data.status === "extracting" && self.view === "player" && self.castMode) {
@@ -2874,6 +3655,8 @@ var Main = {
                             if (key && key !== self.activeCastKey && key !== self.dismissedCastKey) {
                                 self.activeCastKey = key;
                                 self.castMode = true;
+                                self.castPlayPending = false;
+                                self.playOrigin = "cast";
                                 self.castSeekOffset = 0;
                                 self.castDuration = data.duration || 0;
                                 self.pendingSeekTarget = null;
@@ -2896,7 +3679,12 @@ var Main = {
                             }
                         }
                     } else if (data.status === "idle" && self.castMode && self.view === "player") {
-                        self.stopPlayback(false);
+                        var pendingMs = (new Date().getTime()) - (self.castPlayPendingTs || 0);
+                        if (self.castPlayPending && pendingMs < 10000) {
+                            // Transient idle during an autoplay/extract transition; keep waiting.
+                        } else {
+                            self.stopPlayback(false);
+                        }
                     }
                 } catch (e) {}
             } else {
@@ -2980,125 +3768,7 @@ var Main = {
         var isChUp = (code === KEY_CH_UP || code === 68 || code === 427);
         var isChDown = (code === KEY_CH_DOWN || code === 65 || code === 428);
 
-        if (this.view === "player") {
-            if (isRed) {
-                this.closeSideMenu();
-                this.markCurrentChannelBad();
-                return false;
-            }
-            if (isChUp) {
-                this.zapRelative(1);
-                return false;
-            }
-            if (isChDown) {
-                this.zapRelative(-1);
-                return false;
-            }
-            if (this.sideMenuOpen) {
-                var sideList = this.getSideItems();
-                if (isReturn) {
-                    this.closeSideMenu();
-                    return false;
-                }
-                if (this.trayFocusArea === "sections") {
-                    var secCount = (this.traySections && this.traySections.length) ? this.traySections.length : 0;
-                    if (isLeft && secCount > 0) {
-                        var nextSecL = (this.traySectionIdx > 0) ? (this.traySectionIdx - 1) : (secCount - 1);
-                        this.selectTraySection(nextSecL, false);
-                    } else if (isRight && secCount > 0) {
-                        var nextSecR = (this.traySectionIdx + 1) % secCount;
-                        this.selectTraySection(nextSecR, false);
-                    } else if (isDown) {
-                        this.trayFocusArea = "cards";
-                        this.renderSideMenu();
-                        this.resetSideMenuTimer();
-                    } else if (isEnter) {
-                        this.selectTraySection(this.traySectionIdx, true);
-                    } else if (isUp) {
-                        this.closeSideMenu();
-                    }
-                    return false;
-                }
-                if (isLeft) {
-                    if (sideList.length > 0) {
-                        this.sideMenuIdx = (this.sideMenuIdx > 0) ? (this.sideMenuIdx - 1) : (sideList.length - 1);
-                        this.renderSideMenu();
-                    }
-                    this.resetSideMenuTimer();
-                    return false;
-                }
-                if (isRight) {
-                    if (sideList.length > 0) {
-                        this.sideMenuIdx = (this.sideMenuIdx + 1) % sideList.length;
-                        this.renderSideMenu();
-                    }
-                    this.resetSideMenuTimer();
-                    return false;
-                }
-                if (isUp) {
-                    this.trayFocusArea = "sections";
-                    this.renderSideMenu();
-                    this.resetSideMenuTimer();
-                    return false;
-                }
-                if (isDown) {
-                    if (sideList.length > 4) {
-                        this.sideMenuIdx = (this.sideMenuIdx + 4) % sideList.length;
-                        this.renderSideMenu();
-                    } else {
-                        this.closeSideMenu();
-                    }
-                    this.resetSideMenuTimer();
-                    return false;
-                }
-                if (isEnter) {
-                    this.selectSideItem(this.sideMenuIdx);
-                    return false;
-                }
-                if (code === KEY_STOP || code === 413) {
-                    this.stopPlayback(true);
-                    return false;
-                }
-                if (isExit && widgetAPI && widgetAPI.sendExitEvent) {
-                    this.stopPlayback(true);
-                    widgetAPI.sendExitEvent();
-                    return false;
-                }
-                return false;
-            }
-            if (isReturn || code === KEY_STOP || code === 413) {
-                this.stopPlayback(true);
-                return false;
-            }
-            if (this.offlinePromptOpen && isEnter) {
-                this.markCurrentChannelBad();
-                return false;
-            }
-            if (isEnter || code === KEY_PLAY || code === KEY_PAUSE || code === KEY_PLAY_PAUSE || code === 32 || code === 415) {
-                this.togglePlayPause();
-                return false;
-            }
-            if (isLeft || code === 412) {
-                this.seekBy(-30);
-                return false;
-            }
-            if (isRight || code === 417) {
-                this.seekBy(30);
-                return false;
-            }
-            if (isUp || isDown) {
-                this.openSideMenu();
-                return false;
-            }
-            if (isExit && widgetAPI && widgetAPI.sendExitEvent) {
-                this.stopPlayback(true);
-                widgetAPI.sendExitEvent();
-                return false;
-            }
-            return false;
-        }
-
-        // On-Screen Keyboard modal navigation
+        // On-Screen Keyboard modal navigation (works over browse, settings, search, or player tray)
         if (this.kbOpen) {
             if (isReturn) {
                 this.closeKeyboard(true);
@@ -3117,7 +3787,7 @@ var Main = {
                 return false;
             }
             if (isGreen || code === KEY_PLAY || code === 71 || code === 415) {
-                this.closeKeyboard(true);
+                this.closeKeyboard(true, true);
                 this.submitSearch();
                 return false;
             }
@@ -3175,6 +3845,231 @@ var Main = {
             if (code === 32) {
                 this.kbText += " ";
                 this.renderKeyboard();
+                return false;
+            }
+            return false;
+        }
+
+        if (this.view === "player") {
+            if (isRed) {
+                this.closeSideMenu();
+                this.markCurrentChannelBad();
+                return false;
+            }
+            if (isChUp) {
+                this.zapRelative(1);
+                return false;
+            }
+            if (isChDown) {
+                this.zapRelative(-1);
+                return false;
+            }
+            if (this.epgGuideOpen) {
+                if (isReturn) {
+                    this.closeEpgGuide();
+                    return false;
+                }
+                if (isLeft) {
+                    this.epgGuideBtnIdx = (this.epgGuideBtnIdx + 3) % 4;
+                    this.renderEpgGuide();
+                    return false;
+                }
+                if (isRight) {
+                    this.epgGuideBtnIdx = (this.epgGuideBtnIdx + 1) % 4;
+                    this.renderEpgGuide();
+                    return false;
+                }
+                if (isUp) {
+                    if (this.epgGuideScroll > 0) {
+                        this.epgGuideScroll--;
+                        this.renderEpgGuide();
+                    }
+                    return false;
+                }
+                if (isDown) {
+                    var gSlots = this.getEpgGuideSlots(this.currentChannelMeta);
+                    if (this.epgGuideScroll + 3 < gSlots.length) {
+                        this.epgGuideScroll++;
+                        this.renderEpgGuide();
+                    }
+                    return false;
+                }
+                if (isEnter) {
+                    if (this.epgGuideBtnIdx === 0) this.toggleChannelFavorite();
+                    else if (this.epgGuideBtnIdx === 1) { this.closeEpgGuide(); this.openSideMenu(); }
+                    else if (this.epgGuideBtnIdx === 2) this.refreshChannelEpgGuide();
+                    else this.closeEpgGuide();
+                    return false;
+                }
+                return false;
+            }
+            if (this.sideMenuOpen) {
+                var sideList = this.getSideItems();
+                var curSec = this.getActiveTraySection();
+                if (isReturn) {
+                    this.closeSideMenu();
+                    return false;
+                }
+                if (isYellow) {
+                    this.openKeyboardForTray();
+                    return false;
+                }
+                if (this.trayFocusArea === "sections") {
+                    var secCount = (this.traySections && this.traySections.length) ? this.traySections.length : 0;
+                    if (isLeft && secCount > 0) {
+                        var nextSecL = (this.traySectionIdx > 0) ? (this.traySectionIdx - 1) : (secCount - 1);
+                        this.selectTraySection(nextSecL, false);
+                    } else if (isRight && secCount > 0) {
+                        var nextSecR = (this.traySectionIdx + 1) % secCount;
+                        this.selectTraySection(nextSecR, false);
+                    } else if (isDown) {
+                        if (curSec && (curSec.kind === "iptv_search" || curSec.kind === "yt_tray_search") && sideList.length === 0) {
+                            this.openKeyboardForTray();
+                            return false;
+                        }
+                        if (sideList.length > 0) {
+                            this.trayFocusArea = "cards";
+                            this.renderSideMenu();
+                        }
+                        this.resetSideMenuTimer();
+                    } else if (isEnter) {
+                        if (curSec && (curSec.kind === "iptv_search" || curSec.kind === "yt_tray_search")) {
+                            this.openKeyboardForTray();
+                            return false;
+                        }
+                        this.selectTraySection(this.traySectionIdx, true);
+                    } else if (isUp) {
+                        this.closeSideMenu();
+                    }
+                    return false;
+                }
+                if (isLeft) {
+                    if (sideList.length > 0 && this.sideMenuIdx > 0) {
+                        this.sideMenuIdx--;
+                        this.renderSideMenu();
+                    }
+                    this.resetSideMenuTimer();
+                    return false;
+                }
+                if (isRight) {
+                    if (sideList.length > 0 && this.sideMenuIdx < sideList.length - 1) {
+                        this.sideMenuIdx++;
+                        this.renderSideMenu();
+                    }
+                    this.resetSideMenuTimer();
+                    return false;
+                }
+                if (isUp) {
+                    if (this.sideMenuIdx >= 4) {
+                        this.sideMenuIdx -= 4;
+                    } else {
+                        this.trayFocusArea = "sections";
+                    }
+                    this.renderSideMenu();
+                    this.resetSideMenuTimer();
+                    return false;
+                }
+                if (isDown) {
+                    if (sideList.length > 0) {
+                        if (this.sideMenuIdx + 4 < sideList.length) {
+                            this.sideMenuIdx += 4;
+                            this.renderSideMenu();
+                        } else if (Math.floor(this.sideMenuIdx / 4) < Math.floor((sideList.length - 1) / 4)) {
+                            this.sideMenuIdx = sideList.length - 1;
+                            this.renderSideMenu();
+                        }
+                    }
+                    this.resetSideMenuTimer();
+                    return false;
+                }
+                if (isEnter) {
+                    if (sideList.length > 0) {
+                        this.selectSideItem(this.sideMenuIdx);
+                    } else if (curSec && (curSec.kind === "iptv_search" || curSec.kind === "yt_tray_search")) {
+                        this.openKeyboardForTray();
+                    }
+                    return false;
+                }
+                if (code === KEY_STOP || code === 413) {
+                    this.stopPlayback(true);
+                    return false;
+                }
+                if (isExit && widgetAPI && widgetAPI.sendExitEvent) {
+                    this.stopPlayback(true);
+                    widgetAPI.sendExitEvent();
+                    return false;
+                }
+                return false;
+            }
+            if (isReturn || code === KEY_STOP || code === 413) {
+                this.stopPlayback(true);
+                return false;
+            }
+            if (this.offlinePromptOpen && isEnter) {
+                this.markCurrentChannelBad();
+                return false;
+            }
+            if (code === KEY_PLAY || code === KEY_PAUSE || code === KEY_PLAY_PAUSE || code === 32 || code === 415) {
+                this.togglePlayPause();
+                return false;
+            }
+            if (isEnter) {
+                if (this.isOsdVisible() && this.isLiveChannel()) {
+                    this.activateOsdControl();
+                } else {
+                    this.togglePlayPause();
+                }
+                return false;
+            }
+            if (isLeft || code === 412) {
+                if (this.isLiveChannel()) {
+                    if (this.isOsdVisible()) {
+                        this.moveOsdFocus(-1);
+                    } else {
+                        this.osdFocusRow = "bottom";
+                        this.osdFocusIdx = 1;
+                        this.showEpgOverlay();
+                    }
+                } else {
+                    this.seekBy(-30);
+                }
+                return false;
+            }
+            if (isRight || code === 417) {
+                if (this.isLiveChannel()) {
+                    if (this.isOsdVisible()) {
+                        this.moveOsdFocus(1);
+                    } else {
+                        this.osdFocusRow = "bottom";
+                        this.osdFocusIdx = 1;
+                        this.showEpgOverlay();
+                    }
+                } else {
+                    this.seekBy(30);
+                }
+                return false;
+            }
+            if (isUp) {
+                if (this.isOsdVisible() && this.isLiveChannel() && this.osdFocusRow === "bottom") {
+                    this.osdFocusRow = "top";
+                    this.showOsd();
+                } else {
+                    this.openSideMenu();
+                }
+                return false;
+            }
+            if (isDown) {
+                if (this.isOsdVisible() && this.isLiveChannel() && this.osdFocusRow === "top") {
+                    this.osdFocusRow = "bottom";
+                    this.showOsd();
+                } else {
+                    this.openSideMenu();
+                }
+                return false;
+            }
+            if (isExit && widgetAPI && widgetAPI.sendExitEvent) {
+                this.stopPlayback(true);
+                widgetAPI.sendExitEvent();
                 return false;
             }
             return false;

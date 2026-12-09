@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 from flask import Blueprint, jsonify, request
 
+from core.config import ytdlp_cookie_opts
 from core.process import release_os_memory
 from core.yt_profile import (
     clear_profile,
@@ -250,6 +251,7 @@ def search_youtube():
                 "skip_download": True,
                 "ignoreerrors": True,
             }
+            ydl_opts.update(ytdlp_cookie_opts())
             with _search_lock:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     data = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)

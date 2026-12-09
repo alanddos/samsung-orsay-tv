@@ -225,6 +225,11 @@ def status():
     state = cast_manager.get_status()
     state["stream_stats"] = stream_tracker.get_active_stats()
     state.update(health_registry.get_event_info())
+    try:
+        from routes.stream import active_viewer_count
+        state["real_viewers"] = active_viewer_count()
+    except Exception:
+        state["real_viewers"] = 0
     return jsonify(state), 200
 
 

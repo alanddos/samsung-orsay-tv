@@ -10,7 +10,6 @@ import re
 import subprocess
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -26,63 +25,85 @@ _CID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 THUMB_DIR = Path(os.environ.get("CACHE_DIR", str(CACHE_DIR))) / "thumbs"
 THUMB_DIR.mkdir(parents=True, exist_ok=True)
 
-_THUMB_TTL = 60 * 60        # regenerate a channel snapshot about once an hour
-_CYCLE_INTERVAL = 30 * 60   # scheduler loop interval (30 min, idle-only)
-_SNAPSHOT_TIMEOUT = 22      # per-channel ffmpeg timeout (seconds)
+_THUMB_TTL = 60 * 60        # re-snapshot a given channel about once an hour
+_CYCLE_INTERVAL = 120       # scheduler tick (checks for idle moments quickly)
+_MAP_TTL = 10 * 60          # rebuild the cid->url map at most every 10 min
+_SNAPSHOT_TIMEOUT = 20      # per-candidate ffmpeg timeout (seconds)
 _MAX_WORKERS = 2
 _FAV_LIMIT = 16             # snapshot this many top channels
 
 _state = threading.Lock()
 _started = False
+_last_map_ts = 0.0
 _known: Dict[str, Dict[str, str]] = {}  # cid -> {"url": real_url, "logo": logo_url}
 
 
-def _decode_stream_path(stream_path: str) -> str:
-    """Extract the real URL from a '/stream.ts?b64=...' path."""
+def _log(msg: str) -> None:
     try:
-        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(stream_path or "").query)
-        b64 = (qs.get("b64") or [""])[0]
-        if not b64:
-            return ""
-        return base64.b64decode(b64).decode("utf-8")
+        with open(str(THUMB_DIR / "debug.log"), "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
     except Exception:
-        return ""
+        pass
 
 
 def _build_channel_map(limit: int) -> Dict[str, Dict[str, str]]:
-    """Map favorite channel ids -> {real url, logo url} using cached playlists."""
-    from core.iptv_profile import get_favorites_summary
-    from routes.iptv import _collect_all_channels
+    """Map favorite channel ids -> {real url, logo url} from the watch profile.
 
-    favs = get_favorites_summary(limit=limit)
-    want = {f["cid"] for f in favs if f.get("cid")}
+    Uses the profile only (fast, no playlist re-collection) so it can run inside
+    the worker process without competing with the health scheduler.
+    """
+    from core.iptv_profile import get_favorites_summary
 
     result: Dict[str, Dict[str, str]] = {}
-    if not want:
-        return result
-    try:
-        channels, _ = _collect_all_channels()
-    except Exception:
-        return result
-
-    for ch in channels:
-        cid = ch.get("id") or ""
-        if cid not in want:
+    _log("build map: fetching favorites")
+    favs = get_favorites_summary(limit=limit)
+    _log(f"build map: got {len(favs)} favorites")
+    for f in favs:
+        cid = (f.get("cid") or "").strip()
+        if not cid:
             continue
-        real = _decode_stream_path(ch.get("streamPath") or "")
-        if not real:
-            continue
-        result[cid] = {"url": real, "logo": (ch.get("logo") or "").strip()}
+        result[cid] = {
+            "url": (f.get("url") or "").strip(),
+            "logo": (f.get("logo") or "").strip(),
+        }
     return result
 
 
 def _snap_channel(cid: str, url: str) -> bool:
+    """Capture a live frame for one channel, trying HLS first then the raw URL.
+
+    Xtream .ts endpoints often start mid-GOP and drop the connection early, so we
+    prefer the /live/...m3u8 variant (clean keyframes) and retry once on flaky
+    servers. Each attempt is capped so a dead channel can't stall the cycle.
+    """
     out = THUMB_DIR / f"{cid}.jpg"
     tmp = THUMB_DIR / f"{cid}.tmp.jpg"
+
+    candidates: list = []
+    try:
+        from routes.stream import _candidate_upstream_urls
+        candidates = _candidate_upstream_urls(url or "")
+    except Exception:
+        candidates = []
+    if not candidates:
+        candidates = [url]
+
+    for attempt in range(2):
+        for cand in candidates:
+            try:
+                if _snap_once(cand, tmp) and tmp.is_file() and tmp.stat().st_size > 500:
+                    os.replace(tmp, out)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _snap_once(url: str, tmp: Path) -> bool:
     cmd = [
         get_ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-y",
-        "-t", "14",
-        "-i", url,
+        "-probesize", "2M", "-analyzeduration", "2M",
+        "-t", "15", "-i", url,
         "-frames:v", "1",
         "-vf", "scale=480:-2",
         "-q:v", "5",
@@ -100,20 +121,17 @@ def _snap_channel(cid: str, url: str) -> bool:
         try:
             proc.communicate(timeout=_SNAPSHOT_TIMEOUT)
         except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
             return False
+        return True
     except Exception:
         return False
     finally:
         if proc is not None:
             unregister_stream(proc)
-
-    try:
-        if tmp.is_file() and tmp.stat().st_size > 500:
-            os.replace(tmp, out)
-            return True
-    except Exception:
-        pass
-    return False
 
 
 def _worker(cids: list) -> None:
@@ -129,28 +147,42 @@ def _worker(cids: list) -> None:
 
 
 def _cycle() -> None:
-    # Skip when anyone is actively watching a channel: snapshotting would compete
-    # for ffmpeg/bandwidth and could stall the stream. Only work while idle.
-    try:
-        from routes.stream import active_viewer_count
-        if active_viewer_count() > 0:
-            return
-    except Exception:
-        pass
+    global _last_map_ts, _known
+    now = time.time()
+    _log("cycle start")
 
-    try:
-        known = _build_channel_map(_FAV_LIMIT)
+    # Rebuild the cid -> {url, logo} map when missing or stale, so the thumbnail
+    # route can at least fall back to channel logos even while streaming.
+    with _state:
+        have_map = bool(_known)
+    if not have_map or (now - _last_map_ts) >= _MAP_TTL:
+        try:
+            known = _build_channel_map(_FAV_LIMIT)
+            with _state:
+                _known = known
+            _last_map_ts = now
+            _log(f"map built: {len(known)} channels")
+        except Exception as e:  # noqa: BLE001
+            _log(f"build map error: {e}")
+            return
+    else:
         with _state:
-            _known = known
-    except Exception as e:  # noqa: BLE001
-        print(f"[thumbs] build map error: {e}")
-        return
+            known = _known
 
     if not known:
         return
 
+    # Only take live-frame snapshots while idle: ffmpeg would otherwise compete
+    # for CPU/bandwidth and could stall the channel being watched.
+    try:
+        from routes.stream import active_viewer_count
+        if active_viewer_count() > 0:
+            _log("busy, skipping snapshots")
+            return
+    except Exception as e:  # noqa: BLE001
+        _log(f"idle check error: {e}")
+
     # Snapshot channels whose thumbnail is missing or stale.
-    now = time.time()
     todo = []
     for cid in known:
         fp = THUMB_DIR / f"{cid}.jpg"
@@ -181,11 +213,7 @@ def _scheduler() -> None:
             _cycle()
         except Exception as e:  # noqa: BLE001
             print(f"[thumbs] cycle error: {e}")
-        # If we still have no channel map (e.g. playlists not loaded yet at boot),
-        # retry shortly instead of waiting the full interval.
-        with _state:
-            has_map = bool(_known)
-        time.sleep(60 if not has_map else _CYCLE_INTERVAL)
+        time.sleep(_CYCLE_INTERVAL)
 
 
 def start_thumb_scheduler() -> None:
@@ -195,11 +223,17 @@ def start_thumb_scheduler() -> None:
         if _started:
             return
         _started = True
+    _log("scheduler started")
     threading.Thread(target=_scheduler, daemon=True).start()
 
 
 @thumbs_bp.route("/api/iptv/thumb/<cid>")
 def thumb(cid: str):
+    # Start the generator lazily in the worker process (gunicorn forks workers;
+    # a thread started at import time would live only in the master and couldn't
+    # see the worker's active relays for idle detection).
+    start_thumb_scheduler()
+
     cid = (cid or "").strip()
     if not _CID_RE.match(cid):
         return Response(status=404)

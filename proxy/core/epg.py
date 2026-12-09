@@ -545,6 +545,26 @@ def lookup_now_next(tvg_id: str = "", name: str = "", now_ts: Optional[float] = 
         return {"now": now_slot, "next": next_slot}
 
 
+def lookup_schedule(tvg_id: str = "", name: str = "", now_ts: Optional[float] = None, limit: int = 8) -> List[Dict[str, Any]]:
+    """Return active and upcoming EPG slots from memory cache."""
+    now = float(now_ts if now_ts is not None else time.time())
+    with _lock:
+        if not _loaded_from_disk:
+            _load_disk_cache_locked()
+        slots = _lookup_slots_locked(tvg_id, name)
+        out: List[Dict[str, Any]] = []
+        for slot in slots:
+            st, en = int(slot[0]), int(slot[1])
+            if en <= now:
+                continue
+            item = _format_slot(slot, now, is_now=(st <= now < en))
+            item["is_now"] = bool(st <= now < en)
+            out.append(item)
+            if len(out) >= limit:
+                break
+        return out
+
+
 def _decode_xtream_text(raw: str) -> str:
     txt = (raw or "").strip()
     if not txt:
@@ -563,7 +583,7 @@ def _fetch_short_epg_slots(host: str, user: str, pwd: str, sid: str, now_ts: flo
     api_url = (
         f"{host.rstrip('/')}/player_api.php?"
         f"username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}"
-        f"&action=get_short_epg&stream_id={sid}&limit=4"
+        f"&action=get_short_epg&stream_id={sid}&limit=8"
     )
     req = urllib.request.Request(api_url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
     slots: List[List[Any]] = []
@@ -593,15 +613,16 @@ def _fetch_short_epg_slots(host: str, user: str, pwd: str, sid: str, now_ts: flo
 
 
 def get_epg_for_channel(url: str = "", tvg_id: str = "", name: str = "") -> Dict[str, Any]:
-    """Lookup channel Now/Next EPG, falling back to Xtream get_short_epg if needed."""
+    """Lookup channel Now/Next EPG and upcoming schedule, falling back to Xtream get_short_epg."""
     ensure_epg_loaded()
     cached = lookup_now_next(tvg_id=tvg_id, name=name)
     if cached.get("now") or cached.get("next"):
+        cached["schedule"] = lookup_schedule(tvg_id=tvg_id, name=name)
         return cached
 
     m = _XTREAM_STREAM_RE.match((url or "").strip())
     if not m:
-        return {"now": None, "next": None}
+        return {"now": None, "next": None, "schedule": []}
     host, user, pwd, sid = m.groups()
     cache_key = f"{urllib.parse.urlsplit(host).netloc}:{sid}"
     now = time.time()
@@ -612,13 +633,18 @@ def get_epg_for_channel(url: str = "", tvg_id: str = "", name: str = "") -> Dict
             return hit[1]
 
     slots = _fetch_short_epg_slots(host, user, pwd, sid, now)
-    res: Dict[str, Any] = {"now": None, "next": None}
+    res: Dict[str, Any] = {"now": None, "next": None, "schedule": []}
     for slot in slots:
         st, en = int(slot[0]), int(slot[1])
-        if st <= now < en and res["now"] is None:
+        is_now = bool(st <= now < en)
+        if is_now and res["now"] is None:
             res["now"] = _format_slot(slot, now, is_now=True)
         elif st >= now and res["next"] is None:
             res["next"] = _format_slot(slot, now, is_now=False)
+        if en > now and len(res["schedule"]) < 8:
+            item = _format_slot(slot, now, is_now=is_now)
+            item["is_now"] = is_now
+            res["schedule"].append(item)
 
     with _lock:
         if len(_short_epg_cache) > 120:
