@@ -457,7 +457,7 @@ html, body {
 .mc-apps-sec { margin-top: 6px; }
 .mc-home .mc-rail-sec { position: absolute; left: 28px; right: 28px; bottom: 140px; margin-top: 0; }
 .mc-home .mc-apps-sec { position: absolute; left: 28px; right: 28px; bottom: 24px; margin-top: 0; }
-.mc-apps { height: 72px; white-space: nowrap; font-size: 0; }
+.mc-apps { height: 72px; white-space: nowrap; font-size: 0; padding: 0 34px; }
 .mc-app-tile {
     position: relative;
     display: inline-block;
@@ -748,6 +748,17 @@ html, body {
 .mc-sr.focused { border: 2px solid #F8FAFC; box-shadow: 0 0 0 2px rgba(248,250,252,0.18); }
 .mc-sr-ic { float: left; width: 28px; height: 43px; line-height: 43px; }
 .mc-sr-ic .ic { width: 17px; height: 17px; color: #60A5FA; vertical-align: -3px; }
+.mc-sr-thumb {
+    float: left;
+    width: 56px;
+    height: 32px;
+    margin: 5px 10px 0 0;
+    border-radius: 5px;
+    background-color: #161B26;
+    background-repeat: no-repeat;
+    background-position: center center;
+    background-size: cover;
+}
 .mc-sr-title { float: left; width: 550px; color: #F8FAFC; font-weight: 600; overflow: hidden; white-space: nowrap; }
 .mc-sr-sub { float: left; width: 200px; color: #64748B; font-size: 10px; overflow: hidden; white-space: nowrap; }
 .mc-sr-type { float: right; color: #64748B; font-family: 'JetBrains Mono', monospace; font-size: 9px; }

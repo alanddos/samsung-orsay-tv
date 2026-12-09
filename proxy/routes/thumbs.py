@@ -26,8 +26,8 @@ _CID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 THUMB_DIR = Path(os.environ.get("CACHE_DIR", str(CACHE_DIR))) / "thumbs"
 THUMB_DIR.mkdir(parents=True, exist_ok=True)
 
-_THUMB_TTL = 25 * 60        # regenerate a channel snapshot every ~25 min
-_CYCLE_INTERVAL = 4 * 60    # scheduler loop interval
+_THUMB_TTL = 60 * 60        # regenerate a channel snapshot about once an hour
+_CYCLE_INTERVAL = 30 * 60   # scheduler loop interval (30 min, idle-only)
 _SNAPSHOT_TIMEOUT = 22      # per-channel ffmpeg timeout (seconds)
 _MAX_WORKERS = 2
 _FAV_LIMIT = 16             # snapshot this many top channels
@@ -129,6 +129,15 @@ def _worker(cids: list) -> None:
 
 
 def _cycle() -> None:
+    # Skip when anyone is actively watching a channel: snapshotting would compete
+    # for ffmpeg/bandwidth and could stall the stream. Only work while idle.
+    try:
+        from routes.stream import active_viewer_count
+        if active_viewer_count() > 0:
+            return
+    except Exception:
+        pass
+
     try:
         known = _build_channel_map(_FAV_LIMIT)
         with _state:

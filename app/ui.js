@@ -1447,7 +1447,7 @@ var UI = {
                 try {
                     var d = JSON.parse(txt) || {};
                     var items = Main.mapIptvArray(d.channels || []);
-                    for (var i = 0; i < items.length; i++) self.search.all.push({ type: "IPTV", cls: "live", icon: "tv", title: items[i].title, sub: items[i].sub || items[i].group || "", item: items[i] });
+                    for (var i = 0; i < items.length; i++) self.search.all.push({ type: "IPTV", cls: "live", icon: "tv", title: items[i].title, sub: items[i].sub || items[i].group || "", thumb: items[i].id ? (PROXY_URL + "/api/iptv/thumb/" + items[i].id) : (items[i].thumb || ""), item: items[i] });
                 } catch (e) {}
             }
             done();
@@ -1458,7 +1458,7 @@ var UI = {
                 try {
                     var arr = JSON.parse(txt) || [];
                     var items = Main.mapYtArray(arr, false);
-                    for (var i = 0; i < items.length; i++) self.search.all.push({ type: "YouTube", cls: "yt", icon: "youtube", title: items[i].title, sub: items[i].sub || "", item: items[i] });
+                    for (var i = 0; i < items.length; i++) self.search.all.push({ type: "YouTube", cls: "yt", icon: "youtube", title: items[i].title, sub: items[i].sub || "", thumb: items[i].thumb || "", item: items[i] });
                 } catch (e) {}
             }
             done();
@@ -1474,6 +1474,7 @@ var UI = {
                         self.search.all.push({
                             type: "Música", cls: "", icon: "music", title: arr[i].title,
                             sub: (arr[i].artist || "Música"),
+                            thumb: tb ? (PROXY_URL + "/logo?b64=" + tb) : "",
                             item: { kind: "cast_music", title: arr[i].title, sub: arr[i].artist || "Música", thumb: tb ? (PROXY_URL + "/logo?b64=" + tb) : "", url: "https://music.youtube.com/watch?v=" + vid }
                         });
                     }
@@ -1487,7 +1488,7 @@ var UI = {
                 try {
                     var list = (JSON.parse(txt) || {}).files || [];
                     var items = self.mapFiles(list);
-                    for (var i = 0; i < items.length; i++) self.search.all.push({ type: "Arquivo", cls: "", icon: "folder", title: items[i].title, sub: items[i].sub || "", item: items[i] });
+                    for (var i = 0; i < items.length; i++) self.search.all.push({ type: "Arquivo", cls: "", icon: "folder", title: items[i].title, sub: items[i].sub || "", thumb: "", item: items[i] });
                 } catch (e) {}
             }
             done();
@@ -1547,8 +1548,11 @@ var UI = {
         var html = "";
         for (var i = 0; i < this.search.results.length; i++) {
             var r = this.search.results[i];
+            var thumbHtml = r.thumb
+                ? ('<div class="mc-sr-thumb" style="background-image:url(&quot;' + this.esc(r.thumb) + '&quot;);"></div>')
+                : ('<div class="mc-sr-ic">' + this.ic(r.icon) + '</div>');
             html += '<div id="searchRes-' + i + '" class="mc-sr" onclick="UI.playSearchResult(' + i + ');">' +
-                '<div class="mc-sr-ic">' + this.ic(r.icon) + '</div>' +
+                thumbHtml +
                 '<div class="mc-sr-title">' + this.esc(r.title) + '</div>' +
                 '<div class="mc-sr-sub">' + this.esc(r.sub) + '</div>' +
                 '<div class="mc-sr-type ' + r.cls + '">' + this.esc(r.type) + '</div></div>';

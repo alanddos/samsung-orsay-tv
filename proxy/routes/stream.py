@@ -567,6 +567,17 @@ class StreamRelay:
                 self.unsubscribe()
 
 
+def active_viewer_count() -> int:
+    """Number of clients actively pulling a channel stream right now."""
+    with _relays_lock:
+        relays = list(_active_relays.values())
+    total = 0
+    for r in relays:
+        with r.lock:
+            total += r.subscribers
+    return total
+
+
 def stop_all_relays() -> None:
     """Stop all active IPTV relays immediately."""
     with _relays_lock:
