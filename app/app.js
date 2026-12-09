@@ -6,6 +6,22 @@ var DEFAULT_PROXY_URL = PROXY_URL;
 var DEFAULT_LOG_URL = LOG_URL;
 var IS_WEB_PREVIEW = (typeof window !== "undefined" && window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0);
 
+/* Optional ?proxy=http://host:port override (web preview / testing). */
+var PREVIEW_PROXY = "";
+try {
+    var _previewQs = String((typeof window !== "undefined" && window.location && window.location.search) || "");
+    var _previewPm = _previewQs.match(/[?&]proxy=([^&]+)/);
+    if (_previewPm && _previewPm[1]) {
+        PREVIEW_PROXY = decodeURIComponent(_previewPm[1]).replace(/\/+$/, "");
+        if (PREVIEW_PROXY.indexOf("http") === 0) {
+            PROXY_URL = PREVIEW_PROXY;
+            LOG_URL = PREVIEW_PROXY + "/log";
+        } else {
+            PREVIEW_PROXY = "";
+        }
+    }
+} catch (_previewErr) {}
+
 function readPrefKey(key) {
     try {
         if (typeof localStorage !== "undefined" && localStorage && localStorage.getItem) {
@@ -212,10 +228,16 @@ var Main = {
             if (found) {
                 logToPC("meutv_v2_onload proxy=" + PROXY_URL);
                 self.syncYtHistoryFromServer();
-                var tabIdx = self.activeTab;
-                var initQ = (self.tabQueries && self.tabQueries[tabIdx]) ? self.tabQueries[tabIdx] : "";
-                self.loadTab(tabIdx, initQ);
+                if (typeof UI !== "undefined" && UI.onProxyReady) {
+                    UI.onProxyReady(true);
+                } else {
+                    var tabIdx = self.activeTab;
+                    var initQ = (self.tabQueries && self.tabQueries[tabIdx]) ? self.tabQueries[tabIdx] : "";
+                    self.loadTab(tabIdx, initQ);
+                }
                 self.initEventStream();
+            } else if (typeof UI !== "undefined" && UI.onProxyReady) {
+                UI.onProxyReady(false);
             } else {
                 self.setStatusText("YouTube - Desconectado", "Proxy offline");
                 self.setItems([], "Servidor MeuTV (:7833) nao encontrado na rede. Confira se o Zenfone/PC esta ligado e clique em Atualizar.");
@@ -226,6 +248,9 @@ var Main = {
 
     initEventStream: function() {
         if (typeof EventSource === "undefined") return;
+        try {
+            if (String((window.location && window.location.search) || "").indexOf("noevents=1") !== -1) return;
+        } catch (eev) {}
         var self = this;
         try {
             if (this.evtSource) {
@@ -555,6 +580,9 @@ var Main = {
             var cu = String(u || "").replace(/\/+$/, "");
             if (!cu || cu.indexOf("http") !== 0) return;
             if (list.indexOf(cu) === -1) list.push(cu);
+        }
+        if (PREVIEW_PROXY) {
+            addUnique(PREVIEW_PROXY);
         }
         if (IS_WEB_PREVIEW && window.location && window.location.host) {
             addUnique(window.location.protocol + "//" + window.location.host);
@@ -1067,6 +1095,7 @@ var Main = {
                             cats.push(rawCats[ci].name);
                         }
                         self.iptvCategories = cats;
+                        self.iptvCategoryCounts = rawCats;
                         self.iptvFavoritesCount = data.favorites_count || 0;
                         var selPos = cats.indexOf(catName);
                         self.iptvCatIdx = (selPos !== -1) ? selPos : 0;
@@ -1899,7 +1928,12 @@ var Main = {
 
     showPlayerShell: function(badge, title, stateLabel, qualLabel) {
         this.view = "player";
-        document.getElementById("browseView").style.display = "none";
+        var mviews = document.getElementsByClassName ? document.getElementsByClassName("mc-view") : null;
+        if (mviews && mviews.length) {
+            for (var mvi = 0; mvi < mviews.length; mvi++) mviews[mvi].style.display = "none";
+        } else {
+            document.getElementById("browseView").style.display = "none";
+        }
         document.getElementById("playerView").style.display = "block";
         document.getElementById("osdType").innerHTML = this.esc(badge || "VIDEO");
         document.getElementById("osdTitle").innerHTML = this.esc(title || "Reproduzindo");
@@ -2078,7 +2112,11 @@ var Main = {
         }
         this.view = "browse";
         document.getElementById("playerView").style.display = "none";
-        document.getElementById("browseView").style.display = "block";
+        if (typeof UI !== "undefined" && UI.restoreAfterPlayer) {
+            UI.restoreAfterPlayer();
+        } else {
+            document.getElementById("browseView").style.display = "block";
+        }
         if (wasCast) {
             this.trayFeedItems = null;
             if (this.activeTab === 0 && (!this.tabQueries[0] || this.tabQueries[0] === "")) {

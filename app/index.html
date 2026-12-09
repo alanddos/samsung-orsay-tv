@@ -8,75 +8,227 @@
     <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/TVKeyValue.js"></script>
     <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/Plugin.js"></script>
     <link rel="stylesheet" type="text/css" href="css/style.css" />
+    <link rel="stylesheet" type="text/css" href="css/meutv.css" />
     <script type="text/javascript" src="app.js"></script>
+    <script type="text/javascript" src="ui.js"></script>
 </head>
-<body onload="Main.onLoad();" onunload="Main.onUnload();" tabindex="0">
+<body onload="UI.onLoad();" onunload="Main.onUnload();" tabindex="0">
     <object id="pluginObjectAudio" border="0" classid="clsid:SAMSUNG-INFOLINK-AUDIO" style="position:absolute; left:0; top:0; width:0; height:0; opacity:0;"></object>
     <a id="keyAnchor" href="javascript:void(0);" style="position:absolute; left:0; top:0; width:1px; height:1px; opacity:0;">.</a>
 
-    <!-- 1. TELA DE NAVEGACAO -->
-    <div id="browseView" class="browse-view yt-theme">
-        <div class="topbar">
-            <div class="tabs" id="tabsBar">
-                <span id="tab-0" class="tab tab-0 active" onclick="Main.selectTab(0);">YouTube</span>
-                <span id="tab-1" class="tab tab-1" onclick="Main.selectTab(1);">Canais IPTV</span>
-                <span id="tab-2" class="tab tab-2" onclick="Main.selectTab(2);">Musica</span>
-                <span id="tab-3" class="tab tab-3" onclick="Main.selectTab(3);">Arquivos PC</span>
+    <!-- Icon sprite -->
+    <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden;" aria-hidden="true">
+        <defs>
+            <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M15.5 15.5L21 21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+            <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h7M15 17h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="13" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+            <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4M10 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></symbol>
+            <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6 4h4v16H6zm8 0h4v16h-4z" fill="currentColor"/></symbol>
+            <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" fill="currentColor"/></symbol>
+            <symbol id="i-prev" viewBox="0 0 24 24"><path d="M18 5v14L8 12zM6 5v14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></symbol>
+            <symbol id="i-next" viewBox="0 0 24 24"><path d="M6 5v14l10-7zM18 5v14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></symbol>
+            <symbol id="i-chev-left" viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="M9 4l8 8-8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4M6 10l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v16M6 14l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-tv" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 21h8M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+            <symbol id="i-youtube" viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="4" fill="currentColor"/><path d="M10 9l6 3-6 3z" fill="#0B0E14"/></symbol>
+            <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.8" fill="currentColor"/><circle cx="16.5" cy="16" r="2.8" fill="currentColor"/></symbol>
+            <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+            <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="3" y="14" width="18" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></symbol>
+            <symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+            <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6 9l3 3-3 3M12 15h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 18.5h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+            <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.2 8a8 8 0 0 1 13.3 1M4.5 15a8 8 0 0 0 13.3 1" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+            <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18h10a4.5 4.5 0 0 0 .3-9A6 6 0 0 0 6 10.5 3.8 3.8 0 0 0 7 18z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 12v6M9.5 15.5L12 18l2.5-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-movie" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 5v14M17 5v14M2.5 9h4.5M2.5 15h4.5M17 9h4.5M17 15h4.5" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+            <symbol id="i-video" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 10l6-3v10l-6-3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+            <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z" fill="currentColor"/></symbol>
+            <symbol id="i-equalizer" viewBox="0 0 24 24"><path d="M5 20V10M12 20V4M19 20v-7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></symbol>
+            <symbol id="i-radio" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 8l9-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="8" cy="14" r="2" fill="currentColor"/><path d="M14 12h4M14 16h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+            <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+            <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9M6.2 6.2a8 8 0 1 0 11.6 0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+            <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M3 9a14 14 0 0 1 18 0M6.5 13a9 9 0 0 1 11 0M10 16.5a4 4 0 0 1 4 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="20" r="1.3" fill="currentColor"/></symbol>
+            <symbol id="i-power-tv" viewBox="0 0 24 24"><path d="M12 2v9M7 5.5a8 8 0 1 0 10 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+            <symbol id="i-chev-up" viewBox="0 0 24 24"><path d="M5 15l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-backspace" viewBox="0 0 24 24"><path d="M9 5h11v14H9L3 12z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 9l5 6M17 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+            <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+            <symbol id="i-guide" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 9h18M8 4v5M16 4v5M7 13h3M14 13h3M7 17h3M14 17h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+        </defs>
+    </svg>
+
+    <!-- ================= HOME ================= -->
+    <div id="homeView" class="mc-view mc-home">
+        <div id="homeBg" class="mc-bg-img"></div>
+        <div class="mc-scrim mc-scrim-side"></div>
+        <div class="mc-scrim mc-scrim-bottom"></div>
+
+        <div class="mc-topbar" id="homeTopbar">
+            <div class="mc-top-left">
+                <span class="mc-tb-btn" id="homeSearchBtn" onclick="UI.openSearch();">
+                    <svg class="ic"><use xlink:href="#i-search"></use></svg><span>Buscar</span>
+                </span>
             </div>
-            <div id="serverBadge" class="server-badge offline">Proxy...</div>
-        </div>
-
-        <div class="search-row">
-            <input id="searchInput" type="text" class="search-input" placeholder="Digitar ou OK p/ teclado | Enter busca" autocomplete="off" onclick="Main.openKeyboard();" />
-            <span id="backspaceBtn" class="search-btn" onclick="Main.backspaceSearch();">Apagar</span>
-            <span id="searchBtn" class="search-btn search-go" onclick="Main.submitSearch();"><svg class="search-svg" width="14" height="14" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7" stroke="#ffffff" stroke-width="3" fill="none"/><line x1="15.5" y1="15.5" x2="21" y2="21" stroke="#ffffff" stroke-width="3"/></svg>Buscar</span>
-            <span id="clearBtn" class="search-btn" onclick="Main.clearSearch();">Limpar</span>
-            <span id="refreshBtn" class="search-btn" onclick="Main.reloadCurrentTab();">Atualizar</span>
-        </div>
-
-        <div class="status-bar">
-            <span id="listTitle" class="list-title">Para Voce</span>
-            <span id="listStatus" class="list-status">Carregando...</span>
-        </div>
-
-        <div id="updateBanner" class="update-banner" style="display:none;" onclick="Main.applyPendingUpdate();">
-            <span id="updateBannerText">Lista IPTV atualizada!</span>
-            <span class="update-banner-btn">AZUL / OK: Atualizar</span>
-        </div>
-
-        <div id="ytHistoryBar" class="iptv-filters" style="display:none;"></div>
-
-        <div id="iptvFilters" class="iptv-filters" style="display:none;"></div>
-
-        <div id="gridViewport" class="grid-viewport">
-            <div id="cardsGrid" class="cards-grid"></div>
-        </div>
-
-        <div class="footer-bar" id="footerBar">
-            <span><strong>SETAS</strong> Navegar</span>
-            <span><strong>OK</strong> Tocar / Teclado</span>
-            <span><strong>CH+/-</strong> Pagina</span>
-            <span class="remote-hint">Controle Web: <strong id="remoteUrlHint">http://192.168.100.217:7833/remote</strong></span>
-        </div>
-
-        <!-- Teclado virtual para busca direto pelo controle da TV -->
-        <div id="tvKeyboard" class="tv-kb-overlay" style="display:none;">
-            <div class="tv-kb-box">
-                <div class="tv-kb-head">
-                    <span class="tv-kb-title">BUSCAR</span>
-                    <span class="tv-kb-tip">SETAS + OK: Selecionar | VOLTAR: Fechar</span>
-                </div>
-                <div class="kb-top-bar">
-                    <div id="kbPreview" class="tv-kb-preview">_</div>
-                    <div id="kbTopActions" class="kb-top-actions"></div>
-                </div>
-                <div id="kbGrid" class="tv-kb-grid"></div>
-                <div class="tv-kb-foot">AMARELO: Apagar | VERDE / PLAY: Buscar | VERMELHO: Limpar</div>
+            <div class="mc-top-right">
+                <span class="mc-live-dot" id="homeServer"><i></i><span>Conectando</span></span>
+                <span class="mc-clock" id="homeClock">--:--</span>
+                <span class="mc-tb-icon" id="homeSettingsBtn" onclick="UI.openSettings();" title="Configurações">
+                    <svg class="ic"><use xlink:href="#i-settings"></use></svg>
+                </span>
             </div>
+        </div>
+
+        <div class="mc-home-content">
+            <section class="mc-hero" id="homeHero">
+                <div class="mc-hero-info">
+                    <div class="mc-live-line">
+                        <span class="mc-badge-live" id="homeLiveBadge">AO VIVO</span>
+                        <span class="mc-live-channel" id="homeLiveChannel">Carregando...</span>
+                    </div>
+                    <h1 class="mc-hero-title" id="homeHeroTitle">Bem-vindo ao MeuTV</h1>
+                    <p class="mc-hero-sub" id="homeHeroSub">Conectando ao servidor...</p>
+                    <span class="mc-btn-primary" id="homeHeroBtn" onclick="UI.activateHomeHero();">
+                        <svg class="ic"><use xlink:href="#i-play"></use></svg><span id="homeHeroBtnLabel">Assistir</span>
+                    </span>
+                </div>
+                <div class="mc-hero-logo" id="homeHeroLogo"></div>
+            </section>
+
+            <section class="mc-rail-sec">
+                <div class="mc-sec-head">
+                    <span>Para você</span>
+                    <span class="mc-sec-meta" id="homeRailMeta"></span>
+                </div>
+                <div class="mc-rail-wrap">
+                    <span class="mc-arrow" id="homeRailLeft" onclick="UI.pageHomeRail(-1);"><svg class="ic"><use xlink:href="#i-chev-left"></use></svg></span>
+                    <div class="mc-rail" id="homeRail"></div>
+                    <span class="mc-arrow" id="homeRailRight" onclick="UI.pageHomeRail(1);"><svg class="ic"><use xlink:href="#i-chev-right"></use></svg></span>
+                </div>
+            </section>
+
+            <section class="mc-apps-sec">
+                <div class="mc-sec-head"><span>Seus apps</span></div>
+                <div class="mc-apps" id="homeApps"></div>
+            </section>
+        </div>
+
+        <div class="mc-hints" id="homeHints">
+            <span><b>SETAS</b> Navegar</span><span><b>OK</b> Abrir</span><span><b>CH+/-</b> Página</span>
+            <span class="mc-hint-right">Controle Web: <b id="remoteUrlHint">http://192.168.100.217:7833/remote</b></span>
         </div>
     </div>
 
-    <!-- 2. TELA DO PLAYER FULLSCREEN -->
+    <!-- ================= APP (YouTube / IPTV / Música / Arquivos) ================= -->
+    <div id="browseView" class="mc-view mc-app" style="display:none;">
+        <div id="appBg" class="mc-bg-img"></div>
+        <div class="mc-scrim mc-scrim-side"></div>
+        <div class="mc-scrim mc-scrim-bottom"></div>
+
+        <div class="mc-topbar">
+            <div class="mc-top-left">
+                <span class="mc-tb-btn" id="appBackBtn" onclick="UI.openHome();"><svg class="ic"><use xlink:href="#i-back"></use></svg><span>Voltar</span></span>
+                <span class="mc-tb-btn mc-tb-ghost" id="appSearchBtn" onclick="UI.openSearch();"><svg class="ic"><use xlink:href="#i-search"></use></svg><span>Buscar</span></span>
+            </div>
+            <div class="mc-top-right">
+                <span class="mc-live-dot" id="appServer"><i></i><span>Online</span></span>
+                <span class="mc-clock" id="appClock">--:--</span>
+                <span class="mc-tb-icon" id="appSettingsBtn" onclick="UI.openSettings();" title="Configurações"><svg class="ic"><use xlink:href="#i-settings"></use></svg></span>
+            </div>
+        </div>
+
+        <div class="mc-app-content">
+            <section class="mc-hero mc-hero-app" id="appHero">
+                <div class="mc-hero-info">
+                    <div class="mc-live-line">
+                        <span class="mc-badge-live" id="appHeroBadge">IPTV</span>
+                        <span class="mc-live-channel" id="appHeroMeta">Carregando...</span>
+                    </div>
+                    <h1 class="mc-hero-title" id="appHeroTitle">Carregando...</h1>
+                    <p class="mc-hero-sub" id="appHeroSub"></p>
+                    <span class="mc-btn-primary" id="appHeroBtn" onclick="UI.activateAppHero();">
+                        <svg class="ic"><use xlink:href="#i-play"></use></svg><span id="appHeroBtnLabel">Assistir</span>
+                    </span>
+                </div>
+                <div class="mc-hero-logo" id="appHeroLogo"></div>
+            </section>
+
+            <section class="mc-pill-sec">
+                <div class="mc-pills" id="appPills"></div>
+                <span class="mc-sec-meta" id="appPillsMeta"></span>
+            </section>
+
+            <section class="mc-rail-sec mc-rail-app">
+                <div class="mc-rail-wrap">
+                    <span class="mc-arrow" id="appRailLeft" onclick="UI.pageAppRail(-1);"><svg class="ic"><use xlink:href="#i-chev-left"></use></svg></span>
+                    <div class="mc-rail" id="appRail"></div>
+                    <span class="mc-arrow" id="appRailRight" onclick="UI.pageAppRail(1);"><svg class="ic"><use xlink:href="#i-chev-right"></use></svg></span>
+                </div>
+            </section>
+        </div>
+
+        <div class="mc-hints" id="appHints"></div>
+    </div>
+
+    <!-- ================= CONFIGURAÇÕES ================= -->
+    <div id="settingsView" class="mc-view mc-settings" style="display:none;">
+        <div class="mc-settings-glow"></div>
+        <div class="mc-topbar">
+            <div class="mc-top-left">
+                <span id="settingsBackBtn" class="mc-tb-btn" onclick="UI.openHome();"><svg class="ic"><use xlink:href="#i-back"></use></svg><span>Voltar</span></span>
+                <span id="settingsSearchBtn" class="mc-tb-btn mc-tb-ghost" onclick="UI.openSearch();"><svg class="ic"><use xlink:href="#i-search"></use></svg><span>Buscar</span></span>
+            </div>
+            <div class="mc-top-right">
+                <span class="mc-live-dot" id="settingsServer"><i></i><span>Online</span></span>
+                <span class="mc-clock" id="settingsClock">--:--</span>
+                <span id="settingsGearBtn" class="mc-tb-icon mc-tb-icon-active" title="Configurações"><svg class="ic"><use xlink:href="#i-settings"></use></svg></span>
+            </div>
+        </div>
+
+        <div class="mc-settings-body">
+            <aside class="mc-settings-side">
+                <h1 class="mc-title">Configurações</h1>
+                <div class="mc-server-line"><i id="cfgDot"></i><span id="cfgServerLine">Servidor MeuTV • Offline</span></div>
+                <div class="mc-cfg-tabs" id="settingsTabs"></div>
+                <div class="mc-remote-card">
+                    <div class="mc-remote-head"><span>Controle pelo celular</span><svg class="ic"><use xlink:href="#i-phone"></use></svg></div>
+                    <div class="mc-remote-url" id="settingsRemoteUrl">http://.../remote</div>
+                </div>
+            </aside>
+            <section class="mc-settings-panel" id="settingsPanel"></section>
+        </div>
+
+        <div class="mc-hints" id="settingsHints"></div>
+    </div>
+
+    <!-- ================= BUSCA GLOBAL ================= -->
+    <div id="searchView" class="mc-view mc-search" style="display:none;">
+        <div class="mc-settings-glow"></div>
+        <div class="mc-topbar">
+            <div class="mc-top-left">
+                <span id="searchBackBtn" class="mc-tb-btn" onclick="UI.closeSearch();"><svg class="ic"><use xlink:href="#i-back"></use></svg><span>Voltar</span></span>
+                <span id="searchInputBtn" class="mc-tb-btn mc-tb-ghost" onclick="UI.openKeyboardForSearch();"><svg class="ic"><use xlink:href="#i-search"></use></svg><span>Buscar</span></span>
+            </div>
+            <div class="mc-top-right">
+                <span class="mc-clock" id="searchClock">--:--</span>
+                <span id="searchGearBtn" class="mc-tb-icon" onclick="UI.openSettings();" title="Configurações"><svg class="ic"><use xlink:href="#i-settings"></use></svg></span>
+            </div>
+        </div>
+
+        <div class="mc-search-body">
+            <div class="mc-search-box">
+                <input id="searchInput" type="text" class="mc-search-input" placeholder="Buscar em IPTV, YouTube, Música e Arquivos" autocomplete="off" onclick="UI.openKeyboardForSearch();" />
+                <span class="mc-search-go" onclick="UI.submitSearch();"><svg class="ic"><use xlink:href="#i-search"></use></svg>Buscar</span>
+            </div>
+            <div class="mc-pills" id="searchFilters"></div>
+            <div class="mc-search-results" id="searchResults"></div>
+        </div>
+
+        <div class="mc-hints" id="searchHints"><span><b>OK</b> Digitar</span><span><b>VOLTAR</b> Fechar</span><span class="mc-hint-right">Busca global</span></div>
+    </div>
+
+    <!-- ================= PLAYER ================= -->
     <div id="playerView" class="player-view" style="display:none;">
         <video id="videoPlayer" class="video-player"></video>
 
@@ -108,22 +260,50 @@
             <div id="trayCards" class="tray-cards"></div>
         </div>
 
-        <div id="playerOsd" class="player-osd">
-            <div class="osd-top">
-                <span class="osd-badge" id="osdType">VIDEO</span>
-                <span class="osd-title" id="osdTitle">Carregando...</span>
-                <span class="osd-state" id="osdState">CONECTANDO...</span>
-                <div id="osdEpg" class="osd-epg"></div>
-            </div>
-            <div class="osd-bottom">
-                <div class="progress-track">
-                    <div id="osdProgress" class="progress-fill"></div>
+        <div id="playerOsd" class="player-osd mc-player-osd">
+            <div class="mc-po-top">
+                <div class="mc-po-topline">
+                    <span class="mc-badge-live" id="osdType">VIDEO</span>
+                    <span class="mc-po-channel" id="osdState">CARREGANDO...</span>
+                    <span class="mc-clock mc-po-clock" id="osdClock"></span>
                 </div>
-                <div class="osd-controls">
-                    <span id="osdTime">0:00 / --:--</span>
-                    <span class="osd-tips">ESQ/DIR: -30s/+30s | BAIXO: Miniaturas | CH+/-: Trocar | VOLTAR: Sair</span>
-                </div>
+                <div class="mc-po-title" id="osdTitle">Carregando...</div>
+                <div id="osdEpg" class="mc-po-epg"></div>
             </div>
+            <div class="mc-po-bottom">
+                <div class="mc-po-progress"><div id="osdProgress" class="progress-fill"></div></div>
+                <div class="mc-po-controls">
+                    <span class="mc-po-btn" onclick="Main.zapRelative(-1);"><svg class="ic"><use xlink:href="#i-prev"></use></svg></span>
+                    <span class="mc-po-btn mc-po-main" id="osdPauseBtn" onclick="Main.togglePlayPause();"><svg class="ic"><use xlink:href="#i-pause"></use></svg></span>
+                    <span class="mc-po-btn" onclick="Main.zapRelative(1);"><svg class="ic"><use xlink:href="#i-next"></use></svg></span>
+                    <span class="mc-po-btn mc-po-small" onclick="Main.openSideMenu();"><svg class="ic"><use xlink:href="#i-guide"></use></svg></span>
+                    <span class="mc-po-btn mc-po-small" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-stop"></use></svg></span>
+                    <span class="mc-po-time" id="osdTime">0:00 / --:--</span>
+                </div>
+                <div class="mc-po-tips">ESQ/DIR: -30s/+30s &nbsp;|&nbsp; BAIXO: Miniaturas &nbsp;|&nbsp; CH+/-: Trocar &nbsp;|&nbsp; VOLTAR: Sair</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Banner de atualização IPTV -->
+    <div id="updateBanner" class="update-banner mc-update-banner" style="display:none;" onclick="Main.applyPendingUpdate();">
+        <span id="updateBannerText">Lista IPTV atualizada!</span>
+        <span class="update-banner-btn">AZUL / OK: Atualizar</span>
+    </div>
+
+    <!-- Teclado virtual (busca / URL de listas) -->
+    <div id="tvKeyboard" class="tv-kb-overlay" style="display:none;">
+        <div class="tv-kb-box mc-kb-box">
+            <div class="tv-kb-head">
+                <span class="tv-kb-title" id="kbTitle">BUSCAR</span>
+                <span class="tv-kb-tip">SETAS + OK: Selecionar | VOLTAR: Fechar</span>
+            </div>
+            <div class="kb-top-bar">
+                <div id="kbPreview" class="tv-kb-preview">_</div>
+                <div id="kbTopActions" class="kb-top-actions"></div>
+            </div>
+            <div id="kbGrid" class="tv-kb-grid"></div>
+            <div class="tv-kb-foot">AMARELO: Apagar | VERDE / PLAY: Buscar | VERMELHO: Limpar</div>
         </div>
     </div>
 
