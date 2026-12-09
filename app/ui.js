@@ -365,7 +365,7 @@ var UI = {
                 sub: (f.group || "IPTV") + (f.watch_label ? (" • " + f.watch_label) : ""),
                 group: f.group || "IPTV",
                 quality: q,
-                thumb: f.logo ? (PROXY_URL + f.logo) : "",
+                thumb: f.cid ? (PROXY_URL + "/api/iptv/thumb/" + f.cid) : "",
                 nowProgram: f.nowProgram || "",
                 nowTimeRange: f.nowTimeRange || "",
                 streamUrl: PROXY_URL + f.streamPath,

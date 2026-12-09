@@ -455,14 +455,14 @@ html, body {
 
 /* apps */
 .mc-apps-sec { margin-top: 6px; }
-.mc-home .mc-rail-sec { position: absolute; left: 28px; right: 28px; bottom: 128px; margin-top: 0; }
+.mc-home .mc-rail-sec { position: absolute; left: 28px; right: 28px; bottom: 140px; margin-top: 0; }
 .mc-home .mc-apps-sec { position: absolute; left: 28px; right: 28px; bottom: 24px; margin-top: 0; }
-.mc-apps { height: 64px; white-space: nowrap; font-size: 0; }
+.mc-apps { height: 72px; white-space: nowrap; font-size: 0; }
 .mc-app-tile {
     position: relative;
     display: inline-block;
     width: 199px;
-    height: 64px;
+    height: 72px;
     margin-right: 12px;
     border: 1px solid #232B3B;
     border-radius: 12px;
@@ -472,14 +472,14 @@ html, body {
     text-align: center;
 }
 .mc-app-tile.last { margin-right: 0; }
-.mc-app-tile .ic { width: 20px; height: 20px; }
-.mc-app-tile .mc-app-icon { height: 22px; line-height: 22px; margin-top: 10px; }
+.mc-app-tile .ic { width: 22px; height: 22px; }
+.mc-app-tile .mc-app-icon { height: 24px; line-height: 24px; margin-top: 12px; }
 .mc-app-tile .mc-app-name {
-    margin-top: 3px;
-    height: 18px;
-    line-height: 18px;
+    margin-top: 4px;
+    height: 20px;
+    line-height: 20px;
     color: #E2E8F0;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
 }
 .mc-app-tile.focused { border: 2px solid #F8FAFC; box-shadow: 0 0 0 2px rgba(248,250,252,0.18); }

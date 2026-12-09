@@ -10,6 +10,7 @@ from .music import music_bp
 from .remote import remote_bp
 from .stream import stream_bp
 from .system import system_bp
+from .thumbs import thumbs_bp, start_thumb_scheduler
 from .weather import weather_bp
 from .youtube import youtube_bp
 
@@ -25,6 +26,7 @@ ALL_BLUEPRINTS = [
     remote_bp,
     system_bp,
     weather_bp,
+    thumbs_bp,
 ]
 
 

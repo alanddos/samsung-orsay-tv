@@ -88,6 +88,10 @@ def create_app() -> Flask:
     # Register modular route blueprints
     register_routes(app)
 
+    # Background channel-thumbnail generator for the TV cards
+    from routes.thumbs import start_thumb_scheduler
+    start_thumb_scheduler()
+
     return app
 
 
