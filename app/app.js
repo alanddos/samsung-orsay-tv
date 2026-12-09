@@ -97,6 +97,10 @@ var Main = {
     cardIdx: 0,
     pageSize: 6,
     currentPage: -1,
+    ytMoreQueries: [],
+    ytMoreIdx: 0,
+    ytMoreLoading: false,
+    ytMoreExhausted: true,
     currentEmptyMsg: "Nenhum item encontrado.",
     activeTabXhr: null,
     activeTabSeq: 0,
@@ -923,6 +927,72 @@ var Main = {
         return mapped;
     },
 
+    startYtMoreLoading: function(preload, exclude) {
+        var queries = [];
+        var used = {};
+        var skip = String(exclude || "").toLowerCase();
+        for (var i = 0; i < this.ytHistory.length && queries.length < 12; i++) {
+            var q = String(this.ytHistory[i] || "").replace(/^\s+|\s+$/g, "");
+            var key = q.toLowerCase();
+            if (!q || used[key] || key === skip) continue;
+            used[key] = true;
+            queries.push(q);
+        }
+        var defaults = [
+            "videos populares brasil", "novidades brasil", "musica brasileira",
+            "noticias hoje", "futebol", "documentarios", "humor brasil",
+            "viagens", "tecnologia", "receitas", "curiosidades", "ao vivo agora"
+        ];
+        for (var d = 0; d < defaults.length && queries.length < 12; d++) {
+            var dq = defaults[d];
+            if (used[dq]) continue;
+            used[dq] = true;
+            queries.push(dq);
+        }
+        this.ytMoreQueries = queries;
+        this.ytMoreIdx = 0;
+        this.ytMoreExhausted = (queries.length === 0);
+        if (preload && queries.length > 0) this.loadNextYtMore();
+    },
+
+    loadNextYtMore: function() {
+        if (this.activeTab !== 0 || this.ytMoreLoading || this.ytMoreExhausted) return;
+        if (this.items.length >= 60) {
+            this.ytMoreExhausted = true;
+            return;
+        }
+        if (this.ytMoreIdx >= this.ytMoreQueries.length) {
+            this.ytMoreExhausted = true;
+            return;
+        }
+        var self = this;
+        var query = this.ytMoreQueries[this.ytMoreIdx++];
+        this.ytMoreLoading = true;
+        this.renderGridPage();
+        this.xhrGet(PROXY_URL + "/api/youtube/search?limit=12&q=" + encodeURIComponent(query), function(st, txt) {
+            self.ytMoreLoading = false;
+            if (self.activeTab !== 0) return;
+            if (st === 200) {
+                try {
+                    var found = self.mapYtArray(JSON.parse(txt), false);
+                    var seen = {};
+                    for (var i = 0; i < self.items.length; i++) {
+                        if (self.items[i].videoId) seen[self.items[i].videoId] = true;
+                    }
+                    for (var j = 0; j < found.length; j++) {
+                        var id = found[j].videoId;
+                        if (id && !seen[id] && self.items.length < 60) {
+                            seen[id] = true;
+                            self.items.push(found[j]);
+                        }
+                    }
+                } catch (e) {}
+            }
+            if (self.items.length >= 60 || self.ytMoreIdx >= self.ytMoreQueries.length) self.ytMoreExhausted = true;
+            self.renderGridPage();
+        });
+    },
+
     loadTab: function(tabIdx, query) {
         var self = this;
         var grid = document.getElementById("cardsGrid");
@@ -932,21 +1002,26 @@ var Main = {
         }
         this.items = [];
         this.cardIdx = 0;
+        this.ytMoreQueries = [];
+        this.ytMoreIdx = 0;
+        this.ytMoreLoading = false;
+        this.ytMoreExhausted = true;
 
         if (tabIdx === 0) {
             var ytQ = (query || "").replace(/^\s+|\s+$/g, "");
             if (!ytQ) {
                 this.setStatusText("Para Voce", "Carregando...");
-                this.xhrTabGet(PROXY_URL + "/api/youtube/feed?limit=18", function(st, txt) {
+                this.xhrTabGet(PROXY_URL + "/api/youtube/feed?limit=12", function(st, txt) {
                     if (self.activeTab !== 0) return;
                     if (st === 200) {
                         try {
                             var data = JSON.parse(txt);
                             var arr = data.items || [];
-                            self.setStatusText("Para Voce", null);
+                            self.setStatusText("Para Voce", "");
                             var mapped = self.mapYtArray(arr, false);
                             self.trayFeedItems = self.mapYtArray(arr, true);
                             self.setItems(mapped, "Nenhum video encontrado.");
+                            if (mapped.length > 0) self.startYtMoreLoading(false);
                         } catch (e) { self.setItems([], "Erro ao ler recomendacoes."); }
                     } else {
                         self.setItems([], "Erro HTTP " + st + " no proxy :7833");
@@ -955,12 +1030,14 @@ var Main = {
                 return;
             }
             this.setStatusText("YouTube: " + ytQ, "Buscando...");
-            this.xhrTabGet(PROXY_URL + "/api/youtube/search?q=" + encodeURIComponent(ytQ), function(st, txt) {
+            this.xhrTabGet(PROXY_URL + "/api/youtube/search?limit=20&q=" + encodeURIComponent(ytQ), function(st, txt) {
                 if (self.activeTab !== 0) return;
                 if (st === 200) {
                     try {
                         var arr = JSON.parse(txt);
-                        self.setItems(self.mapYtArray(arr, false), "Nenhum video encontrado.");
+                        var mappedSearch = self.mapYtArray(arr, false);
+                        self.setItems(mappedSearch, "Nenhum video encontrado.");
+                        if (mappedSearch.length > 0) self.startYtMoreLoading(false, ytQ);
                     } catch (e) { self.setItems([], "Erro ao ler resposta."); }
                 } else {
                     self.setItems([], "Erro HTTP " + st + " no proxy :7833");
@@ -1118,6 +1195,51 @@ var Main = {
     renderGridPage: function() {
         var grid = document.getElementById("cardsGrid");
         if (!grid) return;
+        var viewport = document.getElementById("gridViewport");
+        if (viewport) viewport.className = (this.activeTab === 1 || (this.activeTab === 0 && this.getVisibleYtHistory().length > 0)) ? "grid-viewport with-filters" : "grid-viewport";
+        var filterBar = document.getElementById("iptvFilters");
+        var historyBar = document.getElementById("ytHistoryBar");
+        if (filterBar) filterBar.style.display = (this.activeTab === 1) ? "block" : "none";
+        if (historyBar) historyBar.style.display = (this.activeTab === 0 && this.getVisibleYtHistory().length > 0) ? "block" : "none";
+
+        if (this.activeTab === 0) {
+            this.currentPage = 0;
+            if (this.items.length === 0) {
+                this.setStatusText(null, "");
+                grid.style.top = "0px";
+                grid.innerHTML = '<div class="empty-msg">' + this.esc(this.currentEmptyMsg) + '</div>';
+                this.updateFocusUI();
+                return;
+            }
+            this.setStatusText(null, this.ytMoreLoading ? "Carregando mais..." : "");
+            var ytHtml = "";
+            var ytCols = 4;
+            for (var yi = 0; yi < this.items.length; yi++) {
+                var yt = this.items[yi];
+                var ytMedia = yt.thumb
+                    ? '<img class="card-thumb" src="' + this.esc(yt.thumb) + '" alt="" onerror="this.style.display=\'none\';" />'
+                    : '<div class="card-tag">PLAY</div>';
+                if (yt.published) ytMedia += '<span class="badge-date">' + this.esc(yt.published) + '</span>';
+                if (yt.duration) ytMedia += '<span class="badge-dur">' + this.esc(yt.duration) + '</span>';
+                if (yt.watched) ytMedia += '<span class="badge-watched">VISTO</span>';
+                if (yi % ytCols === 0) ytHtml += '<div class="yt-row">';
+                ytHtml += '<div id="card-' + yi + '" class="card yt-card" onclick="Main.playCard(' + yi + ');">' +
+                    '<div class="card-thumb-box">' + ytMedia + '</div>' +
+                    '<div class="card-title">' + this.esc(yt.title) + '</div>' +
+                    '<div class="card-sub">' + this.esc(yt.sub) + '</div></div>';
+                if (yi % ytCols === ytCols - 1 || yi === this.items.length - 1) ytHtml += '</div>';
+            }
+            if (this.ytMoreLoading) {
+                ytHtml += '<div class="yt-row yt-skel-row">';
+                for (var sk = 0; sk < 4; sk++) ytHtml += '<div class="yt-skel"></div>';
+                ytHtml += '</div><div class="yt-more-indicator">Carregando mais videos...</div>';
+            } else if (!this.ytMoreExhausted) {
+                ytHtml += '<div class="yt-more-indicator">Continue descendo para carregar mais</div>';
+            }
+            grid.innerHTML = ytHtml;
+            this.updateFocusUI();
+            return;
+        }
 
         if (this.items.length === 0) {
             this.currentPage = 0;
@@ -1166,22 +1288,47 @@ var Main = {
         this.updateFocusUI();
     },
 
+    scrollYtCardIntoView: function() {
+        if (this.activeTab !== 0) return;
+        var grid = document.getElementById("cardsGrid");
+        var card = document.getElementById("card-" + this.cardIdx);
+        var vp = document.getElementById("gridViewport");
+        if (!grid || !card || !vp) return;
+        var row = card.parentNode;
+        var rowTop = row.offsetTop;
+        var rowBottom = rowTop + row.offsetHeight;
+        var viewportTop = -parseInt(grid.style.top || "0", 10);
+        var viewportBottom = viewportTop + vp.clientHeight;
+        if (rowTop < viewportTop) grid.style.top = (-rowTop) + "px";
+        else if (rowBottom > viewportBottom) grid.style.top = (-(rowBottom - vp.clientHeight)) + "px";
+    },
+
     updateFocusUI: function() {
+        var browse = document.getElementById("browseView");
+        if (browse) browse.className = (this.activeTab === 0) ? "browse-view yt-theme" : "browse-view";
+        if (this.activeTab === 0) {
+            var yCard;
+            for (var yi = 0; yi < this.items.length; yi++) {
+                yCard = document.getElementById("card-" + yi);
+                if (yCard) yCard.className = (this.focusZone === "grid" && yi === this.cardIdx) ? "card yt-card focused" : "card yt-card";
+            }
+            this.scrollYtCardIntoView();
+        }
+        var tab;
+        for (var ti = 0; ti < 4; ti++) {
+            tab = document.getElementById("tab-" + ti);
+            if (!tab) continue;
+            var tabCls = "tab tab-" + ti;
+            if (ti === this.activeTab) tabCls += " active";
+            if (this.focusZone === "tabs" && ti === this.tabFocusIdx) tabCls += " focused";
+            tab.className = tabCls;
+        }
         var targetPage = this.items.length > 0 ? Math.floor(this.cardIdx / this.pageSize) : 0;
-        if (this.items.length > 0 && targetPage !== this.currentPage) {
+        if (this.activeTab !== 0 && this.items.length > 0 && targetPage !== this.currentPage) {
             this.renderGridPage();
             return;
         }
         var i;
-        for (i = 0; i < 4; i++) {
-            var tab = document.getElementById("tab-" + i);
-            if (!tab) continue;
-            var cls = "tab tab-" + i;
-            if (i === this.activeTab) cls += " active";
-            if (this.focusZone === "tabs" && i === this.tabFocusIdx) cls += " focused";
-            tab.className = cls;
-        }
-
         var inp = document.getElementById("searchInput");
         var bBtn = document.getElementById("backspaceBtn");
         var sBtn = document.getElementById("searchBtn");
@@ -1228,6 +1375,7 @@ var Main = {
             }
         }
 
+        if (this.activeTab === 0) return;
         var pStart = this.currentPage >= 0 ? (this.currentPage * this.pageSize) : 0;
         var pEnd = Math.min(this.items.length, pStart + this.pageSize);
         for (i = pStart; i < pEnd; i++) {
@@ -3012,13 +3160,14 @@ var Main = {
         // Browse view color & page shortcuts
         if (isChUp && this.items.length > 0) {
             this.focusZone = "grid";
-            this.cardIdx = Math.max(0, this.cardIdx - this.pageSize);
+            this.cardIdx = Math.max(0, this.cardIdx - (this.activeTab === 0 ? 8 : this.pageSize));
             this.updateFocusUI();
             return false;
         }
         if (isChDown && this.items.length > 0) {
             this.focusZone = "grid";
-            this.cardIdx = Math.min(this.items.length - 1, this.cardIdx + this.pageSize);
+            this.cardIdx = Math.min(this.items.length - 1, this.cardIdx + (this.activeTab === 0 ? 8 : this.pageSize));
+            if (this.activeTab === 0 && this.cardIdx >= this.items.length - 4) this.loadNextYtMore();
             this.updateFocusUI();
             return false;
         }
@@ -3219,15 +3368,17 @@ var Main = {
         }
 
         if (this.focusZone === "grid") {
+            var gridCols = (this.activeTab === 0) ? 4 : 3;
             if (isLeft) {
                 if (this.cardIdx > 0) this.cardIdx--;
                 this.updateFocusUI();
             } else if (isRight) {
                 if (this.cardIdx < this.items.length - 1) this.cardIdx++;
+                if (this.activeTab === 0 && this.cardIdx >= this.items.length - 4) this.loadNextYtMore();
                 this.updateFocusUI();
             } else if (isUp) {
-                if (this.cardIdx >= 3) {
-                    this.cardIdx -= 3;
+                if (this.cardIdx >= gridCols) {
+                    this.cardIdx -= gridCols;
                 } else if (this.activeTab === 1) {
                     this.focusZone = "filters";
                     this.filterFocusIdx = this.iptvCatIdx || 0;
@@ -3240,12 +3391,16 @@ var Main = {
                 }
                 this.updateFocusUI();
             } else if (isDown) {
-                if (this.cardIdx + 3 < this.items.length) {
-                    this.cardIdx += 3;
+                if (this.cardIdx + gridCols < this.items.length) {
+                    this.cardIdx += gridCols;
+                    if (this.activeTab === 0 && this.cardIdx >= this.items.length - 4) this.loadNextYtMore();
                     this.updateFocusUI();
-                } else if (Math.floor(this.cardIdx / 3) < Math.floor((this.items.length - 1) / 3)) {
+                } else if (Math.floor(this.cardIdx / gridCols) < Math.floor((this.items.length - 1) / gridCols)) {
                     this.cardIdx = this.items.length - 1;
+                    if (this.activeTab === 0) this.loadNextYtMore();
                     this.updateFocusUI();
+                } else if (this.activeTab === 0) {
+                    this.loadNextYtMore();
                 }
             } else if (isEnter) {
                 this.playCard(this.cardIdx);

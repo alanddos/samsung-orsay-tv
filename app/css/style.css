@@ -314,6 +314,7 @@ html, body {
 .cards-grid {
     position: relative;
     width: 912px;
+    transition: top 0.18s ease-out;
 }
 
 .card {
@@ -458,6 +459,207 @@ html, body {
     line-height: 18px;
     overflow: hidden;
     white-space: nowrap;
+}
+
+/* YouTube: catálogo contínuo de 4 colunas, semelhante ao app de TV.
+   As outras abas continuam usando a grade paginada de 3 colunas. */
+.card.yt-card {
+    width: 220px;
+    height: 172px;
+    margin: 0 8px 12px 0;
+    padding: 0;
+    background-color: transparent;
+    border: 2px solid transparent;
+    border-radius: 8px;
+}
+
+.yt-row {
+    position: relative;
+    width: 912px;
+    height: 184px;
+    overflow: hidden;
+    clear: both;
+}
+
+.yt-row .card.yt-card:last-child {
+    margin-right: 0;
+}
+
+.grid-viewport.with-filters .card.yt-card {
+    height: 172px;
+    margin-bottom: 12px;
+}
+
+.card.yt-card .card-thumb-box,
+.card.yt-card .card-thumb,
+.card.yt-card .card-tag,
+.grid-viewport.with-filters .card.yt-card .card-thumb-box,
+.grid-viewport.with-filters .card.yt-card .card-thumb,
+.grid-viewport.with-filters .card.yt-card .card-tag {
+    height: 116px;
+    line-height: 116px;
+    border-radius: 8px;
+}
+
+.card.yt-card .card-title {
+    padding: 6px 4px 0 4px;
+    height: 22px;
+    line-height: 20px;
+    font-size: 14px;
+}
+
+.card.yt-card .card-sub {
+    padding: 0 4px;
+    font-size: 11px;
+    color: #aaaaaa;
+}
+
+.card.yt-card.focused {
+    background-color: #1a1a1a;
+    border-color: #ffffff;
+}
+
+.yt-skel-row {
+    margin-top: 4px;
+}
+
+.yt-skel {
+    float: left;
+    width: 220px;
+    height: 172px;
+    margin: 0 8px 12px 0;
+    background-color: #1c1c1c;
+    border-radius: 8px;
+}
+
+.yt-skel:nth-child(4n) {
+    margin-right: 0;
+}
+
+.yt-more-indicator {
+    clear: both;
+    width: 912px;
+    height: 34px;
+    line-height: 34px;
+    text-align: center;
+    color: #aaaaaa;
+    font-size: 13px;
+}
+
+/* Tema YouTube (somente quando a aba YouTube esta ativa) */
+.browse-view.yt-theme {
+    background-color: #0f0f0f;
+}
+
+.browse-view.yt-theme .topbar {
+    background-color: #0f0f0f;
+    border-bottom: 1px solid #272727;
+    padding: 0 24px;
+}
+
+.browse-view.yt-theme .tabs {
+    height: 58px;
+    padding-top: 0;
+}
+
+.browse-view.yt-theme .tab {
+    padding: 0 16px;
+    margin-right: 14px;
+    height: 58px;
+    line-height: 55px;
+    background-color: transparent;
+    border: none;
+    border-bottom: 3px solid transparent;
+    border-radius: 0;
+    color: #aaaaaa;
+    font-size: 16px;
+}
+
+.browse-view.yt-theme .tab.active {
+    background-color: transparent;
+    border-color: transparent;
+    border-bottom-color: #ff0000;
+    color: #ffffff;
+}
+
+.browse-view.yt-theme .tab.focused {
+    border-color: transparent;
+    border-bottom-color: #ffffff;
+    color: #ffffff;
+}
+
+.browse-view.yt-theme .server-badge {
+    margin-top: 17px;
+}
+
+.browse-view.yt-theme .search-row {
+    background-color: #0f0f0f;
+}
+
+.browse-view.yt-theme .search-input {
+    background-color: #121212;
+    border: 1px solid #303030;
+    border-radius: 18px;
+    color: #f1f1f1;
+}
+
+.browse-view.yt-theme .search-input.focused {
+    background-color: #1a1a1a;
+    border-color: #ffffff;
+}
+
+.browse-view.yt-theme .search-btn {
+    background-color: #272727;
+    border: 1px solid #272727;
+    border-radius: 18px;
+    color: #f1f1f1;
+}
+
+.browse-view.yt-theme #searchBtn.search-go {
+    background-color: #272727;
+    border-color: #272727;
+}
+
+.browse-view.yt-theme .search-btn.focused,
+.browse-view.yt-theme #searchBtn.search-go.focused {
+    background-color: #3f3f3f;
+    border-color: #ffffff;
+    color: #ffffff;
+}
+
+.browse-view.yt-theme .status-bar,
+.browse-view.yt-theme .list-status {
+    color: #aaaaaa;
+}
+
+.browse-view.yt-theme .list-title {
+    color: #f1f1f1;
+}
+
+.browse-view.yt-theme .footer-bar {
+    background-color: #0f0f0f;
+    border-top: 1px solid #272727;
+    color: #aaaaaa;
+}
+
+.browse-view.yt-theme .remote-hint {
+    color: #3ea6ff;
+}
+
+.browse-view.yt-theme .yt-hist-lbl {
+    color: #aaaaaa;
+}
+
+.browse-view.yt-theme .filter-chip {
+    background-color: #272727;
+    border: 1px solid #272727;
+    border-radius: 14px;
+    color: #f1f1f1;
+}
+
+.browse-view.yt-theme .filter-chip.focused {
+    background-color: #3f3f3f;
+    border-color: #ffffff;
 }
 
 .empty-msg {
