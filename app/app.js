@@ -1206,7 +1206,7 @@ var Main = {
                 nextProgram: ch.nextProgram || "",
                 epgBadge: epgLine,
                 sub: subTxt,
-                thumb: ch.logo ? (PROXY_URL + ch.logo) : "",
+                thumb: ch.logo ? (PROXY_URL + ch.logo) : (ch.id ? (PROXY_URL + "/api/iptv/thumb/" + ch.id) : ""),
                 streamUrl: PROXY_URL + ch.streamPath
             });
         }

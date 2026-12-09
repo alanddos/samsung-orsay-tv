@@ -483,43 +483,76 @@ var UI = {
     },
 
     renderHome: function() {
+        this.renderHomeFeatured();
+        this.renderHomeRail();
+        var meta = document.getElementById("homeRailMeta");
+        if (meta) meta.innerHTML = this.esc(this.home.cards.length ? "Favoritos + recentes" : "");
+        this.renderHomeApps();
+        this.refreshFocus();
+    },
+
+    renderHomeFeatured: function() {
         var hero = this.home.hero;
         var bg = document.getElementById("homeBg");
-        if (bg) {
-            if (hero && hero.thumb) bg.style.backgroundImage = 'url("' + hero.thumb + '")';
-            else if (hero) bg.style.backgroundImage = 'radial-gradient(60% 80% at 70% 40%, #1E3A8A 0%, #0B0E14 70%)';
-            else bg.style.backgroundImage = 'radial-gradient(70% 90% at 30% 10%, #16243D 0%, #07090D 72%)';
+        var badge = document.getElementById("homeLiveBadge");
+        var isIptv = hero && (hero.kind === "direct_ts") && (hero.source !== "files");
+        var isYt = hero && (hero.source === "youtube");
+        var isFiles = hero && (hero.source === "files");
+
+        if (badge) {
+            if (isIptv) { badge.className = "mc-badge-live"; badge.innerHTML = "AO VIVO"; }
+            else if (isYt) { badge.className = "mc-badge-live mc-badge-yt"; badge.innerHTML = "YOUTUBE"; }
+            else if (isFiles) { badge.className = "mc-badge-live mc-badge-blue"; badge.innerHTML = "ARQUIVO"; }
+            else { badge.className = "mc-badge-live mc-badge-yellow"; badge.innerHTML = "MÚSICA"; }
         }
-        var logo = document.getElementById("homeHeroLogo");
-        if (logo) {
-            logo.className = (hero && hero.thumb) ? "mc-hero-logo has-glow" : "mc-hero-logo";
-            logo.style.backgroundImage = (hero && hero.thumb) ? 'url("' + hero.thumb + '")' : "none";
+
+        if (isIptv) {
+            if (bg) bg.style.backgroundImage = "none";
+            this.startHomeLive();
+        } else {
+            this.stopHomeLive();
+            if (bg) {
+                if (hero && hero.thumb) bg.style.backgroundImage = 'url("' + hero.thumb + '")';
+                else if (hero) bg.style.backgroundImage = 'radial-gradient(60% 80% at 70% 40%, #1E3A8A 0%, #0B0E14 70%)';
+                else bg.style.backgroundImage = 'radial-gradient(70% 90% at 30% 10%, #16243D 0%, #07090D 72%)';
+            }
         }
+
         if (hero) {
-            this.setText("homeLiveChannel", (hero.title || "Canal") + (hero.quality ? (" • " + hero.quality) : ""));
-            this.setText("homeHeroTitle", hero.nowProgram || hero.title || "Ao vivo");
-            var sub = "";
-            if (hero.nowTimeRange) sub = hero.nowTimeRange;
-            if (hero.group) sub += (sub ? " • " : "") + hero.group;
-            if (!sub) sub = "Canal ao vivo em reprodução";
+            var meta = "", title = "", sub = "", btn = "Assistir";
+            if (isIptv) {
+                meta = (hero.title || "Canal") + (hero.quality ? (" • " + hero.quality) : "");
+                title = hero.nowProgram || hero.title || "Ao vivo";
+                if (hero.nowTimeRange) sub = hero.nowTimeRange;
+                if (hero.group) sub += (sub ? " • " : "") + hero.group;
+                if (!sub) sub = "Canal ao vivo em reprodução";
+                btn = "Assistir";
+            } else if (isYt) {
+                meta = hero.sub || "YouTube";
+                title = hero.title || "Vídeo";
+                sub = hero.published || "YouTube";
+                btn = "Assistir";
+            } else if (isFiles) {
+                meta = hero.sub || "Arquivo";
+                title = this.stripExt(hero.title || "Arquivo");
+                sub = "Arquivo local do PC";
+                btn = "Reproduzir";
+            } else {
+                meta = hero.sub || "Música";
+                title = hero.title || "Faixa";
+                sub = "Toque para ouvir";
+                btn = "Tocar";
+            }
+            this.setText("homeLiveChannel", meta);
+            this.setText("homeHeroTitle", title);
             this.setText("homeHeroSub", sub);
-            this.setText("homeHeroBtnLabel", "Assistir");
-            var btn = document.getElementById("homeHeroBtn");
-            if (btn) btn.className = "mc-btn-primary";
+            this.setText("homeHeroBtnLabel", btn);
         } else {
             this.setText("homeLiveChannel", this.proxyReady ? "Nenhum canal recente" : "Servidor offline");
             this.setText("homeHeroTitle", this.proxyReady ? "Abra o IPTV para começar" : "Conectando ao MeuTV");
             this.setText("homeHeroSub", this.proxyReady ? "Assista a um canal para ele aparecer aqui." : "Procurando o servidor na rede local...");
             this.setText("homeHeroBtnLabel", this.proxyReady ? "Abrir IPTV" : "Tentar novamente");
-            var b2 = document.getElementById("homeHeroBtn");
-            if (b2) b2.className = "mc-btn-primary" + (this.proxyReady ? "" : "");
         }
-        this.renderHomeRail();
-        var meta = document.getElementById("homeRailMeta");
-        if (meta) meta.innerHTML = this.esc(this.home.cards.length ? "Favoritos + recentes" : "");
-        this.renderHomeApps();
-        this.startHomeLive();
-        this.refreshFocus();
     },
 
     startHomeLive: function() {
@@ -599,7 +632,9 @@ var UI = {
         if (next === this.home.railOffset) return;
         this.home.railOffset = next;
         this.home.railIdx = next;
+        this.home.hero = cards[next];
         this.renderHomeRail();
+        this.renderHomeFeatured();
         this.focusArea = "homeRail";
         this.refreshFocus();
     },
@@ -750,11 +785,6 @@ var UI = {
         var hero = this.app.hero;
         if (!hero && items.length) hero = items[0];
         this.app.hero = hero;
-        var logo = document.getElementById("appHeroLogo");
-        if (logo) {
-            logo.className = (hero && hero.thumb && tab !== 2 && tab !== 3) ? "mc-hero-logo has-glow" : "mc-hero-logo";
-            logo.style.backgroundImage = (hero && hero.thumb && tab !== 2 && tab !== 3) ? 'url("' + hero.thumb + '")' : "none";
-        }
         if (!hero) {
             this.setText("appHeroMeta", "Nenhum item");
             this.setText("appHeroTitle", this.app.empty || "Nada por aqui ainda");
@@ -1710,7 +1740,13 @@ var UI = {
         }
         if (a === "homeHero") {
             if (u) { this.focusArea = "topbar"; this.topIndex = 0; }
-            else if (d) this.focusArea = "homeRail";
+            else if (d) {
+                this.focusArea = "homeRail";
+                if (this.home.cards && this.home.cards.length) {
+                    this.home.hero = this.home.cards[this.home.railIdx] || this.home.cards[0];
+                    this.renderHomeFeatured();
+                }
+            }
             else if (enter) this.activateHomeHero();
             this.refreshFocus(); return false;
         }
@@ -1723,6 +1759,10 @@ var UI = {
             else if (enter) this.activateCard("home", this.home.railIdx);
             if (this.home.railIdx < this.home.railOffset) this.home.railOffset = this.home.railIdx;
             if (this.home.railIdx > this.home.railOffset + 3) this.home.railOffset = this.home.railIdx - 3;
+            if (cards[this.home.railIdx] && this.home.hero !== cards[this.home.railIdx]) {
+                this.home.hero = cards[this.home.railIdx];
+                this.renderHomeFeatured();
+            }
             this.renderHomeRail();
             this.refreshFocus(); return false;
         }
