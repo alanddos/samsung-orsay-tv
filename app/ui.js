@@ -7,6 +7,7 @@ var UI = {
     proxyReady: false,
     booted: false,
     clockTimer: null,
+    weatherTimer: null,
     home: {
         hero: null,
         cards: [],
@@ -17,7 +18,9 @@ var UI = {
         favorites: [],
         yt: [],
         files: [],
-        status: null
+        status: null,
+        livePlaying: false,
+        liveUrl: ""
     },
     app: {
         tab: 0,
@@ -107,7 +110,9 @@ var UI = {
         if (this.proxyReady && ok) return;
         this.proxyReady = !!ok;
         this.setServerStatus(!!ok);
+        if (ok) this.startWeather();
         if (!ok) {
+            this.stopHomeLive();
             this.home.hero = null;
             this.home.cards = [];
             this.renderHome();
@@ -159,14 +164,6 @@ var UI = {
 
     setServerStatus: function(online) {
         var host = this.host() || ".217";
-        var label = online ? ("Online " + host) : "Offline";
-        ["homeServer", "appServer", "settingsServer"].forEach(function(id) {
-            var el = document.getElementById(id);
-            if (!el) return;
-            el.className = "mc-live-dot" + (online ? " online" : "");
-            var span = el.getElementsByTagName("span")[0];
-            if (span) span.innerHTML = UI.esc(label);
-        });
         var line = document.getElementById("cfgServerLine");
         if (line) line.innerHTML = "Servidor MeuTV " + this.esc(host) + " • " + (online ? "Online" : "Offline");
         var dot = document.getElementById("cfgDot");
@@ -175,6 +172,39 @@ var UI = {
         if (serverLine) {
             if (serverLine.parentNode) serverLine.parentNode.className = "mc-server-line" + (online ? "" : " off");
         }
+    },
+
+    weatherIcons: function() {
+        return ["sun", "moon", "partly", "cloud", "rain", "storm", "fog", "snow"];
+    },
+
+    loadWeather: function() {
+        var self = this;
+        Main.xhrGet(PROXY_URL + "/api/weather?_t=" + new Date().getTime(), function(st, txt) {
+            if (st !== 200) return;
+            try {
+                var d = JSON.parse(txt) || {};
+                if (d.ok && d.temp_c != null) {
+                    self.renderWeather(d);
+                }
+            } catch (e) {}
+        });
+    },
+
+    renderWeather: function(d) {
+        var icon = (d.icon && this.weatherIcons().indexOf(d.icon) !== -1) ? d.icon : "partly";
+        var html = '<svg class="ic"><use xlink:href="#i-weather-' + icon + '"></use></svg><span>' + this.esc(d.temp_c) + '°</span>';
+        ["homeWeather", "appWeather", "settingsWeather", "searchWeather"].forEach(function(id) {
+            var el = document.getElementById(id);
+            if (el) el.innerHTML = html;
+        });
+    },
+
+    startWeather: function() {
+        this.loadWeather();
+        var self = this;
+        if (this.weatherTimer) clearInterval(this.weatherTimer);
+        this.weatherTimer = setInterval(function() { self.loadWeather(); }, 15 * 60 * 1000);
     },
 
     setRemoteUrl: function() {
@@ -488,7 +518,56 @@ var UI = {
         var meta = document.getElementById("homeRailMeta");
         if (meta) meta.innerHTML = this.esc(this.home.cards.length ? "Favoritos + recentes" : "");
         this.renderHomeApps();
+        this.startHomeLive();
         this.refreshFocus();
+    },
+
+    startHomeLive: function() {
+        var hero = this.home.hero;
+        var vid = document.getElementById("homeLiveVideo");
+        if (!vid) return;
+        try {
+            if (String((window.location && window.location.search) || "").indexOf("nolive=1") !== -1) {
+                this.stopHomeLive();
+                return;
+            }
+        } catch (elv) {}
+        var isIptv = hero && (hero.kind === "direct_ts") && (hero.source !== "files");
+        if (!isIptv || !hero.streamUrl) {
+            this.stopHomeLive();
+            return;
+        }
+        if (this.home.livePlaying && this.home.liveUrl === hero.streamUrl) return;
+        var playUrl = hero.streamUrl;
+        if (typeof IS_WEB_PREVIEW !== "undefined" && IS_WEB_PREVIEW && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
+            playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=mp4";
+        }
+        var sep = (playUrl.indexOf("?") === -1) ? "?_t=" : "&_t=";
+        var fullUrl = playUrl + sep + (new Date().getTime());
+        try {
+            vid.muted = true;
+            vid.volume = 0;
+            vid.style.display = "block";
+            vid.src = fullUrl;
+            vid.load();
+            var p = vid.play();
+            if (p && p.catch) p.catch(function() {});
+        } catch (e) {}
+        this.home.livePlaying = true;
+        this.home.liveUrl = hero.streamUrl;
+    },
+
+    stopHomeLive: function() {
+        this.home.livePlaying = false;
+        this.home.liveUrl = "";
+        var vid = document.getElementById("homeLiveVideo");
+        if (!vid) return;
+        try {
+            vid.pause();
+            vid.removeAttribute("src");
+            vid.load();
+        } catch (e) {}
+        vid.style.display = "none";
     },
 
     renderHomeRail: function() {
@@ -578,6 +657,7 @@ var UI = {
     openApp: function(tab) {
         this.showView("app");
         this.stopLogs();
+        this.stopHomeLive();
         this.settings.active = false;
         this.app.tab = tab;
         Main.activeTab = tab;
@@ -899,6 +979,7 @@ var UI = {
 
     playItem: function(it) {
         if (!it) return;
+        this.stopHomeLive();
         if (it.kind === "direct_ts" && it.source !== "files") this.rememberIptv(it);
         Main.playItemObj(it);
     },
@@ -906,6 +987,7 @@ var UI = {
     /* ---------- SETTINGS ---------- */
     openSettings: function() {
         this.showView("settings");
+        this.stopHomeLive();
         this.settings.active = true;
         this.focusArea = "settingsTabs";
         this.settings.tabFocus = this.settings.tabIdx;
@@ -1279,6 +1361,7 @@ var UI = {
     openSearch: function() {
         if (this.screen !== "search") this.searchReturn = this.screen;
         this.showView("search");
+        this.stopHomeLive();
         this.focusArea = "searchInput";
         this.search.filter = "all";
         this.search.focusIdx = 0;

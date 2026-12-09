@@ -73,8 +73,20 @@ html, body {
     background-repeat: no-repeat;
     background-position: center center;
     background-size: cover;
+    z-index: 0;
 }
-.mc-scrim { position: absolute; left: 0; top: 0; width: 960px; height: 540px; }
+.mc-home-live {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 960px;
+    height: 540px;
+    z-index: 1;
+    object-fit: cover;
+    background-color: #000000;
+    display: none;
+}
+.mc-scrim { position: absolute; left: 0; top: 0; width: 960px; height: 540px; z-index: 2; }
 .mc-scrim-side {
     background: -webkit-linear-gradient(left, rgba(11,14,20,0.98) 0%, rgba(11,14,20,0.72) 38%, rgba(11,14,20,0.16) 72%, rgba(11,14,20,0.02) 100%);
     background: linear-gradient(to right, rgba(11,14,20,0.98) 0%, rgba(11,14,20,0.72) 38%, rgba(11,14,20,0.16) 72%, rgba(11,14,20,0.02) 100%);
@@ -171,13 +183,27 @@ html, body {
 .mc-live-dot.online i { background-color: #22C55E; }
 .mc-live-dot.online { color: #86EFAC; }
 
+.mc-weather {
+    display: inline-block;
+    height: 36px;
+    line-height: 36px;
+    color: #F8FAFC;
+    font-family: 'Inter', Arial, sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    vertical-align: top;
+    margin-right: 6px;
+}
+.mc-weather .ic { width: 20px; height: 20px; color: #EAB308; margin-right: 6px; vertical-align: -5px; }
+.mc-weather span { font-variant-numeric: tabular-nums; }
+
 /* ---------- HOME ---------- */
 .mc-home-content {
     position: absolute;
     left: 0;
     top: 64px;
     width: 960px;
-    height: 452px;
+    height: 476px;
     padding: 4px 28px 0 28px;
     z-index: 10;
 }
@@ -429,6 +455,8 @@ html, body {
 
 /* apps */
 .mc-apps-sec { margin-top: 6px; }
+.mc-home .mc-rail-sec { position: absolute; left: 28px; right: 28px; bottom: 128px; margin-top: 0; }
+.mc-home .mc-apps-sec { position: absolute; left: 28px; right: 28px; bottom: 24px; margin-top: 0; }
 .mc-apps { height: 64px; white-space: nowrap; font-size: 0; }
 .mc-app-tile {
     position: relative;
@@ -464,33 +492,13 @@ html, body {
 .mc-app-music .ic { color: #EAB308; }
 .mc-app-files .ic { color: #38BDF8; }
 
-/* hints */
-.mc-hints {
-    position: absolute;
-    left: 0;
-    bottom: 0;
-    width: 960px;
-    height: 24px;
-    line-height: 24px;
-    padding: 0 28px;
-    background-color: rgba(7,9,13,0.63);
-    border-top: 1px solid rgba(35,43,59,0.75);
-    color: #64748B;
-    font-size: 10px;
-    z-index: 25;
-}
-.mc-hints span { margin-right: 14px; }
-.mc-hints b { color: #CBD5E1; font-weight: 600; }
-.mc-hint-right { float: right; margin-right: 0; color: #64748B; }
-.mc-hint-right b { color: #60A5FA; font-family: 'JetBrains Mono', monospace; font-size: 9px; }
-
 /* ---------- APP SCREEN ---------- */
 .mc-app-content {
     position: absolute;
     left: 0;
     top: 64px;
     width: 960px;
-    height: 452px;
+    height: 476px;
     padding: 4px 28px 0 28px;
     z-index: 10;
 }
@@ -516,6 +524,7 @@ html, body {
 .mc-pill.fav { color: #FDE68A; border-color: #854D0E; }
 .mc-pill.fav.active { background-color: #EAB308; border-color: #EAB308; color: #1E1E1E; }
 .mc-rail-app { margin-top: 2px; }
+.mc-app .mc-rail-sec.mc-rail-app { position: absolute; left: 28px; right: 28px; bottom: 26px; }
 .mc-empty {
     height: 108px;
     line-height: 108px;
@@ -531,11 +540,11 @@ html, body {
     left: 0;
     top: 64px;
     width: 960px;
-    height: 452px;
+    height: 476px;
     padding: 8px 28px 0 28px;
     z-index: 10;
 }
-.mc-settings-side { position: absolute; left: 28px; top: 8px; width: 300px; height: 410px; }
+.mc-settings-side { position: absolute; left: 28px; top: 8px; width: 300px; height: 452px; }
 .mc-title {
     color: #F8FAFC;
     font-family: 'Plus Jakarta Sans', Arial, sans-serif;
@@ -587,7 +596,7 @@ html, body {
     left: 344px;
     top: 8px;
     width: 588px;
-    height: 410px;
+    height: 452px;
     padding: 16px 18px;
     border: 1px solid #232B3B;
     border-radius: 16px;
@@ -615,7 +624,7 @@ html, body {
 .mc-panel-action.focused { border-color: #FFFFFF; box-shadow: 0 0 0 2px rgba(248,250,252,0.3); }
 .mc-panel-action.ghost { background-color: #1E2534; color: #E2E8F0; }
 
-.mc-cfg-grid { height: 310px; }
+.mc-cfg-grid { height: 352px; }
 .mc-cfg-tile {
     display: inline-block;
     width: 264px;
@@ -690,7 +699,7 @@ html, body {
     left: 0;
     top: 64px;
     width: 960px;
-    height: 452px;
+    height: 476px;
     padding: 12px 28px 0 28px;
     z-index: 10;
 }
