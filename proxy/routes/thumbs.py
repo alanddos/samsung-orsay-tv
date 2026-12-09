@@ -181,7 +181,11 @@ def _scheduler() -> None:
             _cycle()
         except Exception as e:  # noqa: BLE001
             print(f"[thumbs] cycle error: {e}")
-        time.sleep(_CYCLE_INTERVAL)
+        # If we still have no channel map (e.g. playlists not loaded yet at boot),
+        # retry shortly instead of waiting the full interval.
+        with _state:
+            has_map = bool(_known)
+        time.sleep(60 if not has_map else _CYCLE_INTERVAL)
 
 
 def start_thumb_scheduler() -> None:
