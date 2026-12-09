@@ -1845,7 +1845,7 @@ var UI = {
         return [
             { id: "iptv", label: "IPTV & Qualidade", icon: "tv" },
             { id: "listas", label: "Listas & GitHub", icon: "list" },
-            { id: "servidor", label: "Servidor Zenfone", icon: "server" },
+            { id: "servidor", label: "Servidor", icon: "server" },
             { id: "youtube", label: "YouTube", icon: "youtube" },
             { id: "logs", label: "Logs ao Vivo", icon: "terminal" }
         ];
@@ -1956,21 +1956,31 @@ var UI = {
 
     panelServidor: function() {
         var s = this.settings.status || {};
-        var html = this.panelHead("Servidor Zenfone", "Saúde do host, serviços e ações de manutenção", this.ic("refresh") + "Atualizar", "cfgAct-refreshServer");
+        var envMap = { termux: "Zenfone (Termux)", docker: "PC (Docker)", host: "Host local" };
+        var envLabel = envMap[s.env_mode] || s.env_mode || "Servidor";
+        var serverIp = s.local_ip || "—";
+        var serverAddr = serverIp + ":" + (s.port || 7833);
+        var isZenfone = (s.env_mode === "termux");
+        var html = this.panelHead("Servidor conectado", envLabel + " • " + serverAddr, this.ic("refresh") + "Atualizar", "cfgAct-refreshServer");
         if (!s.processes) {
             html += '<div class="mc-panel-note">Carregando status do servidor...</div>';
             return html;
         }
         var mem = s.memory || {};
         var usedMem = mem.used_mb ? (mem.used_mb + " MB") : "—";
+        var ramLabel = usedMem;
+        if (mem.used_mb && mem.total_mb) {
+            ramLabel = (mem.used_mb / 1024).toFixed(1) + " / " + (mem.total_mb / 1024).toFixed(1) + " GB";
+        }
         var up = s.uptime_s ? Math.floor(s.uptime_s / 3600) + "h" : "—";
         var git = s.git || {};
         html += '<div class="mc-cfg-grid">' +
-            this.tile("CPU / RAM", "Uso atual do Zenfone", (mem.used_percent ? (mem.used_percent + "%") : usedMem), "blue") +
+            this.tile("RAM usada", envLabel + " • " + serverIp, ramLabel, "blue") +
             this.tile("Uptime", "Proxy ativo", up, "green", true) +
             this.tile("Disco livre", "Cache e mídia", (s.disk && s.disk.free_gb ? (s.disk.free_gb + " GB") : "—"), "blue") +
             this.tile("GitHub", "Branch " + (git.branch || "main"), (git.commit ? String(git.commit).substring(0, 7) : "—"), "green", true) +
             '</div>';
+        html += '<div class="mc-cfg-row"><span class="mc-status-circle' + (isZenfone ? "" : " off") + '"></span><span class="mc-cfg-row-title">Servidor</span><span class="mc-cfg-row-sub">' + this.esc(envLabel) + '</span><span class="mc-cfg-row-right ' + (isZenfone ? "green" : "red") + '">' + this.esc(serverAddr) + '</span></div>';
         html += '<div class="mc-cfg-row"><span class="mc-status-circle' + (s.processes.proxy && s.processes.proxy.running ? "" : " off") + '"></span><span class="mc-cfg-row-title">Proxy HLS</span><span class="mc-cfg-row-sub">porta ' + this.esc(String(s.port || 7833)) + '</span><span class="mc-cfg-row-right ' + (s.processes.proxy && s.processes.proxy.running ? "green" : "red") + '">' + (s.processes.proxy && s.processes.proxy.running ? "ATIVO" : "PARADO") + '</span></div>';
         html += '<div class="mc-cfg-row"><span class="mc-status-circle' + (s.processes.reviewer && s.processes.reviewer.running ? "" : " off") + '"></span><span class="mc-cfg-row-title">Slow Reviewer</span><span class="mc-cfg-row-sub">revisão de canais lentos</span><span class="mc-cfg-row-right ' + (s.processes.reviewer && s.processes.reviewer.running ? "green" : "") + '">' + (s.processes.reviewer && s.processes.reviewer.running ? "RODANDO" : "PARADO") + '</span></div>';
         html += '<div class="mc-cfg-row"><span class="mc-status-circle' + (s.processes.sshd && s.processes.sshd.running ? "" : " off") + '"></span><span class="mc-cfg-row-title">SSH Termux</span><span class="mc-cfg-row-sub">acesso remoto</span><span class="mc-cfg-row-right ' + (s.processes.sshd && s.processes.sshd.running ? "green" : "") + '">' + (s.processes.sshd && s.processes.sshd.running ? "ATIVO" : "PARADO") + '</span></div>';
