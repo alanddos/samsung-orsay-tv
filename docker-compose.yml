@@ -5,8 +5,10 @@ services:
       dockerfile: Dockerfile
     container_name: orsay-proxy
     restart: unless-stopped
+    # Padrão: exposto na rede (proxy rodando no PC).
+    # Para a TV usar só o Zenfone, defina PROXY_BIND=127.0.0.1 no .env.
     ports:
-      - "7833:7833"
+      - "${PROXY_BIND:-0.0.0.0}:7833:7833"
     environment:
       - PYTHONUNBUFFERED=1
       - SERVER_HOST=0.0.0.0
