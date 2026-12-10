@@ -1,0 +1,1280 @@
+"""SQLite catalog for IPTV playlists.
+
+The catalog is intentionally independent from the Flask routes: the same module
+is used by the proxy, by the full importer and by the incremental health checker.
+A single SQLite file keeps hundreds of thousands of channels cheap to query and
+survives process restarts.
+
+Schema summary:
+  sources         one row per imported playlist/profile URL
+  channels        unique stream URL + display metadata
+  channel_health  latest probe/playback status per channel
+  hosts           provider-level TCP health (dead host quarantine)
+  meta            small key/value store (schema version, counters)
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from core.channel_health import (
+    channel_id_for_url,
+    normalize_category,
+    parse_quality_from_name,
+)
+from core.sanitize import clean_public_url, clean_text, safe_urlopen
+
+SCHEMA_VERSION = 1
+_ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
+
+_CHANNEL_KINDS = ("live", "vod", "radio")
+
+_LIVE_GROUP_TOKENS = (
+    "CANAIS",
+    "CANAL:",
+    "CANAIS:",
+    "ESPORTE",
+    "PPV",
+    "GLOBO",
+    "ESPN",
+    "HBO",
+    "TELECINE",
+    "PREMIERE",
+    "DISCOVERY",
+    "NOTICIA",
+    "NOTÍCIA",
+    "INFANTIL",
+    "ABERTOS",
+    "24H",
+    "UFC",
+    "NBA",
+    "CHAMPIONS",
+    "SPORTV",
+)
+_VOD_GROUP_TOKENS = (
+    "FILME",
+    "SÉRIE",
+    "SERIE",
+    "NOVELA",
+    "ANIME",
+    "ANIMÊ",
+    "LANÇAMENTO",
+    "LANCAMENTO",
+    "TEMPORADA",
+    "DOCUMENTÁRIO",
+    "DOCUMENTARIO",
+)
+_RADIO_GROUP_TOKENS = ("RÁDIO", "RADIO", "RÁDIOS", "RADIOS")
+
+
+def db_path() -> Path:
+    override = (os.environ.get("CATALOG_DB") or "").strip()
+    if override:
+        return Path(override)
+    cache = Path(os.environ.get("CACHE_DIR", "/app/cache"))
+    return cache / "catalog.db"
+
+
+def _connect(path: Optional[Path] = None) -> sqlite3.Connection:
+    target = Path(path) if path else db_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def ensure_schema(path: Optional[Path] = None) -> None:
+    with _connect(path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_key TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                kind_hint TEXT NOT NULL DEFAULT 'mixed',
+                priority INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                raw_count INTEGER NOT NULL DEFAULT 0,
+                imported_count INTEGER NOT NULL DEFAULT 0,
+                duplicates_removed INTEGER NOT NULL DEFAULT 0,
+                last_import_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS channels (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL DEFAULT 'Canal',
+                group_name TEXT NOT NULL DEFAULT 'Outros',
+                raw_group TEXT NOT NULL DEFAULT '',
+                quality TEXT NOT NULL DEFAULT 'Auto',
+                height INTEGER NOT NULL DEFAULT 0,
+                logo TEXT NOT NULL DEFAULT '',
+                tvg_id TEXT NOT NULL DEFAULT '',
+                source_key TEXT NOT NULL DEFAULT '',
+                source_name TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'live',
+                priority INTEGER NOT NULL DEFAULT 0,
+                host TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_channels_group
+                ON channels(active, group_name, name);
+            CREATE INDEX IF NOT EXISTS idx_channels_kind
+                ON channels(active, kind);
+            CREATE INDEX IF NOT EXISTS idx_channels_source
+                ON channels(source_key);
+            CREATE INDEX IF NOT EXISTS idx_channels_host
+                ON channels(host, port);
+            CREATE INDEX IF NOT EXISTS idx_channels_name
+                ON channels(name);
+
+            CREATE TABLE IF NOT EXISTS channel_health (
+                channel_id TEXT PRIMARY KEY,
+                url TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'unknown',
+                ok_plays INTEGER NOT NULL DEFAULT 0,
+                stalls INTEGER NOT NULL DEFAULT 0,
+                errors INTEGER NOT NULL DEFAULT 0,
+                avg_kbps REAL NOT NULL DEFAULT 0,
+                ttfb_ms INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                checked_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_health_checked
+                ON channel_health(checked_at);
+            CREATE INDEX IF NOT EXISTS idx_health_status
+                ON channel_health(status);
+
+            CREATE TABLE IF NOT EXISTS hosts (
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'unknown',
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                last_ok INTEGER NOT NULL DEFAULT 0,
+                last_check INTEGER NOT NULL DEFAULT 0,
+                next_check INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(host, port)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(SCHEMA_VERSION),),
+        )
+        # Tiny in-place migrations for DBs created by earlier builds.
+        cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(sources)").fetchall()
+        }
+        if "duplicates_removed" not in cols:
+            conn.execute(
+                "ALTER TABLE sources ADD COLUMN duplicates_removed "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+        conn.commit()
+
+
+def db_exists(path: Optional[Path] = None) -> bool:
+    target = Path(path) if path else db_path()
+    try:
+        return target.is_file() and target.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def catalog_ready(path: Optional[Path] = None) -> bool:
+    """True when the DB exists and has at least one active channel."""
+    if not db_exists(path):
+        return False
+    try:
+        with _connect(path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM channels WHERE active=1"
+            ).fetchone()
+            return bool(row and row[0] > 0)
+    except sqlite3.Error:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Parsing / import
+# ---------------------------------------------------------------------------
+
+
+def source_key_for_url(url: str) -> str:
+    """Stable source key shared by the importer, sync and removal routes."""
+    return "remote:" + hashlib.sha1((url or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _host_port(url: str) -> Tuple[str, int]:
+    try:
+        parsed = urllib.parse.urlsplit(url or "")
+        scheme = (parsed.scheme or "http").lower()
+        port = parsed.port or (443 if scheme == "https" else 554 if scheme == "rtsp" else 80)
+        return ((parsed.hostname or "").lower(), int(port))
+    except ValueError:
+        return ("", 0)
+
+
+def classify_kind(raw_group: str, name: str, url: str) -> str:
+    """Classify an entry as live channel, VOD or radio using its group title."""
+    group = (raw_group or "").upper()
+    if any(tok in group for tok in _RADIO_GROUP_TOKENS):
+        return "radio"
+    # Live markers win over "filmes" because groups such as
+    # "CANAIS: FILMES E SÉRIES" are live movie channels.
+    if any(tok in group for tok in _LIVE_GROUP_TOKENS):
+        return "live"
+    if any(tok in group for tok in _VOD_GROUP_TOKENS):
+        return "vod"
+    low_url = (url or "").lower()
+    if any(ext in low_url for ext in (".mp4", ".mkv", ".avi", ".mov", ".m4v")):
+        return "vod"
+    return "live"
+
+
+def iter_m3u_entries(
+    stream: Iterable[bytes],
+    source_name: str,
+) -> Iterable[Dict[str, Any]]:
+    """Yield sanitized entries from a binary M3U stream without buffering it."""
+    pending_name = ""
+    pending_group = source_name
+    pending_logo = ""
+    pending_tvg_id = ""
+
+    for raw_line in stream:
+        try:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            continue
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            attrs = dict(_ATTR_RE.findall(line))
+            pending_group = clean_text(
+                attrs.get("group-title") or source_name, 60, source_name
+            )
+            pending_logo = clean_public_url(
+                attrs.get("tvg-logo") or "", 1000, ("http", "https")
+            )
+            pending_tvg_id = clean_text(attrs.get("tvg-id") or "", 80, "")
+            comma_idx = line.find(",")
+            pending_name = (
+                clean_text(line[comma_idx + 1 :], 120, "Canal")
+                if comma_idx != -1
+                else "Canal"
+            )
+            continue
+        if line.startswith("#"):
+            continue
+        if not line.startswith(("http://", "https://", "rtsp://")):
+            continue
+
+        stream_url = clean_public_url(line, 2000, ("http", "https", "rtsp"))
+        name = pending_name or "Canal"
+        group = pending_group or source_name
+        logo = pending_logo
+        tvg_id = pending_tvg_id
+        pending_name = ""
+        pending_group = source_name
+        pending_logo = ""
+        pending_tvg_id = ""
+
+        if not stream_url:
+            continue
+        host, port = _host_port(stream_url)
+        quality, height = parse_quality_from_name(name)
+        yield {
+            "id": channel_id_for_url(stream_url),
+            "url": stream_url,
+            "name": name,
+            "group": normalize_category(group),
+            "rawGroup": group,
+            "quality": quality,
+            "height": height,
+            "logo": logo,
+            "tvgId": tvg_id,
+            "kind": classify_kind(group, name, stream_url),
+            "host": host,
+            "port": port,
+        }
+
+
+_TAKE_EXCLUDED = (
+    "(excluded.priority < channels.priority OR "
+    "(excluded.priority = channels.priority AND "
+    "excluded.source_key = channels.source_key))"
+)
+
+
+def _batch_upsert(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> None:
+    if not rows:
+        return
+    conn.executemany(
+        f"""
+        INSERT INTO channels (
+            id, url, name, group_name, raw_group, quality, height, logo,
+            tvg_id, source_key, source_name, kind, priority, host, port,
+            active, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+        ON CONFLICT(url) DO UPDATE SET
+            name=CASE WHEN {_TAKE_EXCLUDED}
+                      THEN excluded.name ELSE channels.name END,
+            group_name=CASE WHEN {_TAKE_EXCLUDED}
+                            THEN excluded.group_name ELSE channels.group_name END,
+            raw_group=CASE WHEN {_TAKE_EXCLUDED}
+                           THEN excluded.raw_group ELSE channels.raw_group END,
+            quality=CASE WHEN {_TAKE_EXCLUDED} AND excluded.height > 0
+                         THEN excluded.quality ELSE channels.quality END,
+            height=CASE WHEN {_TAKE_EXCLUDED} AND excluded.height > 0
+                        THEN excluded.height ELSE channels.height END,
+            logo=CASE WHEN ({_TAKE_EXCLUDED}) OR channels.logo = ''
+                      THEN excluded.logo ELSE channels.logo END,
+            tvg_id=CASE WHEN {_TAKE_EXCLUDED}
+                        THEN excluded.tvg_id ELSE channels.tvg_id END,
+            source_key=CASE WHEN {_TAKE_EXCLUDED}
+                            THEN excluded.source_key ELSE channels.source_key END,
+            source_name=CASE WHEN {_TAKE_EXCLUDED}
+                             THEN excluded.source_name ELSE channels.source_name END,
+            priority=MIN(channels.priority, excluded.priority),
+            kind=CASE WHEN {_TAKE_EXCLUDED}
+                      THEN excluded.kind ELSE channels.kind END,
+            host=CASE WHEN {_TAKE_EXCLUDED} AND excluded.host <> ''
+                      THEN excluded.host ELSE channels.host END,
+            port=CASE WHEN {_TAKE_EXCLUDED} AND excluded.port > 0
+                      THEN excluded.port ELSE channels.port END,
+            active=1,
+            updated_at=excluded.updated_at
+        """,
+        rows,
+    )
+
+
+def import_stream(
+    stream: Iterable[bytes],
+    source_key: str,
+    label: str,
+    source_url: str = "",
+    priority: int = 0,
+    kind_hint: str = "mixed",
+    path: Optional[Path] = None,
+    batch_size: int = 2000,
+    progress: Optional[Any] = None,
+) -> Dict[str, int]:
+    """Import a binary M3U stream into the catalog, batched in transactions."""
+    ensure_schema(path)
+    now = int(time.time())
+    raw_count = 0
+    imported = 0
+    invalid = 0
+    duplicates = 0
+    seen_urls: set = set()
+    batch: List[Tuple[Any, ...]] = []
+
+    with _connect(path) as conn:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            """
+            INSERT INTO sources(source_key, label, url, kind_hint, priority,
+                                last_import_at, last_error)
+            VALUES (?,?,?,?,?,?,'')
+            ON CONFLICT(source_key) DO UPDATE SET
+                label=excluded.label,
+                url=excluded.url,
+                kind_hint=excluded.kind_hint,
+                priority=excluded.priority,
+                last_import_at=excluded.last_import_at,
+                last_error=''
+            """,
+            (source_key, label, source_url, kind_hint, priority, now),
+        )
+
+        for entry in iter_m3u_entries(stream, label):
+            raw_count += 1
+            if not entry.get("url") or not entry.get("id"):
+                invalid += 1
+                continue
+            if entry["url"] in seen_urls:
+                duplicates += 1
+                continue
+            seen_urls.add(entry["url"])
+            batch.append(
+                (
+                    entry["id"],
+                    entry["url"],
+                    entry["name"],
+                    entry["group"],
+                    entry["rawGroup"],
+                    entry["quality"],
+                    int(entry["height"] or 0),
+                    entry["logo"],
+                    entry["tvgId"],
+                    source_key,
+                    label,
+                    entry["kind"],
+                    priority,
+                    entry["host"],
+                    int(entry["port"] or 0),
+                    now,
+                    now,
+                )
+            )
+            if len(batch) >= batch_size:
+                _batch_upsert(conn, batch)
+                imported += len(batch)
+                batch.clear()
+                conn.commit()
+                if progress:
+                    progress(imported)
+
+        if batch:
+            _batch_upsert(conn, batch)
+            imported += len(batch)
+            batch.clear()
+            conn.commit()
+
+        count_row = conn.execute(
+            "SELECT COUNT(*) FROM channels WHERE source_key=? AND active=1",
+            (source_key,),
+        ).fetchone()
+        owned = int(count_row[0]) if count_row else 0
+        conn.execute(
+            "UPDATE sources SET raw_count=?, imported_count=?, "
+            "duplicates_removed=?, last_import_at=? WHERE source_key=?",
+            (raw_count, owned, duplicates, now, source_key),
+        )
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES('last_import_at',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(now),),
+        )
+        conn.commit()
+
+    return {
+        "raw_count": raw_count,
+        "imported": imported,
+        "owned": owned,
+        "invalid": invalid,
+        "duplicates": duplicates,
+    }
+
+
+def import_url(
+    url: str,
+    label: str,
+    source_key: Optional[str] = None,
+    priority: int = 0,
+    kind_hint: str = "mixed",
+    path: Optional[Path] = None,
+    timeout: float = 120.0,
+    progress: Optional[Any] = None,
+) -> Dict[str, int]:
+    """Stream a remote M3U directly into the catalog."""
+    key = source_key or source_key_for_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 MeuTV"})
+    with safe_urlopen(req, timeout=timeout) as resp:
+        result = import_stream(
+            resp,
+            key,
+            label,
+            source_url=url,
+            priority=priority,
+            kind_hint=kind_hint,
+            path=path,
+            progress=progress,
+        )
+    return result
+
+
+def import_file(
+    file_path: str,
+    label: str,
+    source_key: Optional[str] = None,
+    priority: int = 0,
+    kind_hint: str = "mixed",
+    path: Optional[Path] = None,
+    progress: Optional[Any] = None,
+) -> Dict[str, int]:
+    key = source_key or ("file:" + Path(file_path).name)
+    with open(file_path, "rb") as fh:
+        return import_stream(
+            fh,
+            key,
+            label,
+            source_url=file_path,
+            priority=priority,
+            kind_hint=kind_hint,
+            path=path,
+            progress=progress,
+        )
+
+
+def import_text(
+    text: str,
+    label: str,
+    source_key: str,
+    source_url: str = "",
+    priority: int = 0,
+    kind_hint: str = "mixed",
+    path: Optional[Path] = None,
+) -> Dict[str, int]:
+    data = (text or "").encode("utf-8", errors="ignore")
+    return import_stream(
+        data.splitlines(keepends=True),
+        source_key,
+        label,
+        source_url=source_url,
+        priority=priority,
+        kind_hint=kind_hint,
+        path=path,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Queries
+# ---------------------------------------------------------------------------
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _visibility_clauses(
+    hide_bad: bool, hide_unstable: bool, allowed_health: Optional[set] = None
+) -> Tuple[List[str], List[Any]]:
+    clauses: List[str] = ["c.active=1"]
+    params: List[Any] = []
+    if hide_bad:
+        clauses.append("COALESCE(h.status,'unknown') <> 'bad'")
+    if hide_unstable:
+        clauses.append("COALESCE(h.status,'unknown') <> 'unstable'")
+    if allowed_health:
+        cleaned = [s for s in allowed_health if s in ("ok", "unstable", "bad", "unknown")]
+        if cleaned:
+            clauses.append(
+                "COALESCE(h.status,'unknown') IN (%s)"
+                % ",".join("?" for _ in cleaned)
+            )
+            params.extend(cleaned)
+    return clauses, params
+
+
+def _quality_clause(quality_filter: str) -> Tuple[Optional[str], List[Any]]:
+    q = (quality_filter or "").strip().lower()
+    if not q or q == "todas":
+        return None, []
+    if q == "estaveis":
+        return "COALESCE(h.status,'unknown') IN ('ok','unknown')", []
+    if q == "hd":
+        return "c.quality IN ('4K','1080p','720p')", []
+    return "LOWER(c.quality)=?", [q]
+
+
+def stats(path: Optional[Path] = None) -> Dict[str, int]:
+    if not db_exists(path):
+        return {
+            "raw_total": 0,
+            "hidden_bad": 0,
+            "unstable": 0,
+            "ok": 0,
+            "duplicates_removed": 0,
+            "source_raw_total": 0,
+            "source_imported_total": 0,
+        }
+    with _connect(path) as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS raw_total,
+                SUM(CASE WHEN COALESCE(h.status,'unknown')='bad' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN COALESCE(h.status,'unknown')='unstable' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN COALESCE(h.status,'unknown')='ok' THEN 1 ELSE 0 END)
+            FROM channels c
+            LEFT JOIN channel_health h ON h.channel_id=c.id
+            WHERE c.active=1
+            """
+        ).fetchone()
+        src = conn.execute(
+            "SELECT COALESCE(SUM(raw_count),0), COALESCE(SUM(imported_count),0), "
+            "COALESCE(SUM(duplicates_removed),0) FROM sources"
+        ).fetchone()
+    return {
+        "raw_total": int(row[0] or 0) if row else 0,
+        "hidden_bad": int(row[1] or 0) if row else 0,
+        "unstable": int(row[2] or 0) if row else 0,
+        "ok": int(row[3] or 0) if row else 0,
+        "duplicates_removed": int(src[2] or 0) if src else 0,
+        "source_raw_total": int(src[0] or 0) if src else 0,
+        "source_imported_total": int(src[1] or 0) if src else 0,
+    }
+
+
+def facets(
+    hide_bad: bool = True,
+    hide_unstable: bool = False,
+    path: Optional[Path] = None,
+) -> Dict[str, Dict[str, int]]:
+    """Return category and quality counts for the visible catalog."""
+    if not db_exists(path):
+        return {"categories": {}, "qualities": {}}
+    with _connect(path) as conn:
+        vis, params = _visibility_clauses(hide_bad, hide_unstable)
+        where = " AND ".join(vis)
+        cats = conn.execute(
+            f"""
+            SELECT c.group_name, COUNT(*) AS n
+            FROM channels c
+            LEFT JOIN channel_health h ON h.channel_id=c.id
+            WHERE {where}
+            GROUP BY c.group_name
+            """,
+            params,
+        ).fetchall()
+        quals = conn.execute(
+            f"""
+            SELECT c.quality, COUNT(*) AS n
+            FROM channels c
+            LEFT JOIN channel_health h ON h.channel_id=c.id
+            WHERE {where}
+            GROUP BY c.quality
+            """,
+            params,
+        ).fetchall()
+    return {
+        "categories": {str(r[0]): int(r[1]) for r in cats},
+        "qualities": {str(r[0]): int(r[1]) for r in quals},
+    }
+
+
+def _row_to_channel(row: sqlite3.Row) -> Dict[str, Any]:
+    url = row["url"] or ""
+    name = row["name"] or "Canal"
+    group = row["group_name"] or "Outros"
+    logo = row["logo"] or ""
+    logo_proxy = ""
+    if logo:
+        logo_proxy = "/logo?b64=" + base64.b64encode(logo.encode("utf-8")).decode("ascii")
+    b64_stream = base64.b64encode(url.encode("utf-8")).decode("ascii")
+    stream_path = (
+        f"/stream.ts?b64={b64_stream}"
+        f"&name={urllib.parse.quote(name)}"
+        f"&group={urllib.parse.quote(group)}"
+        + (f"&logo={urllib.parse.quote(logo_proxy)}" if logo_proxy else "")
+    )
+    health = row["health"] or "unknown"
+    quality = row["quality"] or "Auto"
+    height = int(row["height"] or 0)
+    probed_h = int(row["h_height"] or 0)
+    if probed_h > 0:
+        quality, height = parse_quality_from_name(name, probed_h)
+    return {
+        "id": row["id"],
+        "name": name,
+        "group": group,
+        "rawGroup": row["raw_group"] or group,
+        "quality": quality,
+        "height": height,
+        "health": health,
+        "avgKbps": row["h_avg_kbps"] or 0,
+        "stalls": row["h_stalls"] or 0,
+        "ttfbMs": row["h_ttfb_ms"] or 0,
+        "priority": int(row["priority"] or 0),
+        "logo": logo_proxy,
+        "tvgId": row["tvg_id"] or "",
+        "url": url,
+        "streamPath": stream_path,
+    }
+
+
+_SELECT_CHANNEL = """
+    SELECT c.*, COALESCE(h.status,'unknown') AS health,
+           h.avg_kbps AS h_avg_kbps, h.stalls AS h_stalls,
+           h.ttfb_ms AS h_ttfb_ms, h.height AS h_height
+    FROM channels c
+    LEFT JOIN channel_health h ON h.channel_id=c.id
+"""
+
+
+def list_channels(
+    category: str = "",
+    quality: str = "",
+    query: str = "",
+    hide_bad: bool = True,
+    hide_unstable: bool = False,
+    allowed_health: Optional[set] = None,
+    favorite_cids: Optional[Sequence[str]] = None,
+    limit: int = 300,
+    offset: int = 0,
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Return one page of channels plus the total count for the same filters."""
+    cat = (category or "").strip()
+    is_fav = cat.lower() == "favoritos"
+    favorite_cids = [c for c in (favorite_cids or []) if c]
+
+    if is_fav:
+        rows = get_channels_by_cids(favorite_cids, path=path)
+        # Preserve the profile order (highest watch time first).
+        order = {cid: idx for idx, cid in enumerate(favorite_cids)}
+        rows.sort(key=lambda ch: order.get(ch.get("id") or "", 999999))
+        q = (query or "").strip().lower()
+        if q:
+            rows = [
+                ch
+                for ch in rows
+                if q in (ch.get("name") or "").lower()
+                or q in (ch.get("group") or "").lower()
+                or q in (ch.get("quality") or "").lower()
+            ]
+        qf, qparams = _quality_clause(quality)
+        if qf:
+            # Quality filters on the small favorites set are cheap in Python.
+            def _qual_ok(ch: Dict[str, Any]) -> bool:
+                ql = (quality or "").strip().lower()
+                if ql == "estaveis":
+                    return ch.get("health") in ("ok", "unknown")
+                if ql == "hd":
+                    return ch.get("quality") in ("4K", "1080p", "720p")
+                return (ch.get("quality") or "").lower() == ql
+
+            rows = [ch for ch in rows if _qual_ok(ch)]
+        if hide_bad:
+            rows = [ch for ch in rows if ch.get("health") != "bad"]
+        if hide_unstable:
+            rows = [ch for ch in rows if ch.get("health") != "unstable"]
+        if allowed_health:
+            rows = [ch for ch in rows if ch.get("health") in allowed_health]
+        total = len(rows)
+        page = rows[offset : offset + limit]
+        return {"channels": page, "total": total, "offset": offset, "has_more": offset + len(page) < total}
+
+    if not db_exists(path):
+        return {"channels": [], "total": 0, "offset": offset, "has_more": False}
+
+    clauses, params = _visibility_clauses(hide_bad, hide_unstable, allowed_health)
+    if cat and cat.lower() != "todas":
+        clauses.append("c.group_name = ? COLLATE NOCASE")
+        params.append(cat)
+    qf, qparams = _quality_clause(quality)
+    if qf:
+        clauses.append(qf)
+        params.extend(qparams)
+    qtext = (query or "").strip()
+    if qtext:
+        like = "%" + _like_escape(qtext.lower()) + "%"
+        clauses.append(
+            "(LOWER(c.name) LIKE ? ESCAPE '\\' OR LOWER(c.group_name) LIKE ? ESCAPE '\\' "
+            "OR LOWER(c.quality) LIKE ? ESCAPE '\\')"
+        )
+        params.extend([like, like, like])
+
+    where = " AND ".join(clauses)
+    health_rank = (
+        "CASE COALESCE(h.status,'unknown') "
+        "WHEN 'ok' THEN 0 WHEN 'unknown' THEN 1 "
+        "WHEN 'unstable' THEN 2 ELSE 3 END"
+    )
+    with _connect(path) as conn:
+        total_row = conn.execute(
+            f"""
+            SELECT COUNT(*) FROM channels c
+            LEFT JOIN channel_health h ON h.channel_id=c.id
+            WHERE {where}
+            """,
+            params,
+        ).fetchone()
+        total = int(total_row[0]) if total_row else 0
+        rows = conn.execute(
+            f"""
+            {_SELECT_CHANNEL}
+            WHERE {where}
+            ORDER BY c.priority ASC, {health_rank} ASC, c.name COLLATE NOCASE ASC
+            LIMIT ? OFFSET ?
+            """,
+            params + [limit, offset],
+        ).fetchall()
+    return {
+        "channels": [_row_to_channel(r) for r in rows],
+        "total": total,
+        "offset": offset,
+        "has_more": (offset + len(rows)) < total,
+    }
+
+
+def get_channels_by_cids(
+    cids: Sequence[str], path: Optional[Path] = None
+) -> List[Dict[str, Any]]:
+    cleaned = [c for c in cids if c]
+    if not cleaned or not db_exists(path):
+        return []
+    out: List[Dict[str, Any]] = []
+    # Keep the placeholder list under SQLite's default variable limit.
+    for start in range(0, len(cleaned), 500):
+        chunk = cleaned[start : start + 500]
+        with _connect(path) as conn:
+            rows = conn.execute(
+                f"{_SELECT_CHANNEL} WHERE c.id IN ({','.join('?' for _ in chunk)})",
+                chunk,
+            ).fetchall()
+        out.extend(_row_to_channel(r) for r in rows)
+    return out
+
+
+def get_channels_by_urls(
+    urls: Sequence[str], path: Optional[Path] = None
+) -> List[Dict[str, Any]]:
+    cleaned = [u for u in urls if u]
+    if not cleaned or not db_exists(path):
+        return []
+    out: List[Dict[str, Any]] = []
+    for start in range(0, len(cleaned), 500):
+        chunk = cleaned[start : start + 500]
+        with _connect(path) as conn:
+            rows = conn.execute(
+                f"{_SELECT_CHANNEL} WHERE c.url IN ({','.join('?' for _ in chunk)})",
+                chunk,
+            ).fetchall()
+        out.extend(_row_to_channel(r) for r in rows)
+    return out
+
+
+def list_sources(path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    if not db_exists(path):
+        return []
+    with _connect(path) as conn:
+        rows = conn.execute(
+            "SELECT source_key,label,url,kind_hint,priority,raw_count,"
+            "imported_count,duplicates_removed,last_import_at,last_error "
+            "FROM sources ORDER BY priority ASC, label COLLATE NOCASE ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def source_counts(path: Optional[Path] = None) -> Dict[str, Dict[str, int]]:
+    if not db_exists(path):
+        return {}
+    with _connect(path) as conn:
+        rows = conn.execute(
+            "SELECT source_key, COUNT(*) AS n FROM channels "
+            "WHERE active=1 GROUP BY source_key"
+        ).fetchall()
+    return {str(r[0]): int(r[1]) for r in rows}
+
+
+def _delete_channels_where(
+    conn: sqlite3.Connection, where: str, params: Sequence[Any]
+) -> int:
+    ids = [
+        str(r[0])
+        for r in conn.execute(
+            f"SELECT id FROM channels WHERE {where}", params
+        ).fetchall()
+    ]
+    if not ids:
+        return 0
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        conn.execute(
+            f"DELETE FROM channel_health WHERE channel_id IN "
+            f"({','.join('?' for _ in chunk)})",
+            chunk,
+        )
+    conn.execute(f"DELETE FROM channels WHERE {where}", params)
+    return len(ids)
+
+
+def remove_source(url: str, path: Optional[Path] = None) -> int:
+    """Delete a remote source and every channel that belongs to it."""
+    key = source_key_for_url(url)
+    if not db_exists(path):
+        return 0
+    with _connect(path) as conn:
+        removed = _delete_channels_where(conn, "source_key=?", [key])
+        conn.execute("DELETE FROM sources WHERE source_key=?", (key,))
+        conn.commit()
+    return removed
+
+
+def clear_remote_sources(path: Optional[Path] = None) -> int:
+    """Remove every remote-imported channel, keeping local playlists intact."""
+    if not db_exists(path):
+        return 0
+    with _connect(path) as conn:
+        removed = _delete_channels_where(conn, "source_key LIKE 'remote:%'", [])
+        conn.execute("DELETE FROM sources WHERE source_key LIKE 'remote:%'")
+        conn.commit()
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+
+
+def load_health_records(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    if not db_exists(path):
+        return {}
+    with _connect(path) as conn:
+        rows = conn.execute("SELECT * FROM channel_health").fetchall()
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        out[str(r["channel_id"])] = {
+            "id": r["channel_id"],
+            "url": r["url"] or "",
+            "name": r["name"] or "",
+            "status": r["status"] or "unknown",
+            "ok_plays": int(r["ok_plays"] or 0),
+            "stalls": int(r["stalls"] or 0),
+            "errors": int(r["errors"] or 0),
+            "avg_kbps": float(r["avg_kbps"] or 0),
+            "ttfb_ms": int(r["ttfb_ms"] or 0),
+            "height": int(r["height"] or 0),
+            "reviewed_at": int(r["checked_at"] or 0),
+            "updated_at": int(r["updated_at"] or 0),
+        }
+    return out
+
+
+def upsert_health_records(
+    records: Iterable[Dict[str, Any]], path: Optional[Path] = None
+) -> int:
+    rows: List[Tuple[Any, ...]] = []
+    now = int(time.time())
+    for rec in records:
+        cid = (rec.get("id") or "").strip()
+        if not cid:
+            continue
+        rows.append(
+            (
+                cid,
+                rec.get("url") or "",
+                rec.get("name") or "",
+                rec.get("status") or "unknown",
+                int(rec.get("ok_plays") or 0),
+                int(rec.get("stalls") or 0),
+                int(rec.get("errors") or 0),
+                float(rec.get("avg_kbps") or 0),
+                int(rec.get("ttfb_ms") or 0),
+                int(rec.get("height") or 0),
+                int(rec.get("reviewed_at") or rec.get("checked_at") or rec.get("updated_at") or now),
+                int(rec.get("updated_at") or now),
+            )
+        )
+    if not rows:
+        return 0
+    ensure_schema(path)
+    with _connect(path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO channel_health(
+                channel_id,url,name,status,ok_plays,stalls,errors,avg_kbps,
+                ttfb_ms,height,checked_at,updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(channel_id) DO UPDATE SET
+                url=excluded.url,
+                name=excluded.name,
+                status=excluded.status,
+                ok_plays=excluded.ok_plays,
+                stalls=excluded.stalls,
+                errors=excluded.errors,
+                avg_kbps=excluded.avg_kbps,
+                ttfb_ms=excluded.ttfb_ms,
+                height=excluded.height,
+                checked_at=excluded.checked_at,
+                updated_at=excluded.updated_at
+            """,
+            rows,
+        )
+        conn.commit()
+    return len(rows)
+
+
+def insert_missing_health_records(
+    records: Iterable[Dict[str, Any]], path: Optional[Path] = None
+) -> int:
+    """Import legacy health records without overwriting fresher DB results."""
+    rows: List[Tuple[Any, ...]] = []
+    now = int(time.time())
+    for rec in records:
+        cid = (rec.get("id") or "").strip()
+        if not cid:
+            continue
+        rows.append(
+            (
+                cid,
+                rec.get("url") or "",
+                rec.get("name") or "",
+                rec.get("status") or "unknown",
+                int(rec.get("ok_plays") or 0),
+                int(rec.get("stalls") or 0),
+                int(rec.get("errors") or 0),
+                float(rec.get("avg_kbps") or 0),
+                int(rec.get("ttfb_ms") or 0),
+                int(rec.get("height") or 0),
+                int(rec.get("reviewed_at") or rec.get("updated_at") or now),
+                int(rec.get("updated_at") or now),
+            )
+        )
+    if not rows:
+        return 0
+    ensure_schema(path)
+    inserted = 0
+    with _connect(path) as conn:
+        for start in range(0, len(rows), 500):
+            chunk = rows[start : start + 500]
+            cur = conn.executemany(
+                """
+                INSERT INTO channel_health(
+                    channel_id,url,name,status,ok_plays,stalls,errors,avg_kbps,
+                    ttfb_ms,height,checked_at,updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(channel_id) DO NOTHING
+                """,
+                chunk,
+            )
+            inserted += max(0, cur.rowcount)
+        conn.commit()
+    return inserted
+
+
+def clear_health(path: Optional[Path] = None) -> None:
+    if not db_exists(path):
+        return
+    with _connect(path) as conn:
+        conn.execute("DELETE FROM channel_health")
+        conn.commit()
+
+
+def health_summary(path: Optional[Path] = None) -> Dict[str, int]:
+    if not db_exists(path):
+        return {"ok": 0, "unstable": 0, "bad": 0, "unknown": 0}
+    with _connect(path) as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) FROM channel_health GROUP BY status"
+        ).fetchall()
+    out = {"ok": 0, "unstable": 0, "bad": 0, "unknown": 0}
+    for status, count in rows:
+        key = str(status or "unknown")
+        out[key] = out.get(key, 0) + int(count)
+    return out
+
+
+def select_for_check(
+    limit: int = 100,
+    kinds: Sequence[str] = ("live",),
+    recheck_after: int = 6 * 3600,
+    path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Pick the least-recently checked channels; the DB itself is the cursor."""
+    if not db_exists(path):
+        return []
+    kind_list = [k for k in kinds if k in _CHANNEL_KINDS] or ["live"]
+    cutoff = int(time.time()) - max(0, int(recheck_after))
+    with _connect(path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT c.id,c.url,c.name,c.kind,c.host,c.port,
+                   COALESCE(h.checked_at,0) AS checked_at
+            FROM channels c
+            LEFT JOIN channel_health h ON h.channel_id=c.id
+            WHERE c.active=1
+              AND c.kind IN ({','.join('?' for _ in kind_list)})
+              AND COALESCE(h.status,'unknown') <> 'bad'
+              AND COALESCE(h.checked_at,0) <= ?
+            ORDER BY COALESCE(h.checked_at,0) ASC
+            LIMIT ?
+            """,
+            kind_list + [cutoff, limit],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_pending_check(
+    kinds: Sequence[str] = ("live",),
+    recheck_after: int = 6 * 3600,
+    path: Optional[Path] = None,
+) -> int:
+    if not db_exists(path):
+        return 0
+    kind_list = [k for k in kinds if k in _CHANNEL_KINDS] or ["live"]
+    cutoff = int(time.time()) - max(0, int(recheck_after))
+    with _connect(path) as conn:
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) FROM channels c
+            LEFT JOIN channel_health h ON h.channel_id=c.id
+            WHERE c.active=1
+              AND c.kind IN ({','.join('?' for _ in kind_list)})
+              AND COALESCE(h.status,'unknown') <> 'bad'
+              AND COALESCE(h.checked_at,0) <= ?
+            """,
+            kind_list + [cutoff],
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def record_host_result(
+    host: str,
+    port: int,
+    ok: bool,
+    fail_threshold: int = 2,
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Update provider-level TCP health and return the host row."""
+    host = (host or "").lower()
+    if not host:
+        return {}
+    now = int(time.time())
+    ensure_schema(path)
+    with _connect(path) as conn:
+        row = conn.execute(
+            "SELECT * FROM hosts WHERE host=? AND port=?", (host, int(port))
+        ).fetchone()
+        fail_count = int(row["fail_count"] or 0) if row else 0
+        if ok:
+            fail_count = 0
+            status = "ok"
+            last_ok = now
+        else:
+            fail_count += 1
+            status = "bad" if fail_count >= fail_threshold else "unknown"
+            last_ok = int(row["last_ok"] or 0) if row else 0
+        conn.execute(
+            """
+            INSERT INTO hosts(host,port,status,fail_count,last_ok,last_check,next_check)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(host,port) DO UPDATE SET
+                status=excluded.status,
+                fail_count=excluded.fail_count,
+                last_ok=excluded.last_ok,
+                last_check=excluded.last_check,
+                next_check=excluded.next_check
+            """,
+            (host, int(port), status, fail_count, last_ok, now, now + 3600),
+        )
+        conn.commit()
+    return {"host": host, "port": int(port), "status": status, "fail_count": fail_count}
+
+
+def mark_host_bad(host: str, port: int, path: Optional[Path] = None) -> int:
+    """Hide every channel on a provider whose TCP endpoint is confirmed dead."""
+    host = (host or "").lower()
+    if not host:
+        return 0
+    now = int(time.time())
+    if not db_exists(path):
+        return 0
+    with _connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO channel_health(
+                channel_id,url,name,status,checked_at,updated_at
+            )
+            SELECT c.id,c.url,c.name,'bad',?,?
+            FROM channels c
+            WHERE c.active=1 AND c.host=? AND c.port=?
+            ON CONFLICT(channel_id) DO UPDATE SET
+                status='bad',
+                checked_at=excluded.checked_at,
+                updated_at=excluded.updated_at
+            """,
+            (now, now, host, int(port)),
+        )
+        changed = conn.total_changes
+        conn.commit()
+    return int(changed)
+
+
+def mark_channels_checked(
+    results: Sequence[Dict[str, Any]], path: Optional[Path] = None
+) -> int:
+    """Persist probe results without wiping playback counters already learned."""
+    now = int(time.time())
+    rows: List[Tuple[Any, ...]] = []
+    for item in results:
+        cid = (item.get("id") or "").strip()
+        if not cid:
+            continue
+        rows.append(
+            (
+                cid,
+                item.get("url") or "",
+                item.get("name") or "",
+                item.get("status") or "unknown",
+                int(item.get("ttfb_ms") or 0),
+                int(item.get("height") or 0),
+                now,
+                now,
+            )
+        )
+    if not rows:
+        return 0
+    ensure_schema(path)
+    with _connect(path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO channel_health(
+                channel_id,url,name,status,ttfb_ms,height,checked_at,updated_at
+            ) VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT(channel_id) DO UPDATE SET
+                url=excluded.url,
+                name=CASE WHEN excluded.name <> '' THEN excluded.name
+                          ELSE channel_health.name END,
+                status=CASE
+                    WHEN channel_health.status='unstable' AND excluded.status='ok'
+                        THEN 'ok'
+                    ELSE excluded.status END,
+                ttfb_ms=CASE WHEN excluded.ttfb_ms > 0
+                             THEN excluded.ttfb_ms ELSE channel_health.ttfb_ms END,
+                height=CASE WHEN excluded.height > 0
+                            THEN excluded.height ELSE channel_health.height END,
+                checked_at=excluded.checked_at,
+                updated_at=excluded.updated_at
+            """,
+            rows,
+        )
+        conn.commit()
+    return len(rows)
+
+
+def summary_for_api(path: Optional[Path] = None) -> Dict[str, int]:
+    s = stats(path)
+    h = health_summary(path)
+    return {
+        "raw_total": s["raw_total"],
+        "hidden_bad": s["hidden_bad"],
+        "unstable": s["unstable"],
+        "ok": s["ok"],
+        "unknown": h.get("unknown", 0),
+        "duplicates_removed": s["duplicates_removed"],
+        "source_raw_total": s.get("source_raw_total", 0),
+        "source_imported_total": s.get("source_imported_total", 0),
+    }

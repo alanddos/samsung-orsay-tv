@@ -1903,8 +1903,11 @@ var UI = {
         var html = this.panelHead("IPTV & Qualidade", "Reprodução ao vivo, proxy HLS e guia EPG", this.ic("refresh") + "Atualizar", "cfgAct-refreshIptv");
         var total = s.total != null ? s.total : "—";
         var fav = s.favorites_count != null ? s.favorites_count : "—";
+        var stats = s.stats || {};
+        var raw = stats.source_raw_total || 0;
+        var chanSub = raw ? ("de " + this.fmtNum(raw) + " entradas brutas") : "Listas M3U ativas";
         html += '<div class="mc-cfg-grid">' +
-            this.tile("Canais disponíveis", "Listas M3U ativas", total, "blue") +
+            this.tile("Canais disponíveis", chanSub, total, "blue") +
             this.tile("Favoritos", "Por tempo assistido", fav, "green", true) +
             this.tile("Qualidade padrão", "Prioridade ao abrir canal", "1080p FHD", "blue") +
             this.tile("Buffer HLS", "Antitravamento Wi-Fi", "6 segundos", "", true) +
@@ -1931,9 +1934,11 @@ var UI = {
         } else {
             for (var i = 0; i < this.settings.sources.length; i++) {
                 var s = this.settings.sources[i];
+                var count = (s.imported_count != null && s.raw_count != null)
+                    ? (this.fmtNum(s.imported_count) + " de " + this.fmtNum(s.raw_count)) : "ONLINE";
                 html += '<div class="mc-cfg-row"><span class="mc-cfg-row-title">' + this.esc(s.name || "Lista") + '</span>' +
                     '<span class="mc-cfg-row-sub">' + this.esc(this.shortUrl(s.url || "")) + '</span>' +
-                    '<span class="mc-cfg-row-right green">ONLINE</span></div>';
+                    '<span class="mc-cfg-row-right green">' + this.esc(count) + '</span></div>';
             }
         }
         var sync = this.settings.sync;
@@ -1952,6 +1957,10 @@ var UI = {
         url = String(url || "");
         if (url.length <= 58) return url;
         return url.substring(0, 40) + "..." + url.substring(url.length - 14);
+    },
+
+    fmtNum: function(n) {
+        return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
     },
 
     panelServidor: function() {

@@ -19,6 +19,7 @@ import urllib.request
 
 from core.channel_health import health_registry
 from core.config import CACHE_DIR
+from core import catalog_db
 
 SYNC_INTERVAL_SEC = 2 * 3600  # 2 hours
 MIN_AUTO_CHECK_GAP_SEC = 1800
@@ -304,6 +305,21 @@ def _gather_sync_targets(state: Dict[str, Any]) -> List[Dict[str, Any]]:
     return targets
 
 
+def _fetch_raw_etag(raw_url: str) -> str:
+    """Read a remote ETag with a lightweight HEAD request."""
+    req = urllib.request.Request(raw_url, headers={"User-Agent": "MeuTV-Proxy/1.0"}, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=12.0, context=_SSL_CTX) as resp:
+            return str(resp.headers.get("ETag") or "")
+    except Exception:
+        return ""
+
+
+def _target_priority(label: str, path: str) -> int:
+    low = f"{label} {path}".lower()
+    return 2 if any(tok in low for tok in ("filme", "serie", "série", "vod")) else 0
+
+
 def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
     """Check GitHub commits/ETags for all tracked playlists and download updates."""
     global _syncing
@@ -383,6 +399,46 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
             if need_download:
                 dl_primary = tgt.get("download_url") or tgt["raw_url"]
                 dl_force = bool(force_download or file_missing or (c_status == "ok" and entry["sha"] != prev_sha))
+                catalog_mode = catalog_db.catalog_ready()
+                if catalog_mode:
+                    # Full lists are streamed straight into SQLite; nothing is
+                    # trimmed to an arbitrary 6.000-channel cap anymore.
+                    priority = _target_priority(tgt["label"], tgt["path"])
+                    kind = "vod" if priority == 2 else "mixed"
+                    import_error = ""
+                    result: Optional[Dict[str, int]] = None
+                    for dl_url in (dl_primary, tgt["raw_url"]):
+                        if not dl_url:
+                            continue
+                        try:
+                            result = catalog_db.import_url(
+                                dl_url,
+                                tgt["label"],
+                                priority=priority,
+                                kind_hint=kind,
+                                timeout=180.0,
+                            )
+                            break
+                        except Exception as exc:
+                            import_error = str(exc)
+                    if result and int(result.get("raw_count") or 0) >= 1:
+                        entry["channels_count"] = int(result.get("owned") or 0)
+                        entry["last_updated"] = now_ts
+                        entry["last_status"] = "updated"
+                        raw_etag = _fetch_raw_etag(dl_primary) or _fetch_raw_etag(tgt["raw_url"])
+                        if raw_etag:
+                            entry["raw_etag"] = raw_etag
+                        updated_labels.append(
+                            f"{tgt['label']} ({int(result.get('raw_count') or 0)})"
+                        )
+                    else:
+                        entry["last_status"] = "error"
+                        entry["last_error"] = (
+                            f"Falha ao importar lista: {import_error or 'lista vazia'}"
+                        )
+                        error_count += 1
+                    entries_out[key] = entry
+                    continue
                 r_status, txt, new_raw_etag = _download_raw_if_changed(
                     dl_primary,
                     prev_raw_etag=prev_raw_etag,

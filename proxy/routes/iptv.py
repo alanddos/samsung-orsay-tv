@@ -18,6 +18,7 @@ from core.channel_health import (
     normalize_category,
     parse_quality_from_name,
 )
+from core import catalog_db
 from core.sanitize import clean_public_url, clean_text
 from core.epg import (
     ensure_epg_loaded,
@@ -336,9 +337,200 @@ def _collect_all_channels() -> Tuple[List[Dict[str, Any]], List[str]]:
     return all_channels, errors
 
 
+def _catalog_enabled() -> bool:
+    if os.environ.get("IPTV_CATALOG_DB", "1") == "0":
+        return False
+    try:
+        return catalog_db.catalog_ready()
+    except Exception:
+        return False
+
+
+def _attach_epg_fields(ch: Dict[str, Any]) -> None:
+    if "nowProgram" in ch:
+        return
+    epg = lookup_now_next(ch.get("tvgId") or "", ch.get("name") or "")
+    now_epg = epg.get("now")
+    next_epg = epg.get("next")
+    ch["nowProgram"] = now_epg.get("title") if now_epg else ""
+    ch["nowTimeRange"] = now_epg.get("time_range") if now_epg else ""
+    ch["nextProgram"] = (
+        f"{next_epg.get('title')} ({next_epg.get('start_hm')})"
+        if next_epg and next_epg.get("title") else ""
+    )
+    ch["epgProgress"] = int(now_epg.get("progress_pct") or 0) if now_epg else 0
+
+
+def _catalog_list_channels():
+    """SQL-backed /channels implementation (same response contract as legacy)."""
+    ensure_epg_loaded()
+    watch_map = get_watch_map()
+    favorite_cids = [
+        cid for cid, _ in sorted(watch_map.items(), key=lambda kv: -kv[1]["watch_sec"])
+    ]
+
+    hide_bad = request.args.get("hide_bad", "1") != "0"
+    hide_unstable = request.args.get("hide_unstable", "0") == "1"
+    category_filter = (request.args.get("cat") or "").strip()
+    quality_filter = (request.args.get("qual") or "").strip().lower()
+    health_filter = (request.args.get("health") or "").strip().lower()
+    query = (request.args.get("q") or "").strip()
+    allowed_health = (
+        {s.strip() for s in health_filter.split(",") if s.strip()}
+        if health_filter else set()
+    )
+    if "bad" in allowed_health:
+        hide_bad = False
+
+    try:
+        limit = min(500, max(1, int(request.args.get("limit", "300") or 300)))
+    except (TypeError, ValueError):
+        limit = 300
+    try:
+        offset = max(0, int(request.args.get("offset", "0") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+
+    page = catalog_db.list_channels(
+        category=category_filter,
+        quality=quality_filter,
+        query=query,
+        hide_bad=hide_bad,
+        hide_unstable=hide_unstable,
+        allowed_health=allowed_health,
+        favorite_cids=favorite_cids,
+        limit=limit,
+        offset=offset,
+    )
+
+    is_fav_filter = category_filter.lower() == "favoritos"
+    for ch in page["channels"]:
+        w_entry = watch_map.get(ch.get("id") or "")
+        w_sec = int(w_entry.get("watch_sec") or 0) if w_entry else 0
+        ch["watchSec"] = w_sec
+        ch["watchLabel"] = fmt_watch_time(w_sec) if w_sec > 0 else ""
+        _attach_epg_fields(ch)
+
+    facets = catalog_db.facets(hide_bad=hide_bad, hide_unstable=hide_unstable)
+    cat_counts: Dict[str, int] = dict(facets.get("categories") or {})
+    qual_counts: Dict[str, int] = dict(facets.get("qualities") or {})
+    fav_count = len(watch_map)
+
+    # Category ordering uses the same watch-time + fallback logic as the legacy
+    # in-memory implementation, but only over the (small) facets result.
+    cat_watch: Dict[str, int] = {}
+    if watch_map:
+        fav_channels = catalog_db.get_channels_by_cids(list(watch_map.keys()))
+        by_cid = {c.get("id"): c for c in fav_channels}
+        for cid, entry in watch_map.items():
+            ch = by_cid.get(cid)
+            group = (ch or {}).get("group") or entry.get("group") or ""
+            if group:
+                cat_watch[group] = cat_watch.get(group, 0) + int(entry.get("watch_sec") or 0)
+    cat_scores = get_category_scores()
+
+    def _cat_sort_key(kv: Tuple[str, int]) -> Tuple[int, float, int, int, str]:
+        cname, ccount = kv
+        low = cname.strip().lower()
+        usage = float(cat_watch.get(cname, 0)) + cat_scores.get(low, 0.0)
+        is_premiere = 1 if "premiere" in low else 0
+        has_usage = 1 if usage > 0 else 0
+        if "radios" in low or "rádios" in low:
+            base_tier = 3
+        elif low in ("filmes", "series", "séries"):
+            base_tier = 2
+        elif is_premiere:
+            base_tier = 0
+        elif any(k in low for k in (
+            "globo", "abertos", "sportv", "espn", "brasileir", "esportes",
+            "discovery", "telecine", "hbo", "record", "sbt", "band", "notic",
+            "disney", "ufc", "nba", "champions", "prime",
+        )):
+            base_tier = 1
+        else:
+            base_tier = 2
+        pinned = 1 if has_usage else 0
+        eff_usage = usage + (0.5 if (is_premiere and usage > 0) else 0.0)
+        return (-pinned, -eff_usage, base_tier, -ccount, low)
+
+    categories_list: List[Dict[str, Any]] = []
+    if fav_count > 0:
+        categories_list.append({"name": "Favoritos", "count": fav_count})
+    categories_list.extend(
+        {"name": k, "count": v}
+        for k, v in sorted(cat_counts.items(), key=_cat_sort_key)
+    )
+    qual_order = ["4K", "1080p", "720p", "480p", "SD", "Auto"]
+    qualities_list = [
+        {"name": qn, "count": qual_counts[qn]}
+        for qn in qual_order if qual_counts.get(qn)
+    ]
+
+    db_stats = catalog_db.stats()
+    summary = health_registry.get_summary()
+    db_sources = catalog_db.list_sources()
+    errors = [
+        f"{s.get('label') or s.get('source_key')}: {s.get('last_error')}"
+        for s in db_sources if s.get("last_error")
+    ]
+    by_url = {
+        _normalize_playlist_url(s.get("url") or ""): s
+        for s in db_sources if s.get("url")
+    }
+    by_label = {s.get("label") or "": s for s in db_sources}
+    sources: List[Dict[str, Any]] = []
+    for s in _load_sources():
+        item: Dict[str, Any] = dict(s)
+        db_s = (
+            by_url.get(_normalize_playlist_url(item.get("url") or ""))
+            or by_label.get((item.get("name") or "").strip())
+        )
+        if db_s:
+            item["raw_count"] = int(db_s.get("raw_count") or 0)
+            item["imported_count"] = int(db_s.get("imported_count") or 0)
+            item["last_import_at"] = int(db_s.get("last_import_at") or 0)
+        sources.append(item)
+    if not sources:
+        sources = [
+            {
+                "name": s.get("label") or "",
+                "url": s.get("url") or "",
+                "raw_count": int(s.get("raw_count") or 0),
+                "imported_count": int(s.get("imported_count") or 0),
+            }
+            for s in db_sources if s.get("url")
+        ]
+
+    return jsonify({
+        "channels": page["channels"],
+        "total": page["total"],
+        "offset": page["offset"],
+        "has_more": page["has_more"],
+        "favorites_count": fav_count,
+        "categories": categories_list,
+        "qualities": qualities_list,
+        "epg": get_epg_status(),
+        "stats": {
+            "raw_total": db_stats["raw_total"],
+            "duplicates_removed": db_stats["duplicates_removed"],
+            "hidden_bad": db_stats["hidden_bad"],
+            "unstable": db_stats["unstable"],
+            "ok": db_stats["ok"],
+            "source_raw_total": db_stats.get("source_raw_total", 0),
+            "source_imported_total": db_stats.get("source_imported_total", 0),
+            "iptv_version": summary["iptv_version"],
+            "cleanup": summary["cleanup"],
+        },
+        "sources": sources,
+        "errors": errors,
+    }), 200
+
+
 @iptv_bp.route("/channels", methods=["GET"])
 def list_channels():
     """Return channels filtered by category, quality, search query, and health qualification."""
+    if _catalog_enabled():
+        return _catalog_list_channels()
     ensure_epg_loaded()
     all_channels, errors = _collect_all_channels()
     watch_map = get_watch_map()
@@ -536,39 +728,77 @@ def add_playlist():
     raw_text = (payload.get("content") or "").strip()
 
     if raw_text:
-        parsed = _parse_m3u(raw_text, name)
-        if not parsed:
+        if "#EXTINF" not in raw_text and "http" not in raw_text:
             return jsonify({"error": "Nenhum canal valido encontrado no conteudo M3U."}), 400
         safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", name) or "lista"
+        dest = PLAYLISTS_DIR / f"{safe_name}.m3u"
         PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
-        (PLAYLISTS_DIR / f"{safe_name}.m3u").write_text(raw_text, encoding="utf-8")
-        ver = health_registry.bump_iptv_version(f"Lista {name} adicionada (+{len(parsed)} canais)")
-        return jsonify({"ok": True, "saved_file": f"{safe_name}.m3u", "channels_found": len(parsed), "iptv_version": ver}), 200
+        dest.write_text(raw_text, encoding="utf-8")
+        if _catalog_enabled():
+            try:
+                result = catalog_db.import_text(
+                    raw_text,
+                    name,
+                    source_key=f"local:{safe_name}",
+                    source_url=str(dest),
+                    kind_hint="vod" if _is_vod_source(name, str(dest)) else "mixed",
+                    priority=2 if _is_vod_source(name, str(dest)) else 0,
+                )
+            except Exception as exc:
+                return jsonify({"error": f"Falha ao importar lista: {exc}"}), 400
+            channels_found = int(result.get("raw_count") or 0)
+        else:
+            parsed = _parse_m3u(raw_text, name)
+            channels_found = len(parsed)
+        if not channels_found:
+            return jsonify({"error": "Nenhum canal valido encontrado no conteudo M3U."}), 400
+        ver = health_registry.bump_iptv_version(f"Lista {name} adicionada (+{channels_found} canais)")
+        return jsonify({"ok": True, "saved_file": f"{safe_name}.m3u", "channels_found": channels_found, "iptv_version": ver}), 200
 
     if not url or not (url.startswith("http://") or url.startswith("https://")):
         return jsonify({"error": "Informe uma URL http/https valida ou conteudo M3U"}), 400
 
-    try:
-        parsed, norm_url = _fetch_and_cache_remote(url, name)
-    except Exception as exc:
-        return jsonify({"error": f"Falha ao baixar lista: {exc}"}), 400
+    norm_url = _normalize_playlist_url(url)
+    priority = 2 if _is_vod_source(name, norm_url) else 0
+    if _catalog_enabled():
+        try:
+            result = catalog_db.import_url(
+                norm_url,
+                name,
+                priority=priority,
+                kind_hint="vod" if priority == 2 else "mixed",
+                timeout=180.0,
+            )
+        except Exception as exc:
+            return jsonify({"error": f"Falha ao baixar lista: {exc}"}), 400
+        channels_found = int(result.get("raw_count") or 0)
+        imported_count = int(result.get("owned") or 0)
+    else:
+        try:
+            parsed, norm_url = _fetch_and_cache_remote(url, name)
+        except Exception as exc:
+            return jsonify({"error": f"Falha ao baixar lista: {exc}"}), 400
+        if not parsed:
+            return jsonify({"error": "Nenhum canal encontrado nessa URL (verifique se e um arquivo .m3u/.m3u8 direto)."}), 400
+        channels_found = len(parsed)
+        imported_count = len(parsed)
 
-    if not parsed:
+    if not channels_found:
         return jsonify({"error": "Nenhum canal encontrado nessa URL (verifique se e um arquivo .m3u/.m3u8 direto)."}), 400
 
     sources = [s for s in _load_sources() if _normalize_playlist_url(s.get("url") or "") != norm_url]
     sources.insert(0, {"name": name, "url": norm_url})
     _save_sources(sources)
-    ver = health_registry.bump_iptv_version(f"Lista {name} atualizada (+{len(parsed)} canais)")
-    # Auto-verify first batch of newly added list in background without blocking response
-    # Verify the whole newly imported list, not just its first page. The
-    # cleanup worker groups channels by host, so a dead provider is rejected
-    # in seconds instead of waiting for thousands of individual timeouts.
-    health_registry.start_background_cleanup(parsed, probe_resolution=False, queue_if_busy=True)
+    ver = health_registry.bump_iptv_version(f"Lista {name} atualizada (+{channels_found} canais)")
+    # The catalog scheduler verifies new channels incrementally; a full-list
+    # blocking cleanup here would freeze imports of 300k-entry lists.
+    if not _catalog_enabled():
+        health_registry.start_background_cleanup(parsed, probe_resolution=False, queue_if_busy=True)
     return jsonify({
         "ok": True,
         "url": norm_url,
-        "channels_found": len(parsed),
+        "channels_found": channels_found,
+        "imported_count": imported_count,
         "sources": sources,
         "iptv_version": ver,
     }), 200
@@ -585,6 +815,11 @@ def remove_playlist():
         cf = _cache_file_for_url(url)
         if cf.is_file():
             cf.unlink(missing_ok=True)
+        if _catalog_enabled():
+            try:
+                catalog_db.remove_source(url)
+            except Exception:
+                pass
     ver = health_registry.bump_iptv_version("Lista removida")
     return jsonify({"ok": True, "sources": sources, "iptv_version": ver}), 200
 
@@ -596,6 +831,11 @@ def clear_playlists():
     if CACHE_DIR.is_dir():
         for cf in CACHE_DIR.glob("*.m3u"):
             cf.unlink(missing_ok=True)
+    if _catalog_enabled():
+        try:
+            catalog_db.clear_remote_sources()
+        except Exception:
+            pass
     ver = health_registry.bump_iptv_version("Listas limpas")
     return jsonify({"ok": True, "iptv_version": ver}), 200
 
@@ -680,8 +920,14 @@ def iptv_favorites():
     # Enrich missing display names / live EPG from active playlists cleanly
     if favs:
         ensure_epg_loaded()
-        all_channels, _ = _collect_all_channels()
-        by_cid = {c["id"]: c for c in all_channels}
+        if _catalog_enabled():
+            by_cid = {
+                ch["id"]: ch
+                for ch in catalog_db.get_channels_by_cids([f["cid"] for f in favs])
+            }
+        else:
+            all_channels, _ = _collect_all_channels()
+            by_cid = {c["id"]: c for c in all_channels}
         url_backfill: Dict[str, str] = {}
         for fav in favs:
             ch = by_cid.get(fav["cid"])
@@ -799,7 +1045,24 @@ def cleanup_channels():
         health_registry.reset_qualifications()
         return jsonify({"ok": True, **health_registry.get_summary()}), 200
 
-    all_channels, _ = _collect_all_channels()
+    if _catalog_enabled():
+        # Resumable maintenance: check the least-recently verified live
+        # channels in a bounded batch; the SQLite cursor continues next time.
+        try:
+            batch = min(2000, max(50, int(payload.get("batch") or 600)))
+        except (TypeError, ValueError):
+            batch = 600
+        rows = catalog_db.select_for_check(
+            limit=batch, kinds=("live",), recheck_after=0
+        )
+        all_channels = [
+            {"id": row["id"], "url": row.get("url") or "", "name": row.get("name") or ""}
+            for row in rows
+        ]
+        pending = catalog_db.count_pending_check(kinds=("live",), recheck_after=0)
+    else:
+        all_channels, _ = _collect_all_channels()
+        pending = len(all_channels)
     started = health_registry.start_background_cleanup(
         all_channels,
         probe_resolution=(mode == "scan_res"),
@@ -808,6 +1071,8 @@ def cleanup_channels():
     return jsonify({
         "ok": True,
         "started": started,
+        "batch": len(all_channels),
+        "pending": pending,
         **health_registry.get_summary(),
     }), 200
 

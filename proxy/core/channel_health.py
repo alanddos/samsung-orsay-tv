@@ -293,6 +293,7 @@ class ChannelHealthRegistry:
         self._queued_cleanup: Optional[Tuple[List[Dict[str, str]], bool]] = None
         self._last_save = 0.0
         self._dirty = False
+        self._dirty_cids: set = set()
         self.iptv_version: int = 1
         self.iptv_event: str = ""
         self.cleanup_state: Dict[str, Any] = {
@@ -325,14 +326,47 @@ class ChannelHealthRegistry:
                     self._records = data
         except Exception:
             self._records = {}
+        # When the SQLite catalog exists it is the source of truth for health.
+        # Merge it over the legacy JSON so a migrated catalog keeps its statuses.
+        try:
+            from core import catalog_db  # local import avoids a circular import
+
+            if catalog_db.catalog_ready():
+                db_records = catalog_db.load_health_records()
+                for cid, rec in db_records.items():
+                    prev = self._records.get(cid) or {}
+                    if int(rec.get("reviewed_at") or 0) >= int(prev.get("reviewed_at") or 0):
+                        self._records[cid] = rec
+        except Exception:
+            pass
+
+    def _catalog_ready(self) -> bool:
+        try:
+            from core import catalog_db  # local import avoids a circular import
+
+            return catalog_db.catalog_ready()
+        except Exception:
+            return False
 
     def _save_locked(self) -> None:
         try:
-            CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-            HEALTH_FILE.write_text(
-                json.dumps(self._records, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            if self._catalog_ready():
+                from core import catalog_db  # local import avoids a circular import
+
+                if self._dirty_cids:
+                    records = [
+                        self._records[cid]
+                        for cid in self._dirty_cids
+                        if cid in self._records
+                    ]
+                    catalog_db.upsert_health_records(records)
+                    self._dirty_cids.clear()
+            else:
+                CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+                HEALTH_FILE.write_text(
+                    json.dumps(self._records, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
             self._last_save = time.time()
             self._dirty = False
         except Exception:
@@ -470,6 +504,7 @@ class ChannelHealthRegistry:
 
             rec["updated_at"] = now
             self._records[cid] = rec
+            self._dirty_cids.add(cid)
             self._mark_dirty_locked()
             if changed_visible or notify:
                 self._event_cond.notify_all()
@@ -486,7 +521,15 @@ class ChannelHealthRegistry:
     def reset_qualifications(self) -> None:
         with self._lock:
             self._records.clear()
+            self._dirty_cids.clear()
             self._save_locked()
+            if self._catalog_ready():
+                try:
+                    from core import catalog_db  # local import avoids a circular import
+
+                    catalog_db.clear_health()
+                except Exception:
+                    pass
             self.iptv_version += 1
             self.iptv_event = "Qualificacoes resetadas"
             self._event_cond.notify_all()
@@ -642,6 +685,7 @@ class ChannelHealthRegistry:
                         self.cleanup_state["unstable"] += 1
                 rec["updated_at"] = int(time.time())
                 self._records[cid] = rec
+                self._dirty_cids.add(cid)
                 self.cleanup_state["checked"] += 1
 
         def scan_group(group: List[Dict[str, str]]) -> None:
@@ -749,16 +793,37 @@ class ChannelHealthRegistry:
             while True:
                 try:
                     if not self.cleanup_state["running"]:
-                        all_channels, _ = collect_channels_fn()
-                        now = int(time.time())
                         stale: List[Dict[str, str]] = []
-                        with self._lock:
-                            for ch in all_channels:
-                                rec = self._records.get(ch.get("id") or "")
-                                if not rec or (now - int(rec.get("updated_at") or 0)) > 1800:
-                                    stale.append(ch)
+                        if self._catalog_ready():
+                            # The DB is the cursor: always continue from the
+                            # least-recently checked live channels. A small batch
+                            # keeps the proxy responsive on a phone.
+                            from core import catalog_db  # local import
+
+                            rows = catalog_db.select_for_check(
+                                limit=180,
+                                kinds=("live",),
+                                recheck_after=1800,
+                            )
+                            stale = [
+                                {
+                                    "id": row["id"],
+                                    "url": row.get("url") or "",
+                                    "name": row.get("name") or "",
+                                }
+                                for row in rows
+                            ]
+                        else:
+                            all_channels, _ = collect_channels_fn()
+                            now = int(time.time())
+                            with self._lock:
+                                for ch in all_channels:
+                                    rec = self._records.get(ch.get("id") or "")
+                                    if not rec or (now - int(rec.get("updated_at") or 0)) > 1800:
+                                        stale.append(ch)
+                            stale = stale[:120]
                         if stale:
-                            self.start_background_cleanup(stale[:120], probe_resolution=False)
+                            self.start_background_cleanup(stale, probe_resolution=False)
                 except Exception:
                     pass
                 time.sleep(1800)
