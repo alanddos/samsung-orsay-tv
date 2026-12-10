@@ -610,27 +610,30 @@ def stats(path: Optional[Path] = None) -> Dict[str, int]:
             "source_imported_total": 0,
         }
     with _connect(path) as conn:
-        row = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS raw_total,
-                SUM(CASE WHEN COALESCE(h.status,'unknown')='bad' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN COALESCE(h.status,'unknown')='unstable' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN COALESCE(h.status,'unknown')='ok' THEN 1 ELSE 0 END)
-            FROM channels c
-            LEFT JOIN channel_health h ON h.channel_id=c.id
-            WHERE c.active=1
-            """
+        total = conn.execute(
+            "SELECT COUNT(*) FROM channels WHERE active=1"
         ).fetchone()
+        # Health rows are only a few thousand even in a 600k channel catalog,
+        # so aggregate them separately instead of joining every channel.
+        rows = conn.execute(
+            """
+            SELECT h.status, COUNT(*)
+            FROM channel_health h
+            JOIN channels c ON c.id=h.channel_id
+            WHERE c.active=1
+            GROUP BY h.status
+            """
+        ).fetchall()
+        by_status = {str(r[0] or "unknown"): int(r[1] or 0) for r in rows}
         src = conn.execute(
             "SELECT COALESCE(SUM(raw_count),0), COALESCE(SUM(imported_count),0), "
             "COALESCE(SUM(duplicates_removed),0) FROM sources"
         ).fetchone()
     return {
-        "raw_total": int(row[0] or 0) if row else 0,
-        "hidden_bad": int(row[1] or 0) if row else 0,
-        "unstable": int(row[2] or 0) if row else 0,
-        "ok": int(row[3] or 0) if row else 0,
+        "raw_total": int(total[0]) if total else 0,
+        "hidden_bad": by_status.get("bad", 0),
+        "unstable": by_status.get("unstable", 0),
+        "ok": by_status.get("ok", 0),
         "duplicates_removed": int(src[2] or 0) if src else 0,
         "source_raw_total": int(src[0] or 0) if src else 0,
         "source_imported_total": int(src[1] or 0) if src else 0,
