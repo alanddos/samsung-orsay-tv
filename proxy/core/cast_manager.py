@@ -633,27 +633,40 @@ class CastManager:
                 'no_warnings': True,
                 'noplaylist': True,
                 'remote_components': ['ejs:github'],
-                # tv_embedded/android avoid the web client's "Sign in to confirm you're not a bot"
-                # wall and return H.264 (avc1) + AAC formats ideal for the Samsung Orsay decoder.
-                'extractor_args': {'youtube': {'player_client': ['tv_embedded', 'android']}},
             }
             ydl_opts.update(ytdlp_cookie_opts())
 
+            # YouTube client fallback chain. Default clients give the best
+            # formats (720p H.264 + AAC) when the JS challenge solver (deno) is
+            # available; android_vr usually exposes progressive H.264 (itag 18),
+            # and tv_embedded/android is kept as a last resort because YouTube
+            # has been restricting its format list.
+            client_groups = [
+                None,
+                ['android_vr'],
+                ['tv_embedded', 'android'],
+                ['mweb'],
+            ]
             info = None
-            last_err = None
-            for _attempt in range(3):
+            first_err = None
+            for clients in client_groups:
+                attempt_opts = dict(ydl_opts)
+                if clients:
+                    attempt_opts['extractor_args'] = {'youtube': {'player_client': clients}}
                 try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    with yt_dlp.YoutubeDL(attempt_opts) as ydl:
                         info = ydl.extract_info(url, download=False)
-                    if info:
-                        break
                 except Exception as _e:
-                    last_err = _e
+                    if first_err is None:
+                        first_err = _e
                     info = None
-                    time.sleep(0.8)
+                    print(f"[OrsayCast] yt-dlp client={clients or 'default'} failed: {str(_e).splitlines()[0][:160]}")
+                if info:
+                    print(f"[OrsayCast] yt-dlp ok with client={clients or 'default'} url={url}")
+                    break
             if not info:
-                if last_err is not None:
-                    raise last_err
+                if first_err is not None:
+                    raise first_err
                 raise ValueError("yt-dlp returned empty metadata")
 
             if info:
