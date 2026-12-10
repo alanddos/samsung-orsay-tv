@@ -18,6 +18,7 @@ from core.channel_health import (
     normalize_category,
     parse_quality_from_name,
 )
+from core.sanitize import clean_public_url, clean_text
 from core.epg import (
     ensure_epg_loaded,
     get_epg_for_channel,
@@ -101,6 +102,7 @@ def _save_sources(sources: List[Dict[str, str]]) -> None:
 def _parse_m3u(text: str, source_name: str, max_items: int = 6000, priority: int = 0) -> List[Dict[str, Any]]:
     """Parse M3U/M3U8 text into enriched channel dicts with category and quality."""
     channels: List[Dict[str, Any]] = []
+    seen_urls: set = set()
     pending_name = ""
     pending_group = source_name
     pending_logo = ""
@@ -112,27 +114,41 @@ def _parse_m3u(text: str, source_name: str, max_items: int = 6000, priority: int
             continue
         if line.startswith("#EXTINF:"):
             attrs = dict(_ATTR_RE.findall(line))
-            pending_group = attrs.get("group-title") or source_name
-            pending_logo = attrs.get("tvg-logo") or ""
-            pending_tvg_id = attrs.get("tvg-id") or ""
+            pending_group = clean_text(attrs.get("group-title") or source_name, 60, source_name)
+            pending_logo = clean_public_url(attrs.get("tvg-logo") or "", 1000, ("http", "https"))
+            pending_tvg_id = clean_text(attrs.get("tvg-id") or "", 80, "")
             comma_idx = line.find(",")
-            pending_name = line[comma_idx + 1:].strip() if comma_idx != -1 else "Canal"
+            pending_name = clean_text(line[comma_idx + 1:], 120, "Canal") if comma_idx != -1 else "Canal"
         elif line.startswith("#"):
             continue
         elif line.startswith("http://") or line.startswith("https://") or line.startswith("rtsp://"):
-            b64_stream = base64.b64encode(line.encode("utf-8")).decode("ascii")
+            stream_url = clean_public_url(line, 2000, ("http", "https", "rtsp"))
+            if not stream_url:
+                pending_name = ""
+                pending_group = source_name
+                pending_logo = ""
+                pending_tvg_id = ""
+                continue
+            if stream_url in seen_urls:
+                pending_name = ""
+                pending_group = source_name
+                pending_logo = ""
+                pending_tvg_id = ""
+                continue
+            seen_urls.add(stream_url)
+            b64_stream = base64.b64encode(stream_url.encode("utf-8")).decode("ascii")
             logo_proxy = ""
             if pending_logo:
                 b64_logo = base64.b64encode(pending_logo.encode("utf-8")).decode("ascii")
                 logo_proxy = f"/logo?b64={b64_logo}"
-            cname = pending_name or line
-            rec = health_registry.get_record(line)
+            cname = pending_name or "Canal"
+            rec = health_registry.get_record(stream_url)
             probed_h = int(rec.get("height") or 0)
             qual_label, height = parse_quality_from_name(cname, probed_h)
             category = normalize_category(pending_group)
             health_status = rec.get("status") or "unknown"
             channels.append({
-                "id": channel_id_for_url(line),
+                "id": channel_id_for_url(stream_url),
                 "name": cname,
                 "group": category,
                 "rawGroup": pending_group or "Geral",
@@ -145,7 +161,7 @@ def _parse_m3u(text: str, source_name: str, max_items: int = 6000, priority: int
                 "priority": priority,
                 "logo": logo_proxy,
                 "tvgId": pending_tvg_id,
-                "url": line,
+                "url": stream_url,
                 "streamPath": (
                     f"/stream.ts?b64={b64_stream}"
                     f"&name={urllib.parse.quote(cname)}"
@@ -545,7 +561,10 @@ def add_playlist():
     _save_sources(sources)
     ver = health_registry.bump_iptv_version(f"Lista {name} atualizada (+{len(parsed)} canais)")
     # Auto-verify first batch of newly added list in background without blocking response
-    health_registry.start_background_cleanup(parsed[:150], probe_resolution=False)
+    # Verify the whole newly imported list, not just its first page. The
+    # cleanup worker groups channels by host, so a dead provider is rejected
+    # in seconds instead of waiting for thousands of individual timeouts.
+    health_registry.start_background_cleanup(parsed, probe_resolution=False, queue_if_busy=True)
     return jsonify({
         "ok": True,
         "url": norm_url,
@@ -781,10 +800,10 @@ def cleanup_channels():
         return jsonify({"ok": True, **health_registry.get_summary()}), 200
 
     all_channels, _ = _collect_all_channels()
-    target_list = all_channels[:400]
     started = health_registry.start_background_cleanup(
-        target_list,
+        all_channels,
         probe_resolution=(mode == "scan_res"),
+        queue_if_busy=True,
     )
     return jsonify({
         "ok": True,

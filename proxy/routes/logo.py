@@ -5,6 +5,7 @@ import urllib.request
 from flask import Blueprint, Response, request
 
 from core.config import LOGOS_CACHE_DIR
+from core.sanitize import clean_http_url, safe_urlopen
 
 logo_bp = Blueprint('logo', __name__)
 _TMDB_SIZE_RE = re.compile(r'^(https?://image\.tmdb\.org/t/p/)(w600_and_h900_bestv2|w780|w500|original)(/)', re.I)
@@ -19,8 +20,11 @@ def proxy_logo():
     try:
         url = base64.b64decode(b64_url).decode('utf-8')
         url = _TMDB_SIZE_RE.sub(r'\1w185\3', url)
+        url = clean_http_url(url, 1200)
+        if not url:
+            raise ValueError("unsafe logo url")
     except Exception:
-        return "Invalid Base64", 400
+        return "Invalid URL", 400
 
     cache_key = hashlib.sha256(url.encode('utf-8')).hexdigest()
     img_path = LOGOS_CACHE_DIR / f"{cache_key}.img"
@@ -44,7 +48,7 @@ def proxy_logo():
     # Fetch from remote source with strict limits
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=2.5) as response:
+        with safe_urlopen(req, timeout=2.5) as response:
             # Guard against huge downloads (max 2 MB for a logo)
             content_length = response.headers.get('Content-Length')
             if content_length and int(content_length) > 2 * 1024 * 1024:

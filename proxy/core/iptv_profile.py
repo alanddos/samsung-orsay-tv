@@ -1,6 +1,7 @@
 """IPTV Watch Duration Profile for Favorites by Playback Time."""
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -8,9 +9,20 @@ from typing import Any, Dict, List
 
 from core.channel_health import channel_id_for_url, health_registry
 from core.config import CACHE_DIR
+from core.sanitize import clean_http_url, clean_text, clean_url as sanitize_url
 
 MAX_IPTV_PROFILE_CHANNELS = 300
 MIN_WATCH_SESSION_SEC = 8.0
+
+_INTERNAL_LOGO_RE = re.compile(r"^/logo\?b64=[A-Za-z0-9+/=%]+$")
+
+
+def _clean_logo(raw: object) -> str:
+    """Keep our own validated logo proxy path or a public http(s) image URL."""
+    txt = str(raw or "").strip()
+    if txt and _INTERNAL_LOGO_RE.match(txt):
+        return txt
+    return clean_http_url(txt, 1200)
 
 _lock = threading.RLock()
 
@@ -104,8 +116,9 @@ def record_iptv_watch(
     rec_name = (rec.get("name") or "") if isinstance(rec, dict) else ""
     rec_group = (rec.get("group") or "") if isinstance(rec, dict) else ""
 
-    resolved_name = (name or rec_name or "").strip()
-    resolved_group = (group or rec_group or "").strip()
+    resolved_name = clean_text(name or rec_name, 120)
+    resolved_group = clean_text(group or rec_group, 60)
+    clean_logo = _clean_logo(logo)
     now_ts = int(time.time())
 
     with _lock:
@@ -117,7 +130,7 @@ def record_iptv_watch(
                 "cid": cid,
                 "name": resolved_name,
                 "group": resolved_group,
-                "logo": (logo or "").strip(),
+                "logo": clean_logo,
                 "url": clean_url,
                 "watch_sec": 0.0,
                 "sessions": 0,
@@ -131,8 +144,8 @@ def record_iptv_watch(
             cur["name"] = resolved_name
         if resolved_group:
             cur["group"] = resolved_group
-        if logo:
-            cur["logo"] = logo.strip()
+        if clean_logo:
+            cur["logo"] = clean_logo
 
         cur["watch_sec"] = round(float(cur.get("watch_sec") or 0.0) + delta, 1)
         if new_session:
@@ -229,10 +242,10 @@ def get_favorites_summary(limit: int = 30) -> List[Dict[str, Any]]:
                 continue
             items.append({
                 "cid": cid,
-                "name": entry.get("name") or f"Canal {cid[:6]}",
-                "group": entry.get("group") or "IPTV",
-                "logo": entry.get("logo") or "",
-                "url": entry.get("url") or "",
+                "name": clean_text(entry.get("name"), 120, f"Canal {cid[:6]}"),
+                "group": clean_text(entry.get("group"), 60, "IPTV"),
+                "logo": _clean_logo(entry.get("logo")),
+                "url": sanitize_url(entry.get("url")),
                 "watch_sec": wsec,
                 "watch_label": fmt_watch_time(wsec),
                 "sessions": int(entry.get("sessions") or 0),
@@ -264,15 +277,16 @@ def add_favorite_channel(
     logo: str = "",
 ) -> Dict[str, Any] | None:
     """Pin or add an IPTV channel directly to Favorites (survives across Home/App/Tray)."""
-    clean_url = (url or "").strip()
-    key = (cid or "").strip() or (channel_id_for_url(clean_url) if clean_url else "")
+    clean_url_value = sanitize_url(url)
+    key = (cid or "").strip() or (channel_id_for_url(clean_url_value) if clean_url_value else "")
     if not key:
         return None
-    rec = health_registry.get_record(clean_url) if clean_url else None
+    rec = health_registry.get_record(clean_url_value) if clean_url_value else None
     rec_name = (rec.get("name") or "") if isinstance(rec, dict) else ""
     rec_group = (rec.get("group") or "") if isinstance(rec, dict) else ""
-    resolved_name = (name or rec_name or "").strip()
-    resolved_group = (group or rec_group or "IPTV").strip()
+    resolved_name = clean_text(name or rec_name, 120)
+    resolved_group = clean_text(group or rec_group, 60, "IPTV")
+    clean_logo = _clean_logo(logo)
     now_ts = int(time.time())
     with _lock:
         data = _load_profile_locked()
@@ -283,22 +297,22 @@ def add_favorite_channel(
                 "cid": key,
                 "name": resolved_name,
                 "group": resolved_group,
-                "logo": (logo or "").strip(),
-                "url": clean_url,
+                "logo": clean_logo,
+                "url": clean_url_value,
                 "watch_sec": 60.0,
                 "sessions": 1,
                 "last_watched": now_ts,
             }
             channels[key] = cur
         cur["cid"] = key
-        if clean_url:
-            cur["url"] = clean_url
+        if clean_url_value:
+            cur["url"] = clean_url_value
         if resolved_name:
             cur["name"] = resolved_name
         if resolved_group:
             cur["group"] = resolved_group
-        if logo:
-            cur["logo"] = logo.strip()
+        if clean_logo:
+            cur["logo"] = clean_logo
         cur["manual_fav"] = True
         cur["watch_sec"] = max(float(cur.get("watch_sec") or 0.0), 60.0)
         cur["last_watched"] = now_ts

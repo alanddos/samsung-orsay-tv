@@ -16,6 +16,7 @@ import urllib.request
 import zlib
 
 from core.config import CACHE_DIR
+from core.sanitize import clean_epg_title, clean_text, is_safe_remote_url, safe_urlopen
 
 EPG_TTL_SEC = 4 * 3600  # 4 hours
 WINDOW_PAST_SEC = 600   # keep programs active within last 10m
@@ -36,7 +37,12 @@ _DISPLAY_NAME_RE = re.compile(r"<display-name\b[^>]*>(.*?)</display-name>", re.I
 _TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.I | re.S)
 _DESC_RE = re.compile(r"<desc\b[^>]*>(.*?)</desc>", re.I | re.S)
 _XMLTV_DT_RE = re.compile(r"^(\d{14})(?:\s*([+-]\d{4}))?$")
-_NO_PROG_RE = re.compile(r"(no\s*program|sem\s*program|sem\s*informa|^--+\s*\[)", re.I)
+_NO_PROG_RE = re.compile(
+    r"(no\s*program|sem\s*program|sem\s*informa|^--+\s*\[|"
+    r"does not exist|no longer available|video unavailable|"
+    r"not a bot|sign in to confirm|access denied|forbidden|unauthorized)",
+    re.I,
+)
 _NAME_CLEAN_RE = re.compile(
     r"\b(?:fhd|uhd|4k|hd|sd|h\.?265|hevc|br|pt|l|alt|backup|bk|vip|h264)\b|[\[\]\(\)|•\-_:]+",
     re.I,
@@ -114,8 +120,8 @@ def _strip_xml_text(raw: str) -> str:
 def _format_slot(slot: List[Any], now_ts: float, is_now: bool = False) -> Dict[str, Any]:
     start_ts = int(slot[0])
     stop_ts = int(slot[1])
-    title = str(slot[2] or "").strip()
-    desc = str(slot[3] or "").strip() if len(slot) > 3 else ""
+    title = clean_epg_title(slot[2], 90)
+    desc = clean_text(slot[3], 180) if len(slot) > 3 else ""
     start_hm = time.strftime("%H:%M", time.localtime(start_ts))
     stop_hm = time.strftime("%H:%M", time.localtime(stop_ts))
     pct = 0
@@ -152,7 +158,7 @@ def _discover_xtream_endpoints() -> List[Tuple[str, str, str]]:
                     qs = urllib.parse.parse_qs(sp.query)
                     user = (qs.get("username") or [""])[0]
                     pwd = (qs.get("password") or [""])[0]
-                    if sp.scheme and sp.netloc and user and pwd:
+                    if sp.scheme and sp.netloc and user and pwd and is_safe_remote_url(u):
                         endpoints[(f"{sp.scheme}://{sp.netloc}", user, pwd)] = None
         except Exception:
             pass
@@ -170,6 +176,8 @@ def _discover_xtream_endpoints() -> List[Tuple[str, str, str]]:
             txt = m3u.read_text(encoding="utf-8", errors="ignore")
             for m in _XTREAM_STREAM_RE.finditer(txt):
                 host, user, pwd, _ = m.groups()
+                if not is_safe_remote_url(host.rstrip("/")):
+                    continue
                 endpoints[(host.rstrip("/"), user, pwd)] = None
                 if len(endpoints) >= 4:
                     break
@@ -210,7 +218,7 @@ def _parse_xmltv_stream(
     t_start = time.monotonic()
     decomp = None
 
-    with urllib.request.urlopen(req, timeout=15, context=_SSL_CTX) as resp:
+    with safe_urlopen(req, timeout=15, context=_SSL_CTX) as resp:
         cenc = (resp.headers.get("Content-Encoding") or "").lower()
         if "gzip" in cenc or "deflate" in cenc:
             decomp = zlib.decompressobj(16 + zlib.MAX_WBITS if "gzip" in cenc else zlib.MAX_WBITS)
@@ -261,11 +269,11 @@ def _parse_xmltv_stream(
                 mt = _TITLE_RE.search(body)
                 if not mt:
                     continue
-                title = _strip_xml_text(mt.group(1))
+                title = clean_epg_title(_strip_xml_text(mt.group(1)), 90)
                 if not title or _NO_PROG_RE.search(title):
                     continue
                 md = _DESC_RE.search(body)
-                desc = _strip_xml_text(md.group(1))[:160] if md else ""
+                desc = clean_text(_strip_xml_text(md.group(1)), 160) if md else ""
                 arr = channels_out.setdefault(cid, [])
                 if len(arr) < MAX_SLOTS_PER_CHANNEL:
                     arr.append([start_ts, stop_ts or (start_ts + 3600), title, desc])
@@ -537,11 +545,15 @@ def lookup_now_next(tvg_id: str = "", name: str = "", now_ts: Optional[float] = 
             st = int(slot[0])
             en = int(slot[1])
             if st <= now < en:
-                now_slot = _format_slot(slot, now, is_now=True)
+                fmt = _format_slot(slot, now, is_now=True)
+                if fmt.get("title"):
+                    now_slot = fmt
             elif st >= now and next_slot is None:
-                next_slot = _format_slot(slot, now, is_now=False)
-                if now_slot is not None:
-                    break
+                fmt = _format_slot(slot, now, is_now=False)
+                if fmt.get("title"):
+                    next_slot = fmt
+                    if now_slot is not None:
+                        break
         return {"now": now_slot, "next": next_slot}
 
 
@@ -558,6 +570,8 @@ def lookup_schedule(tvg_id: str = "", name: str = "", now_ts: Optional[float] = 
             if en <= now:
                 continue
             item = _format_slot(slot, now, is_now=(st <= now < en))
+            if not item.get("title"):
+                continue
             item["is_now"] = bool(st <= now < en)
             out.append(item)
             if len(out) >= limit:
@@ -588,7 +602,7 @@ def _fetch_short_epg_slots(host: str, user: str, pwd: str, sid: str, now_ts: flo
     req = urllib.request.Request(api_url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
     slots: List[List[Any]] = []
     try:
-        with urllib.request.urlopen(req, timeout=5.5, context=_SSL_CTX) as resp:
+        with safe_urlopen(req, timeout=5.5, context=_SSL_CTX) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
         listings = payload.get("epg_listings") or []
         for item in listings:
@@ -601,11 +615,11 @@ def _fetch_short_epg_slots(host: str, user: str, pwd: str, sid: str, now_ts: flo
                 continue
             if st <= 0 or en <= st or en < now_ts - 120:
                 continue
-            title = _decode_xtream_text(str(item.get("title") or ""))
+            title = clean_epg_title(_decode_xtream_text(str(item.get("title") or "")), 90)
             if not title or _NO_PROG_RE.search(title):
                 continue
-            desc = _decode_xtream_text(str(item.get("description") or ""))
-            slots.append([st, en, title, desc[:160]])
+            desc = clean_text(_decode_xtream_text(str(item.get("description") or "")), 160)
+            slots.append([st, en, title, desc])
         slots.sort(key=lambda s: int(s[0]))
     except Exception:
         return []

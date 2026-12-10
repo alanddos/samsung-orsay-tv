@@ -14,6 +14,7 @@ from flask import Blueprint, Response, request
 
 from core.channel_health import health_registry, stream_tracker
 from core.iptv_profile import MIN_WATCH_SESSION_SEC, record_iptv_watch
+from core.sanitize import is_safe_remote_url, safe_urlopen
 from core.process import (
     get_ffmpeg_binary,
     kill_process,
@@ -284,8 +285,11 @@ class StreamRelay:
                     if seg_key in seen_set:
                         continue
                     try:
-                        req = urllib.request.Request(seg_url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
-                        with urllib.request.urlopen(req, timeout=8.0, context=_SSL_CTX) as sresp:
+                        safe_seg = is_safe_remote_url(seg_url)
+                        if not safe_seg:
+                            continue
+                        req = urllib.request.Request(safe_seg, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
+                        with safe_urlopen(req, timeout=8.0, context=_SSL_CTX) as sresp:
                             if sresp.status != 200:
                                 continue
                             got_data = False
@@ -632,6 +636,12 @@ def stream():
         url = base64.b64decode(b64_url).decode('utf-8')
     except Exception:
         return "Invalid Base64", 400
+
+    # A playlist must never be able to make the relay read the TV, the LAN or
+    # the proxy's own control endpoints. Only public playable URLs are allowed.
+    url = is_safe_remote_url(url, schemes=("http", "https", "rtsp"))
+    if not url:
+        return "Unsafe stream URL", 403
 
     fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
     preview = (request.args.get('preview') == '1')

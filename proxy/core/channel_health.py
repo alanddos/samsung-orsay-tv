@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import ssl
 import subprocess
 import threading
@@ -12,6 +13,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from core.sanitize import is_safe_remote_url, safe_urlopen
 
 CACHE_ROOT = Path(os.environ.get("CACHE_DIR", "/app/cache"))
 HEALTH_FILE = CACHE_ROOT / "channel_health.json"
@@ -287,6 +290,9 @@ class ChannelHealthRegistry:
         self._event_cond = threading.Condition(self._lock)
         self._scheduler_started = False
         self._records: Dict[str, Dict[str, Any]] = {}
+        self._queued_cleanup: Optional[Tuple[List[Dict[str, str]], bool]] = None
+        self._last_save = 0.0
+        self._dirty = False
         self.iptv_version: int = 1
         self.iptv_event: str = ""
         self.cleanup_state: Dict[str, Any] = {
@@ -298,6 +304,17 @@ class ChannelHealthRegistry:
             "last_summary": "",
         }
         self._load()
+        # Debounced persistence: playback events can arrive every few seconds,
+        # and rewriting a 10k-record JSON file on each one would hurt the TV
+        # proxy. Cleanup/reset still force an immediate write.
+        threading.Thread(target=self._flush_loop, daemon=True).start()
+
+    def _flush_loop(self) -> None:
+        while True:
+            time.sleep(15)
+            with self._lock:
+                if self._dirty:
+                    self._save_locked()
 
     def _load(self) -> None:
         try:
@@ -316,8 +333,16 @@ class ChannelHealthRegistry:
                 json.dumps(self._records, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
+            self._last_save = time.time()
+            self._dirty = False
         except Exception:
             pass
+
+    def _mark_dirty_locked(self) -> None:
+        """Persist at most once every 10s; the flusher catches the rest."""
+        self._dirty = True
+        if (time.time() - self._last_save) >= 10.0:
+            self._save_locked()
 
     def bump_iptv_version(self, reason: str = "") -> int:
         with self._lock:
@@ -445,7 +470,7 @@ class ChannelHealthRegistry:
 
             rec["updated_at"] = now
             self._records[cid] = rec
-            self._save_locked()
+            self._mark_dirty_locked()
             if changed_visible or notify:
                 self._event_cond.notify_all()
             return dict(rec)
@@ -479,11 +504,25 @@ class ChannelHealthRegistry:
                 "iptv_version": self.iptv_version,
             }
 
-    def start_background_cleanup(self, channels: List[Dict[str, str]], probe_resolution: bool = False) -> bool:
+    def start_background_cleanup(
+        self,
+        channels: List[Dict[str, str]],
+        probe_resolution: bool = False,
+        queue_if_busy: bool = False,
+    ) -> bool:
         """Launch non-blocking health/resolution check over channels list."""
         with self._lock:
             if self.cleanup_state["running"]:
-                return False
+                if not queue_if_busy:
+                    return False
+                # A full-catalog cleanup requested while the automatic pass is
+                # running must not be silently dropped. Keep it queued and run
+                # it as soon as the current pass ends.
+                self._queued_cleanup = (channels, probe_resolution)
+                self.cleanup_state["last_summary"] = (
+                    "Limpeza atual em andamento; limpeza completa na fila."
+                )
+                return True
             self.cleanup_state = {
                 "running": True,
                 "checked": 0,
@@ -507,6 +546,8 @@ class ChannelHealthRegistry:
             # Do not steal 1-connection IPTV slots while user is actively streaming on TV
             return ("skip", ch["name"], 0, 0)
         url = ch["url"]
+        if not is_safe_remote_url(url, schemes=("http", "https", "rtsp")):
+            return ("bad", ch["name"], 0, 0)
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -514,7 +555,7 @@ class ChannelHealthRegistry:
         with get_host_lock(url):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
-                with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+                with safe_urlopen(req, timeout=4, context=ctx) as resp:
                     if resp.status != 200:
                         return ("bad", ch["name"], 0, 0)
                     chunk = resp.read(1024)
@@ -547,72 +588,151 @@ class ChannelHealthRegistry:
     def _run_cleanup_worker(self, channels: List[Dict[str, str]], probe_resolution: bool) -> None:
         import concurrent.futures
 
-        removed = 0
-        unstable = 0
-        checked = 0
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                futures = {ex.submit(self._probe_one_channel, ch, probe_resolution): ch for ch in channels}
-                for fut in concurrent.futures.as_completed(futures):
-                    ch = futures[fut]
-                    url = ch["url"]
-                    try:
-                        status, name, ttfb_ms, height = fut.result()
-                    except Exception:
-                        status, name, ttfb_ms, height = ("bad", ch.get("name", ""), 0, 0)
+        def host_key(url: str) -> Tuple[str, int]:
+            try:
+                p = urllib.parse.urlsplit(url or "")
+                scheme = (p.scheme or "http").lower()
+                port = p.port or (443 if scheme == "https" else 554 if scheme == "rtsp" else 80)
+                return ((p.hostname or "").lower(), int(port))
+            except Exception:
+                return ("", 0)
 
-                    checked += 1
-                    if status == "skip":
-                        continue
-                    cid = channel_id_for_url(url)
+        def probe_host(host: str, port: int) -> bool:
+            if not host:
+                return False
+            try:
+                with socket.create_connection((host, port), timeout=3.0):
+                    return True
+            except Exception:
+                return False
+
+        def apply_probe(ch: Dict[str, str], status: str, ttfb_ms: int = 0, height: int = 0) -> None:
+            url = ch["url"]
+            name = ch.get("name", "")
+            cid = channel_id_for_url(url)
+            with self._lock:
+                rec = self._records.get(cid) or {
+                    "id": cid,
+                    "url": url,
+                    "name": name,
+                    "ok_plays": 0,
+                    "stalls": 0,
+                    "errors": 0,
+                    "avg_kbps": 0.0,
+                    "ttfb_ms": ttfb_ms,
+                    "height": 0,
+                }
+                rec["url"] = url
+                rec["name"] = name
+                if height > 0:
+                    rec["height"] = height
+                if ttfb_ms > 0:
+                    rec["ttfb_ms"] = ttfb_ms
+                # Allow fast healthy cleanup probes to recover unstable channels without errors
+                if status == "bad":
+                    rec["status"] = "bad"
+                    rec["errors"] = max(1, int(rec.get("errors", 0)))
+                    self.cleanup_state["removed"] += 1
+                elif rec.get("status") == "unstable" and status == "ok" and ttfb_ms <= 1500 and int(rec.get("errors", 0)) == 0:
+                    rec["status"] = "ok"
+                    rec["stalls"] = 0
+                elif rec.get("status") not in ("bad", "unstable"):
+                    rec["status"] = status
+                    if status == "unstable":
+                        self.cleanup_state["unstable"] += 1
+                rec["updated_at"] = int(time.time())
+                self._records[cid] = rec
+                self.cleanup_state["checked"] += 1
+
+        def scan_group(group: List[Dict[str, str]]) -> None:
+            """Probe one provider sequentially, so 1-connection panels are safe.
+
+            Different providers run in parallel. If a live provider returns a
+            long run of dead streams and not a single success, stop spending
+            hours on it and hide the remainder: that panel is effectively dead.
+            """
+            host_ok = 0
+            bad_streak = 0
+            for idx, ch in enumerate(group):
+                try:
+                    status, _name, ttfb_ms, height = self._probe_one_channel(ch, probe_resolution)
+                except Exception:
+                    status, ttfb_ms, height = ("bad", 0, 0)
+
+                if status == "skip":
                     with self._lock:
-                        rec = self._records.get(cid) or {
-                            "id": cid,
-                            "url": url,
-                            "name": name,
-                            "ok_plays": 0,
-                            "stalls": 0,
-                            "errors": 0,
-                            "avg_kbps": 0.0,
-                            "ttfb_ms": ttfb_ms,
-                            "height": 0,
-                        }
-                        rec["url"] = url
-                        rec["name"] = name
-                        if height > 0:
-                            rec["height"] = height
-                        if ttfb_ms > 0:
-                            rec["ttfb_ms"] = ttfb_ms
-                        # Allow fast healthy cleanup probes to recover unstable channels without errors
-                        if status == "bad":
-                            rec["status"] = "bad"
-                            rec["errors"] = max(1, int(rec.get("errors", 0)))
-                            removed += 1
-                        elif rec.get("status") == "unstable" and status == "ok" and ttfb_ms <= 1500 and int(rec.get("errors", 0)) == 0:
-                            rec["status"] = "ok"
-                            rec["stalls"] = 0
-                        elif rec.get("status") not in ("bad", "unstable"):
-                            rec["status"] = status
-                            if status == "unstable":
-                                unstable += 1
-                        rec["updated_at"] = int(time.time())
-                        self._records[cid] = rec
-                        self.cleanup_state["checked"] = checked
-                        self.cleanup_state["removed"] = removed
-                        self.cleanup_state["unstable"] = unstable
+                        self.cleanup_state["checked"] += 1
+                    continue
+
+                apply_probe(ch, status, ttfb_ms, height)
+                if status in ("ok", "unstable"):
+                    host_ok += 1
+                    bad_streak = 0
+                elif status == "bad":
+                    bad_streak += 1
+
+                if host_ok == 0 and bad_streak >= 80:
+                    for rest in group[idx + 1:]:
+                        apply_probe(rest, "bad")
+                    break
+
+        try:
+            # First reject dead providers as a whole. A single unreachable host
+            # can own thousands of channels, and probing each one sequentially
+            # is what made the old cleanup stop after ~400 entries.
+            groups: Dict[Tuple[str, int], List[Dict[str, str]]] = {}
+            for ch in channels:
+                groups.setdefault(host_key(ch.get("url") or ""), []).append(ch)
+
+            dead_hosts = set()
+            host_keys = [k for k in groups.keys() if k[0]]
+            if host_keys:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=12) as host_ex:
+                    host_futs = {host_ex.submit(probe_host, h, p): (h, p) for (h, p) in host_keys}
+                    for fut in concurrent.futures.as_completed(host_futs):
+                        key = host_futs[fut]
+                        try:
+                            if not fut.result():
+                                dead_hosts.add(key)
+                        except Exception:
+                            dead_hosts.add(key)
+
+            live_groups: List[List[Dict[str, str]]] = []
+            for key, group in groups.items():
+                if not key[0] or key in dead_hosts:
+                    for ch in group:
+                        apply_probe(ch, "bad")
+                else:
+                    live_groups.append(group)
+
+            if live_groups:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+                    list(ex.map(scan_group, live_groups))
 
             with self._lock:
                 self._save_locked()
-                summary = f"Limpeza concluida: {checked} testados, {removed} offline ocultados, {unstable} lentos."
+                state = self.cleanup_state
+                summary = (
+                    f"Limpeza concluida: {state['checked']} testados, "
+                    f"{state['removed']} offline ocultados, {state['unstable']} lentos."
+                )
                 self.cleanup_state["running"] = False
                 self.cleanup_state["last_summary"] = summary
                 self.iptv_version += 1
                 self.iptv_event = summary
                 self._event_cond.notify_all()
+                queued = self._queued_cleanup
+                self._queued_cleanup = None
+            if queued:
+                self.start_background_cleanup(queued[0], queued[1])
         except Exception as exc:
             with self._lock:
                 self.cleanup_state["running"] = False
                 self.cleanup_state["last_summary"] = f"Erro na limpeza: {exc}"
+                queued = self._queued_cleanup
+                self._queued_cleanup = None
+            if queued:
+                self.start_background_cleanup(queued[0], queued[1])
 
     def start_auto_scheduler(self, collect_channels_fn: Any) -> None:
         """Start periodic automatic background cleanup & quality verification."""

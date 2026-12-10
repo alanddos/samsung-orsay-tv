@@ -263,6 +263,7 @@ html, body {
     letter-spacing: -0.3px;
     white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
     max-width: 640px;
 }
 .mc-hero-sub {
@@ -273,6 +274,7 @@ html, body {
     height: 17px;
     overflow: hidden;
     white-space: nowrap;
+    text-overflow: ellipsis;
     max-width: 640px;
 }
 .mc-btn-primary {
@@ -388,6 +390,7 @@ html, body {
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
 }
 .mc-card-sub {
     margin-top: 1px;
@@ -396,6 +399,7 @@ html, body {
     line-height: 12px;
     white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
 }
 .mc-card-badge {
     position: absolute;
@@ -989,8 +993,9 @@ html, body {
     letter-spacing: -0.3px;
     white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
 }
-.mc-po-sub { margin-top: 3px; color: #CBD5E1; font-size: 12px; line-height: 16px; white-space: nowrap; overflow: hidden; max-width: 700px; }
+.mc-po-sub { margin-top: 3px; color: #CBD5E1; font-size: 12px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 700px; }
 .mc-po-status {
     float: right;
     height: 22px;
@@ -1192,6 +1197,7 @@ html, body {
     font-weight: 700;
     white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
 }
 .mc-epg-slot-desc {
     margin-top: 3px;

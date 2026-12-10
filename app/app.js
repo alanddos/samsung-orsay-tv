@@ -1855,7 +1855,7 @@ var Main = {
             this.relatedItems = [];
             this.activeCastItem = null;
             var badgeLbl = (it.source === "files" || String(it.streamUrl || "").indexOf("/local_stream") !== -1) ? "ARQUIVO" : "AO VIVO";
-            this.openPlayer(badgeLbl, it.nowProgram || it.title, it.streamUrl, it);
+            this.openPlayer(badgeLbl, it.title || "Canal", it.streamUrl, it);
         } else {
             var mediaType = (it.kind === "cast_music") ? "music" : "video";
             if (!skipHistoryPush && this.activeCastItem && this.activeCastItem.url && this.activeCastItem.url !== it.url) {
@@ -2359,10 +2359,6 @@ var Main = {
         if (this.castMode || !this.isLiveChannel()) {
             epgEl.innerHTML = "";
             return;
-        }
-        if (nowTitle) {
-            var tEl = document.getElementById("osdTitle");
-            if (tEl) tEl.innerHTML = this.esc(nowTitle);
         }
         var parts = [];
         if (nowTitle) {
