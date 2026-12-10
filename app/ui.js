@@ -574,7 +574,7 @@ var UI = {
         var self = this;
         row.loading = true;
         this.renderHomeRow(idx);
-        var url = PROXY_URL + "/api/iptv/channels?limit=40&_t=" + new Date().getTime();
+        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=40&_t=" + new Date().getTime();
         if (row.query) url += "&cat=" + encodeURIComponent(row.query);
         Main.xhrGet(url, function(st, txt) {
             row.loading = false;
@@ -703,7 +703,7 @@ var UI = {
         var self = this;
         if (this.home.hero || this._heroFetching) return;
         this._heroFetching = true;
-        Main.xhrGet(PROXY_URL + "/api/iptv/channels?limit=2&_t=" + new Date().getTime(), function(st, txt) {
+        Main.xhrGet(PROXY_URL + "/api/iptv/channels?compact=1&limit=2&_t=" + new Date().getTime(), function(st, txt) {
             self._heroFetching = false;
             if (st !== 200) return;
             try {
@@ -1462,7 +1462,7 @@ var UI = {
         var self = this;
         row.loading = true;
         this.renderAppRow(idx);
-        var url = PROXY_URL + "/api/iptv/channels?limit=3&_t=" + new Date().getTime();
+        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=3&_t=" + new Date().getTime();
         if (row.query) url += "&cat=" + encodeURIComponent(row.query);
         Main.xhrGet(url, function(st, txt) {
             row.loading = false;
@@ -1686,7 +1686,7 @@ var UI = {
         var offset = reset ? 0 : this.app.catOffset;
         this.app.catLoading = true;
         if (reset) { this.app.catItems = []; this.app.catOffset = 0; this.renderCategoryGrid(); }
-        var url = PROXY_URL + "/api/iptv/channels?limit=20&offset=" + offset + "&_t=" + new Date().getTime();
+        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=20&offset=" + offset + "&_t=" + new Date().getTime();
         if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
         Main.xhrGet(url, function(st, txt) {
             self.app.catLoading = false;
@@ -2346,7 +2346,7 @@ var UI = {
         this.renderSearchResults("Buscando...");
         var pending = 4;
         function done() { pending--; if (pending === 0 && seq === self.search.seq) { self.search.loaded = true; self.applySearchResults(); } }
-        Main.xhrGet(PROXY_URL + "/api/iptv/channels?limit=8&q=" + encodeURIComponent(q) + "&_t=" + new Date().getTime(), function(st, txt) {
+        Main.xhrGet(PROXY_URL + "/api/iptv/channels?compact=1&limit=8&q=" + encodeURIComponent(q) + "&_t=" + new Date().getTime(), function(st, txt) {
             if (seq !== self.search.seq) return;
             if (st === 200) {
                 try {

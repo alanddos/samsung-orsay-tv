@@ -1093,7 +1093,7 @@ var Main = {
         } else if (tabIdx === 1) {
             var catName = this.iptvCategories[this.iptvCatIdx] || "Todas";
             var qualName = this.iptvQualities[this.iptvQualIdx] || "Todas";
-            var filterUrl = PROXY_URL + "/api/iptv/channels?limit=300&q=" + encodeURIComponent(query || "");
+            var filterUrl = PROXY_URL + "/api/iptv/channels?compact=1&limit=300&q=" + encodeURIComponent(query || "");
             if (catName !== "Todas") filterUrl += "&cat=" + encodeURIComponent(catName);
             if (qualName !== "Todas") filterUrl += "&qual=" + encodeURIComponent(qualName);
             if (this.hideUnstable) filterUrl += "&hide_unstable=1";
@@ -2969,7 +2969,7 @@ var Main = {
 
         st.loading = true;
         if (offset === 0) this.trayLoading = true;
-        var reqUrl = PROXY_URL + "/api/iptv/channels?offset=" + offset + "&limit=20";
+        var reqUrl = PROXY_URL + "/api/iptv/channels?compact=1&offset=" + offset + "&limit=20";
         if (sec.kind === "iptv_fav") {
             reqUrl += "&cat=" + encodeURIComponent("Favoritos");
         } else if (sec.kind === "iptv_cat") {

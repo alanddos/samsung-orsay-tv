@@ -151,6 +151,8 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                 ON channels(host, port);
             CREATE INDEX IF NOT EXISTS idx_channels_name
                 ON channels(name);
+            CREATE INDEX IF NOT EXISTS idx_channels_priority_name
+                ON channels(active, priority, name);
 
             CREATE TABLE IF NOT EXISTS channel_health (
                 channel_id TEXT PRIMARY KEY,
@@ -478,6 +480,7 @@ def import_stream(
         )
         conn.commit()
 
+    invalidate_query_cache()
     return {
         "raw_count": raw_count,
         "imported": imported,
@@ -598,9 +601,24 @@ def _quality_clause(quality_filter: str) -> Tuple[Optional[str], List[Any]]:
     return "LOWER(c.quality)=?", [q]
 
 
+_FACETS_CACHE: Dict[Any, Tuple[float, Dict[str, Dict[str, int]]]] = {}
+_STATS_CACHE: Dict[str, Tuple[float, Dict[str, int]]] = {}
+_QUERY_CACHE_TTL = 20.0
+
+
+def invalidate_query_cache() -> None:
+    """Drop cached aggregates after catalog/health writes."""
+    _FACETS_CACHE.clear()
+    _STATS_CACHE.clear()
+
+
 def stats(path: Optional[Path] = None) -> Dict[str, int]:
+    key = str(path or db_path())
+    cached = _STATS_CACHE.get(key)
+    if cached and (time.time() - cached[0]) < _QUERY_CACHE_TTL:
+        return cached[1]
     if not db_exists(path):
-        return {
+        result = {
             "raw_total": 0,
             "hidden_bad": 0,
             "unstable": 0,
@@ -609,35 +627,38 @@ def stats(path: Optional[Path] = None) -> Dict[str, int]:
             "source_raw_total": 0,
             "source_imported_total": 0,
         }
-    with _connect(path) as conn:
-        total = conn.execute(
-            "SELECT COUNT(*) FROM channels WHERE active=1"
-        ).fetchone()
-        # Health rows are only a few thousand even in a 600k channel catalog,
-        # so aggregate them separately instead of joining every channel.
-        rows = conn.execute(
-            """
-            SELECT h.status, COUNT(*)
-            FROM channel_health h
-            JOIN channels c ON c.id=h.channel_id
-            WHERE c.active=1
-            GROUP BY h.status
-            """
-        ).fetchall()
-        by_status = {str(r[0] or "unknown"): int(r[1] or 0) for r in rows}
-        src = conn.execute(
-            "SELECT COALESCE(SUM(raw_count),0), COALESCE(SUM(imported_count),0), "
-            "COALESCE(SUM(duplicates_removed),0) FROM sources"
-        ).fetchone()
-    return {
-        "raw_total": int(total[0]) if total else 0,
-        "hidden_bad": by_status.get("bad", 0),
-        "unstable": by_status.get("unstable", 0),
-        "ok": by_status.get("ok", 0),
-        "duplicates_removed": int(src[2] or 0) if src else 0,
-        "source_raw_total": int(src[0] or 0) if src else 0,
-        "source_imported_total": int(src[1] or 0) if src else 0,
-    }
+    else:
+        with _connect(path) as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM channels WHERE active=1"
+            ).fetchone()
+            # Health rows are only a few thousand even in a 600k channel catalog,
+            # so aggregate them separately instead of joining every channel.
+            rows = conn.execute(
+                """
+                SELECT h.status, COUNT(*)
+                FROM channel_health h
+                JOIN channels c ON c.id=h.channel_id
+                WHERE c.active=1
+                GROUP BY h.status
+                """
+            ).fetchall()
+            by_status = {str(r[0] or "unknown"): int(r[1] or 0) for r in rows}
+            src = conn.execute(
+                "SELECT COALESCE(SUM(raw_count),0), COALESCE(SUM(imported_count),0), "
+                "COALESCE(SUM(duplicates_removed),0) FROM sources"
+            ).fetchone()
+        result = {
+            "raw_total": int(total[0]) if total else 0,
+            "hidden_bad": by_status.get("bad", 0),
+            "unstable": by_status.get("unstable", 0),
+            "ok": by_status.get("ok", 0),
+            "duplicates_removed": int(src[2] or 0) if src else 0,
+            "source_raw_total": int(src[0] or 0) if src else 0,
+            "source_imported_total": int(src[1] or 0) if src else 0,
+        }
+    _STATS_CACHE[key] = (time.time(), result)
+    return result
 
 
 def facets(
@@ -646,8 +667,14 @@ def facets(
     path: Optional[Path] = None,
 ) -> Dict[str, Dict[str, int]]:
     """Return category and quality counts for the visible catalog."""
+    key = (str(path or db_path()), bool(hide_bad), bool(hide_unstable))
+    cached = _FACETS_CACHE.get(key)
+    if cached and (time.time() - cached[0]) < _QUERY_CACHE_TTL:
+        return cached[1]
     if not db_exists(path):
-        return {"categories": {}, "qualities": {}}
+        result = {"categories": {}, "qualities": {}}
+        _FACETS_CACHE[key] = (time.time(), result)
+        return result
     with _connect(path) as conn:
         vis, params = _visibility_clauses(hide_bad, hide_unstable)
         where = " AND ".join(vis)
@@ -671,10 +698,12 @@ def facets(
             """,
             params,
         ).fetchall()
-    return {
+    result = {
         "categories": {str(r[0]): int(r[1]) for r in cats},
         "qualities": {str(r[0]): int(r[1]) for r in quals},
     }
+    _FACETS_CACHE[key] = (time.time(), result)
+    return result
 
 
 def _row_to_channel(row: sqlite3.Row) -> Dict[str, Any]:
@@ -737,6 +766,8 @@ def list_channels(
     limit: int = 300,
     offset: int = 0,
     path: Optional[Path] = None,
+    fast_order: bool = False,
+    skip_total: bool = False,
 ) -> Dict[str, Any]:
     """Return one page of channels plus the total count for the same filters."""
     cat = (category or "").strip()
@@ -782,22 +813,39 @@ def list_channels(
     if not db_exists(path):
         return {"channels": [], "total": 0, "offset": offset, "has_more": False}
 
-    clauses, params = _visibility_clauses(hide_bad, hide_unstable, allowed_health)
+    vis_clauses, vis_params = _visibility_clauses(hide_bad, hide_unstable, allowed_health)
+    clauses, params = list(vis_clauses), list(vis_params)
+    outer_clauses, outer_params = list(vis_clauses[1:]), list(vis_params)
+    # The compact count skips the health join: for a category rail the exact
+    # hidden-bad difference is irrelevant, but the index-only count is instant.
+    simple_clauses: List[str] = ["c.active=1"]
+    simple_params: List[Any] = []
     if cat and cat.lower() != "todas":
         clauses.append("c.group_name = ? COLLATE NOCASE")
         params.append(cat)
+        simple_clauses.append("c.group_name = ? COLLATE NOCASE")
+        simple_params.append(cat)
     qf, qparams = _quality_clause(quality)
     if qf:
         clauses.append(qf)
         params.extend(qparams)
+        if "h." in qf or "COALESCE" in qf:
+            outer_clauses.append(qf)
+            outer_params.extend(qparams)
+        else:
+            simple_clauses.append(qf)
+            simple_params.extend(qparams)
     qtext = (query or "").strip()
     if qtext:
         like = "%" + _like_escape(qtext.lower()) + "%"
-        clauses.append(
+        query_clause = (
             "(LOWER(c.name) LIKE ? ESCAPE '\\' OR LOWER(c.group_name) LIKE ? ESCAPE '\\' "
             "OR LOWER(c.quality) LIKE ? ESCAPE '\\')"
         )
+        clauses.append(query_clause)
         params.extend([like, like, like])
+        simple_clauses.append(query_clause)
+        simple_params.extend([like, like, like])
 
     where = " AND ".join(clauses)
     health_rank = (
@@ -805,25 +853,62 @@ def list_channels(
         "WHEN 'ok' THEN 0 WHEN 'unknown' THEN 1 "
         "WHEN 'unstable' THEN 2 ELSE 3 END"
     )
+    # Category rails only need a few cards; skipping the computed health rank
+    # lets SQLite use an index and return the first rows immediately.
+    order_by = (
+        "c.priority ASC, c.name COLLATE NOCASE ASC"
+        if fast_order
+        else f"c.priority ASC, {health_rank} ASC, c.name COLLATE NOCASE ASC"
+    )
     with _connect(path) as conn:
-        total_row = conn.execute(
-            f"""
-            SELECT COUNT(*) FROM channels c
-            LEFT JOIN channel_health h ON h.channel_id=c.id
-            WHERE {where}
-            """,
-            params,
-        ).fetchone()
+        if skip_total:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) FROM channels c WHERE {' AND '.join(simple_clauses)}",
+                simple_params,
+            ).fetchone()
+        else:
+            total_row = conn.execute(
+                f"""
+                SELECT COUNT(*) FROM channels c
+                LEFT JOIN channel_health h ON h.channel_id=c.id
+                WHERE {where}
+                """,
+                params,
+            ).fetchone()
         total = int(total_row[0]) if total_row else 0
-        rows = conn.execute(
-            f"""
-            {_SELECT_CHANNEL}
-            WHERE {where}
-            ORDER BY c.priority ASC, {health_rank} ASC, c.name COLLATE NOCASE ASC
-            LIMIT ? OFFSET ?
-            """,
-            params + [limit, offset],
-        ).fetchall()
+        if fast_order:
+            # Only touch a small candidate pool with the health join. The base
+            # query uses idx_channels_group/idx_channels_priority_name and
+            # stops immediately; the outer filter hides bad/unstable channels.
+            outer_where = " AND ".join(outer_clauses) if outer_clauses else "1=1"
+            base_sql = (
+                f"SELECT c.* FROM channels c WHERE {' AND '.join(simple_clauses)} "
+                f"ORDER BY {order_by} LIMIT ?"
+            )
+            page_sql = _SELECT_CHANNEL.replace(
+                "FROM channels c", f"FROM ({base_sql}) c", 1
+            )
+            page_sql += f" WHERE {outer_where} ORDER BY {order_by} LIMIT ? OFFSET ?"
+            pool = offset + limit + 400
+            rows: List[sqlite3.Row] = []
+            for _attempt in range(3):
+                rows = conn.execute(
+                    page_sql,
+                    simple_params + [pool] + outer_params + [limit, offset],
+                ).fetchall()
+                if len(rows) >= limit or pool >= 50000:
+                    break
+                pool *= 4
+        else:
+            rows = conn.execute(
+                f"""
+                {_SELECT_CHANNEL}
+                WHERE {where}
+                ORDER BY {order_by}
+                LIMIT ? OFFSET ?
+                """,
+                params + [limit, offset],
+            ).fetchall()
     return {
         "channels": [_row_to_channel(r) for r in rows],
         "total": total,
@@ -923,6 +1008,7 @@ def remove_source(url: str, path: Optional[Path] = None) -> int:
         removed = _delete_channels_where(conn, "source_key=?", [key])
         conn.execute("DELETE FROM sources WHERE source_key=?", (key,))
         conn.commit()
+    invalidate_query_cache()
     return removed
 
 
@@ -934,6 +1020,7 @@ def clear_remote_sources(path: Optional[Path] = None) -> int:
         removed = _delete_channels_where(conn, "source_key LIKE 'remote:%'", [])
         conn.execute("DELETE FROM sources WHERE source_key LIKE 'remote:%'")
         conn.commit()
+    invalidate_query_cache()
     return removed
 
 
@@ -1017,6 +1104,7 @@ def upsert_health_records(
             rows,
         )
         conn.commit()
+    invalidate_query_cache()
     return len(rows)
 
 
@@ -1065,6 +1153,7 @@ def insert_missing_health_records(
             )
             inserted += max(0, cur.rowcount)
         conn.commit()
+    invalidate_query_cache()
     return inserted
 
 
@@ -1074,6 +1163,7 @@ def clear_health(path: Optional[Path] = None) -> None:
     with _connect(path) as conn:
         conn.execute("DELETE FROM channel_health")
         conn.commit()
+    invalidate_query_cache()
 
 
 def health_summary(path: Optional[Path] = None) -> Dict[str, int]:
@@ -1213,6 +1303,7 @@ def mark_host_bad(host: str, port: int, path: Optional[Path] = None) -> int:
         )
         changed = conn.total_changes
         conn.commit()
+    invalidate_query_cache()
     return int(changed)
 
 

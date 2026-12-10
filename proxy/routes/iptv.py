@@ -6,6 +6,7 @@ import os
 import re
 import ssl
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -391,6 +392,9 @@ def _catalog_list_channels():
     except (TypeError, ValueError):
         offset = 0
 
+    compact = request.args.get("compact") == "1"
+    fast_path = compact or limit <= 10
+
     page = catalog_db.list_channels(
         category=category_filter,
         quality=quality_filter,
@@ -401,6 +405,8 @@ def _catalog_list_channels():
         favorite_cids=favorite_cids,
         limit=limit,
         offset=offset,
+        fast_order=fast_path,
+        skip_total=fast_path,
     )
 
     is_fav_filter = category_filter.lower() == "favoritos"
@@ -410,6 +416,16 @@ def _catalog_list_channels():
         ch["watchSec"] = w_sec
         ch["watchLabel"] = fmt_watch_time(w_sec) if w_sec > 0 else ""
         _attach_epg_fields(ch)
+
+    if compact:
+        # Lightweight path for category rails/pagination: skip facets, stats,
+        # source lists and category scoring entirely.
+        return jsonify({
+            "channels": page["channels"],
+            "total": page["total"],
+            "offset": page["offset"],
+            "has_more": page["has_more"],
+        }), 200
 
     facets = catalog_db.facets(hide_bad=hide_bad, hide_unstable=hide_unstable)
     cat_counts: Dict[str, int] = dict(facets.get("categories") or {})
@@ -501,9 +517,16 @@ def _catalog_list_channels():
             for s in db_sources if s.get("url")
         ]
 
+    response_total = page["total"]
+    if not query and quality_filter in ("", "todas"):
+        if category_filter and category_filter in cat_counts:
+            response_total = int(cat_counts[category_filter])
+        elif not category_filter or category_filter.lower() == "todas":
+            response_total = sum(int(v) for v in cat_counts.values())
+
     return jsonify({
         "channels": page["channels"],
-        "total": page["total"],
+        "total": response_total,
         "offset": page["offset"],
         "has_more": page["has_more"],
         "favorites_count": fav_count,
@@ -1127,3 +1150,19 @@ def iptv_git_sync():
 
 health_registry.start_auto_scheduler(_collect_all_channels)
 start_sync_scheduler()
+
+
+def _warm_catalog_cache() -> None:
+    """Precompute category facets so the TV's first request is not slow."""
+    for _ in range(24):
+        if _catalog_enabled():
+            try:
+                catalog_db.facets()
+                catalog_db.stats()
+            except Exception:
+                pass
+            return
+        time.sleep(5)
+
+
+threading.Thread(target=_warm_catalog_cache, daemon=True).start()
