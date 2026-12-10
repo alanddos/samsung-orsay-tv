@@ -1,3 +1,4 @@
+@charset "utf-8";
 /* MeuTV — Stitch redesign (Samsung Orsay 960x540, WebKit 537 friendly) */
 
 @font-face {
@@ -1471,18 +1472,24 @@ html, body {
 .vol-toast {
     position: absolute;
     left: 50%;
+    right: auto;
+    top: auto;
     bottom: 26px;
     -webkit-transform: translateX(-50%);
     transform: translateX(-50%);
     z-index: 9999;
     width: auto;
-    min-width: 170px;
-    max-width: 360px;
+    min-width: 150px;
+    max-width: 400px;
     height: auto;
-    line-height: 22px;
-    padding: 9px 16px;
+    line-height: 18px;
+    padding: 8px 16px;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     text-align: center;
+    color: #FFFFFF;
+    font-weight: 600;
     background-color: #11151E;
     border: 1px solid #3B82F6;
     border-radius: 12px;

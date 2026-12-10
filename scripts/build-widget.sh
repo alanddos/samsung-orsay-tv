@@ -78,8 +78,8 @@ css = minify.minify_css(
 index_path = stage / "index.html"
 html = index_path.read_text(encoding="utf-8")
 html = re.sub(
-    r'<script type="text/javascript" src="app\.js"></script>\s*<script type="text/javascript" src="ui\.js"></script>',
-    '<script type="text/javascript" src="bundle.min.js"></script>',
+    r'<script type="text/javascript"[^>]*src="app\.js"[^>]*></script>\s*<script type="text/javascript"[^>]*src="ui\.js"[^>]*></script>',
+    '<script type="text/javascript" charset="utf-8" src="bundle.min.js"></script>',
     html,
 )
 html = re.sub(

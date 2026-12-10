@@ -135,6 +135,10 @@ def minify_css(src: str) -> str:
 
     # Collapse whitespace, then tighten punctuation outside strings.
     text = "".join(out)
+    # CSS requires @charset to be the very first rule; when concatenating
+    # style.css + meutv.css keep exactly one at the top.
+    text = re.sub(r'@charset\s+"[^"]*";\s*', '', text)
+    text = '@charset "utf-8"; ' + text.lstrip()
     text = re.sub(r"\s+", " ", text)
     result = []
     quote = ""
