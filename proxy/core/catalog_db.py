@@ -729,6 +729,7 @@ def _row_to_channel(row: sqlite3.Row) -> Dict[str, Any]:
         quality, height = parse_quality_from_name(name, probed_h)
     return {
         "id": row["id"],
+        "kind": row["kind"] or "live",
         "name": name,
         "group": group,
         "rawGroup": row["raw_group"] or group,

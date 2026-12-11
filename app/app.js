@@ -190,6 +190,8 @@ var Main = {
     castDuration: 0,
     pendingSeekTarget: null,
     seekDebounceTimer: null,
+    pendingDirectSeek: null,
+    directSeekTimer: null,
     castHasNext: false,
     castQueueCount: 0,
     castQueueIndex: -1,
@@ -584,6 +586,11 @@ var Main = {
     },
 
     buildPreferredCandidates: function() {
+        if (PREVIEW_PROXY) {
+            // Explicit ?proxy= in the browser preview must never fall back to
+            // a saved/production server from localStorage or subnet scan.
+            return [PREVIEW_PROXY];
+        }
         var saved = readPrefKey("meutv_proxy_url");
         var savedDefault = readPrefKey("meutv_default_proxy");
         var list = [];
@@ -732,6 +739,14 @@ var Main = {
                 self.isDiscovering = false;
                 self.applyProxyUrl(winnerUrl, true);
                 if (cb) cb(true, winnerUrl);
+                return;
+            }
+
+            if (PREVIEW_PROXY) {
+                self.isDiscovering = false;
+                self.proxyOnline = false;
+                self.setProxyBadge(false, "Proxy Offline");
+                if (cb) cb(false, "");
                 return;
             }
 
@@ -1186,6 +1201,7 @@ var Main = {
             mapped.push({
                 kind: "direct_ts",
                 source: "iptv",
+                isVod: ch.kind === "vod" || /filme|movie|vod|série|serie/i.test(cleanGroup),
                 id: ch.id || "",
                 url: ch.url || "",
                 tvgId: ch.tvgId || "",
@@ -1586,10 +1602,12 @@ var Main = {
                 this.items = kept;
                 this.cardIdx = nextIdx;
                 this.currentPage = -1;
-                this.renderGridPage();
-                return;
             }
-            this.reloadCurrentTab();
+        }
+        this.reloadCurrentTab();
+        if (typeof UI !== "undefined") {
+            if (UI.app && UI.app.catItems) UI.app.catItems = [];
+            UI.refreshFocus();
         }
     },
 
@@ -1929,6 +1947,12 @@ var Main = {
         if (this.castMode || !this.currentChannelMeta) return;
         if (this.offlinePromptOpen) return;
         this.offlinePromptOpen = true;
+        this.isPlaying = false;
+        this.streamEnded = true;
+        if (this.osdTimer) {
+            clearTimeout(this.osdTimer);
+            this.osdTimer = null;
+        }
         if (this.liveRetryTimer) {
             clearTimeout(this.liveRetryTimer);
             this.liveRetryTimer = null;
@@ -2048,6 +2072,7 @@ var Main = {
 
     isLiveChannel: function() {
         if (this.castMode || !this.currentChannelMeta) return false;
+        if (this.currentChannelMeta.isVod) return false;
         if (this.currentChannelMeta.source === "files") return false;
         if (String(this.currentStreamUrl || "").indexOf("/local_stream") !== -1) return false;
         return true;
@@ -2340,6 +2365,8 @@ var Main = {
             var pct0 = (meta && this.isLiveChannel() && typeof meta.epgProgress === "number" && meta.epgProgress > 0) ? Math.min(100, meta.epgProgress) : 0;
             pEl.style.width = pct0 + "%";
         }
+        var tEl0 = document.getElementById("osdTime");
+        if (tEl0 && this.isLiveChannel()) tEl0.innerHTML = "";
         var liveR = document.getElementById("osdLiveRight");
         if (liveR) {
             liveR.innerHTML = this.isLiveChannel() ? this.esc((meta && meta.nowTimeRange) ? meta.nowTimeRange : "AO VIVO") : (this.castMode ? "YOUTUBE" : "ARQUIVO");
@@ -2369,8 +2396,10 @@ var Main = {
         }
         epgEl.innerHTML = parts.length ? this.esc(parts.join("  •  ")) : (emptyFallback ? this.esc(emptyFallback) : "");
         var pEl = document.getElementById("osdProgress");
-        if (pEl && typeof progressPct === "number" && progressPct >= 0) {
-            pEl.style.width = Math.min(100, Math.max(0, progressPct)) + "%";
+        if (pEl) {
+            var pct = (typeof progressPct === "number" && isFinite(progressPct) && progressPct >= 0)
+                ? Math.min(100, progressPct) : 0;
+            pEl.style.width = pct + "%";
         }
         var liveR = document.getElementById("osdLiveRight");
         if (liveR) {
@@ -2462,6 +2491,11 @@ var Main = {
             clearTimeout(this.liveRetryTimer);
             this.liveRetryTimer = null;
         }
+        if (this.directSeekTimer) {
+            clearTimeout(this.directSeekTimer);
+            this.directSeekTimer = null;
+        }
+        this.pendingDirectSeek = null;
         if (!keepRetries) {
             this.liveRetryCount = 0;
         }
@@ -2679,12 +2713,41 @@ var Main = {
             }, 450);
             return;
         }
-        try {
-            var nextT = (this.videoEl.currentTime || 0) + deltaSec;
-            if (nextT < 0) nextT = 0;
-            this.videoEl.currentTime = nextT;
-        } catch (e) {}
+        var nextT = (this.videoEl.currentTime || 0) + deltaSec;
+        if (nextT < 0) nextT = 0;
+        var seekable = this.videoEl.seekable;
+        if (seekable && seekable.length > 0) {
+            try {
+                var lo = seekable.start(0);
+                var hi = seekable.end(seekable.length - 1);
+                if (isFinite(lo) && isFinite(hi) && hi > lo) {
+                    this.videoEl.currentTime = Math.min(hi, Math.max(lo, nextT));
+                    this.showOsd();
+                    return;
+                }
+            } catch (e) {}
+        }
+        // MPEG-TS/HLS VOD is usually not seekable through currentTime. Reopen
+        // the relay at the requested offset (debounced so repeated taps work).
+        this.pendingDirectSeek = Math.round(nextT);
+        var dirLbl = (deltaSec >= 0 ? ("AVANCAR +" + deltaSec + "s") : ("VOLTAR " + deltaSec + "s"));
+        var stEl = document.getElementById("osdState");
+        if (stEl) stEl.innerHTML = dirLbl + " (" + this.fmtTime(this.pendingDirectSeek) + ")";
+        var tEl = document.getElementById("osdTime");
+        if (tEl) tEl.innerHTML = this.fmtTime(this.pendingDirectSeek);
         this.showOsd();
+        if (this.directSeekTimer) clearTimeout(this.directSeekTimer);
+        var self = this;
+        this.directSeekTimer = setTimeout(function() {
+            self.directSeekTimer = null;
+            var target = self.pendingDirectSeek;
+            self.pendingDirectSeek = null;
+            if (target === null || !self.currentStreamUrl) return;
+            var u = self.currentStreamUrl;
+            u = u.replace(/([?&])start=\d+/, "").replace(/[?&]$/, "");
+            u += (u.indexOf("?") === -1 ? "?" : "&") + "start=" + target;
+            self.openPlayer(self.currentStreamBadge, self.currentStreamTitle, u, self.currentChannelMeta, false);
+        }, 450);
     },
 
     showOsd: function() {
@@ -3526,16 +3589,19 @@ var Main = {
             var cur = (self.castMode ? (self.castSeekOffset || 0) : 0) + rawCur;
             var rawDur = self.videoEl.duration || 0;
             var dur = (self.castMode && self.castDuration > 0) ? self.castDuration : rawDur;
-            if (rawCur > 0.2) {
+            if (rawCur > 0.2 && !self.offlinePromptOpen) {
                 self.hasStartedPlaying = true;
                 self.hideLoadingPanel();
             }
-            if (rawCur >= 15 && self.stallCount === 0 && !self.reportedOk && self.currentChannelMeta) {
+            if (rawCur >= 15 && self.stallCount === 0 && !self.reportedOk && self.currentChannelMeta && !self.offlinePromptOpen) {
                 self.reportedOk = true;
                 self.liveRetryCount = 0;
                 var kbps = (self.lastProxyStats && self.lastProxyStats.kbps) ? self.lastProxyStats.kbps : 0;
                 self.sendChannelFeedback("ok", kbps);
             }
+            // Live TS/HLS currentTime/duration can be negative or Infinity.
+            // The EPG bar (renderOsdEpg) owns the live progress indicator.
+            if (self.isLiveChannel()) return;
             var tEl = document.getElementById("osdTime");
             var pEl = document.getElementById("osdProgress");
             if (tEl) tEl.innerHTML = self.fmtTime(cur) + " / " + (dur > 0 && isFinite(dur) ? self.fmtTime(dur) : "--:--");
@@ -4027,7 +4093,7 @@ var Main = {
                         this.showEpgOverlay();
                     }
                 } else {
-                    this.seekBy(-30);
+                    this.seekBy(-10);
                 }
                 return false;
             }
@@ -4041,7 +4107,7 @@ var Main = {
                         this.showEpgOverlay();
                     }
                 } else {
-                    this.seekBy(30);
+                    this.seekBy(10);
                 }
                 return false;
             }

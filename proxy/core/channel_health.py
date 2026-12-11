@@ -66,6 +66,16 @@ _HOST_LOCKS_GUARD = threading.Lock()
 _HOST_LOCKS: Dict[str, threading.Lock] = {}
 
 
+def viewers_active() -> bool:
+    """True when a real viewer is streaming (previews never count)."""
+    try:
+        from routes.stream import active_viewer_count  # local import avoids cycles
+
+        return int(active_viewer_count() or 0) > 0
+    except Exception:
+        return False
+
+
 def get_host_lock(url: str) -> threading.Lock:
     """Return a shared lock per upstream host:port to respect 1-session IPTV panels."""
     netloc = urllib.parse.urlsplit(url).netloc.lower() or "default"
@@ -585,7 +595,7 @@ class ChannelHealthRegistry:
 
     def _probe_one_channel(self, ch: Dict[str, str], probe_resolution: bool) -> Tuple[str, str, int, int]:
         """Check HTTP reachability and optional FFprobe video height for one channel."""
-        if stream_tracker.get_active_stats().get("active"):
+        if viewers_active():
             # Do not steal 1-connection IPTV slots while user is actively streaming on TV
             return ("skip", ch["name"], 0, 0)
         url = ch["url"]
@@ -698,6 +708,8 @@ class ChannelHealthRegistry:
             host_ok = 0
             bad_streak = 0
             for idx, ch in enumerate(group):
+                if viewers_active():
+                    break
                 try:
                     status, _name, ttfb_ms, height = self._probe_one_channel(ch, probe_resolution)
                 except Exception:
@@ -715,7 +727,7 @@ class ChannelHealthRegistry:
                 elif status == "bad":
                     bad_streak += 1
 
-                if host_ok == 0 and bad_streak >= 80:
+                if host_ok == 0 and bad_streak >= 80 and not viewers_active():
                     for rest in group[idx + 1:]:
                         apply_probe(rest, "bad")
                     break
@@ -744,8 +756,9 @@ class ChannelHealthRegistry:
             live_groups: List[List[Dict[str, str]]] = []
             for key, group in groups.items():
                 if not key[0] or key in dead_hosts:
-                    for ch in group:
-                        apply_probe(ch, "bad")
+                    if not viewers_active():
+                        for ch in group:
+                            apply_probe(ch, "bad")
                 else:
                     live_groups.append(group)
 
@@ -790,9 +803,14 @@ class ChannelHealthRegistry:
         def _loop() -> None:
             # Delay initial run briefly so server boot & TV requests stay snappy
             time.sleep(20)
+            last_run = 0.0
             while True:
                 try:
-                    if not self.cleanup_state["running"]:
+                    if (
+                        not self.cleanup_state["running"]
+                        and (time.time() - last_run) >= 1800
+                        and not viewers_active()
+                    ):
                         stale: List[Dict[str, str]] = []
                         if self._catalog_ready():
                             # The DB is the cursor: always continue from the
@@ -824,9 +842,10 @@ class ChannelHealthRegistry:
                             stale = stale[:120]
                         if stale:
                             self.start_background_cleanup(stale, probe_resolution=False)
+                            last_run = time.time()
                 except Exception:
                     pass
-                time.sleep(1800)
+                time.sleep(30)
 
         t = threading.Thread(target=_loop, daemon=True)
         t.start()

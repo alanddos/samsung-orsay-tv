@@ -14,6 +14,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -29,19 +30,52 @@ from core.channel_health import get_host_lock  # noqa: E402
 from core.sanitize import is_safe_remote_url, safe_urlopen  # noqa: E402
 
 
+_pause_event = threading.Event()
+_last_viewer_state = False
+_idle_since = 0.0
+
+
 def _viewers_active(status_url: str) -> bool:
+    """Return the last known viewer state; a restarting proxy does not resume checks."""
+    global _last_viewer_state
     if not status_url:
         return False
     try:
         with urllib.request.urlopen(status_url, timeout=3) as resp:
             data = json.load(resp)
         if int(data.get("real_viewers") or 0) > 0:
+            _last_viewer_state = True
             return True
         stats = data.get("stream_stats") or {}
-        return bool(stats.get("active"))
+        _last_viewer_state = bool(stats.get("active"))
     except Exception:
-        # The proxy may be restarting; keep checking in that case.
-        return False
+        pass
+    return _last_viewer_state
+
+
+def _pause_watcher(status_url: str) -> None:
+    """Poll /status while a batch runs so playback pauses checks immediately."""
+    global _idle_since
+    while True:
+        active = _viewers_active(status_url)
+        now = time.time()
+        if active:
+            _idle_since = 0.0
+            _pause_event.set()
+        elif _pause_event.is_set():
+            if not _idle_since:
+                _idle_since = now
+            if (now - _idle_since) >= 5.0:
+                _pause_event.clear()
+                _idle_since = 0.0
+        time.sleep(1.0)
+
+
+def _interruptible_wait(seconds: float) -> None:
+    if _pause_event.wait(max(0.0, seconds)):
+        print("[check] viewers ativos; checagem pausada", file=sys.stderr, flush=True)
+        while _pause_event.is_set():
+            time.sleep(1.0)
 
 
 def _probe_host(host: str, port: int) -> bool:
@@ -104,6 +138,7 @@ def check_batch(
     host_workers: int,
     probe_resolution: bool,
     db: Optional[Path],
+    should_stop: Optional[Any] = None,
 ) -> Dict[str, int]:
     groups: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
     for row in rows:
@@ -122,14 +157,18 @@ def check_batch(
     stats = {"ok": 0, "unstable": 0, "bad": 0, "host_dead": 0, "unknown": 0}
 
     def scan_host(key: Tuple[str, int], group: List[Dict[str, Any]]) -> None:
+        if should_stop and should_stop():
+            return
         host, port = key
         host_ok = _probe_host(host, port)
+        if should_stop and should_stop():
+            return
         host_info = catalog_db.record_host_result(
             host, port, host_ok, fail_threshold=fail_threshold, path=db
         )
         if not host_ok:
             stats["host_dead"] += 1
-            if int(host_info.get("fail_count") or 0) >= fail_threshold:
+            if int(host_info.get("fail_count") or 0) >= fail_threshold and not (should_stop and should_stop()):
                 changed = catalog_db.mark_host_bad(host, port, path=db)
                 print(
                     f"[check] host morto {host}:{port} -> {changed} canais ocultados",
@@ -156,6 +195,8 @@ def check_batch(
             return
 
         for row in group:
+            if should_stop and should_stop():
+                break
             status, ttfb_ms, height = _probe_channel(
                 row.get("url") or "", row.get("name") or "", probe_resolution
             )
@@ -215,10 +256,14 @@ def main() -> int:
         f"[check] db={db} kinds={kinds} batch={batch_size} recheck={args.recheck_hours}h",
         file=sys.stderr,
     )
+    if args.pause_url:
+        threading.Thread(
+            target=_pause_watcher, args=(args.pause_url,), daemon=True
+        ).start()
     while True:
-        if _viewers_active(args.pause_url):
+        if _pause_event.is_set() or _viewers_active(args.pause_url):
             print("[check] viewers ativos; pausando 30s", file=sys.stderr, flush=True)
-            time.sleep(30)
+            _interruptible_wait(30)
             continue
 
         rows = catalog_db.select_for_check(
@@ -235,7 +280,7 @@ def main() -> int:
             )
             if args.once:
                 break
-            time.sleep(max(5.0, args.idle_sleep))
+            _interruptible_wait(max(5.0, args.idle_sleep))
             continue
 
         stats = check_batch(
@@ -244,6 +289,7 @@ def main() -> int:
             host_workers=args.host_workers,
             probe_resolution=args.probe_resolution,
             db=db,
+            should_stop=(lambda: _pause_event.is_set()) if args.pause_url else None,
         )
         checked_total += len(rows)
         batches += 1
@@ -260,7 +306,7 @@ def main() -> int:
             break
         if args.max_batches and batches >= args.max_batches:
             break
-        time.sleep(max(0.0, args.sleep))
+        _interruptible_wait(max(0.0, args.sleep))
 
     print(
         f"[check] encerrado: {checked_total} canais em {batches} lotes "

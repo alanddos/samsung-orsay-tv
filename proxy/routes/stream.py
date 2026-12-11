@@ -111,8 +111,10 @@ def _parse_media_playlist(text: str, base_url: str) -> Tuple[bool, bool, Optiona
 class StreamRelay:
     """Single-upstream FFmpeg relay shared across dual TV WebKit/native-player connections."""
 
-    def __init__(self, url: str, name: str = "", group: str = "", logo: str = "") -> None:
+    def __init__(self, url: str, name: str = "", group: str = "", logo: str = "", start_offset: float = 0.0) -> None:
         self.url = url
+        self.key = url
+        self.start_offset = max(0.0, float(start_offset or 0.0))
         self.name = (name or "").strip()
         self.group = (group or "").strip()
         self.logo = (logo or "").strip()
@@ -130,6 +132,7 @@ class StreamRelay:
         self.sid: int = 0
         self.err_lines: deque = deque(maxlen=6)
         self._stop_flag = False
+        self._clean_stop = False
         self._offline_timeout = False
         self._start_wall = time.time()
         self._reported_watch_sec: float = 0.0
@@ -148,6 +151,8 @@ class StreamRelay:
             '-hide_banner',
             '-loglevel', 'warning',
         ]
+        if self.start_offset > 0:
+            ffmpeg_cmd.extend(['-ss', str(int(self.start_offset))])
         if stdin_pipe:
             ffmpeg_cmd.extend([
                 '-readrate', '1.0',
@@ -457,8 +462,8 @@ class StreamRelay:
             kill_process(self.proc)
 
         with _relays_lock:
-            if _active_relays.get(self.url) is self:
-                del _active_relays[self.url]
+            if _active_relays.get(self.key) is self:
+                del _active_relays[self.key]
 
         stats = stream_tracker.end_stream(self.sid)
         if stats:
@@ -490,7 +495,7 @@ class StreamRelay:
             if not self._saw_real_subscriber:
                 return
 
-            if bytes_sent == 0 and (not self._stop_flag or self._offline_timeout):
+            if bytes_sent == 0 and not self._clean_stop:
                 if self.err_lines:
                     print(f"[IPTV Stream Error] {self.url[:80]} -> {' | '.join(self.err_lines)}")
                 reason = "Canal nao respondeu em 10s (offline)" if self._offline_timeout else "Canal offline ou fora do ar"
@@ -503,7 +508,7 @@ class StreamRelay:
                     kbps=avg_kbps,
                     ttfb_ms=ttfb_ms,
                 )
-            elif elapsed >= 10.0 and stalls == 0 and avg_kbps >= 450.0:
+            elif not self._stop_flag and elapsed >= 10.0 and stalls == 0 and avg_kbps >= 450.0:
                 health_registry.record_feedback(
                     url=self.url,
                     event="ok",
@@ -529,11 +534,10 @@ class StreamRelay:
             self.empty_since = None
             if not self.chunks:
                 return 0
-            # Replay from beginning if stream just started (<14 chunks), else join recent buffered window
+            # Join just behind the live edge; replaying a fresh relay from seq 0
+            # made the TV show 6-10s of old video before jumping back.
             first_seq = self.chunks[0][0]
-            if self.seq <= 14:
-                return first_seq
-            return max(first_seq, self.seq - 10)
+            return max(first_seq, self.seq - 2)
 
     def unsubscribe(self, preview: bool = False) -> None:
         with self.lock:
@@ -545,6 +549,7 @@ class StreamRelay:
 
     def force_stop(self) -> None:
         self._stop_flag = True
+        self._clean_stop = True
         if self.proc:
             unregister_stream(self.proc)
 
@@ -613,15 +618,19 @@ def stop_idle_relays() -> int:
     return len(idle)
 
 
-def _get_or_create_relay(url: str, name: str = "", group: str = "", logo: str = "") -> StreamRelay:
+def _get_or_create_relay(
+    url: str, name: str = "", group: str = "", logo: str = "", start_offset: float = 0.0
+) -> StreamRelay:
     with _relays_lock:
-        relay = _active_relays.get(url)
+        key = url if start_offset <= 0 else f"{url}|seek:{int(start_offset)}"
+        relay = _active_relays.get(key)
         if relay is not None and not relay.done:
             relay.set_meta(name, group, logo)
             return relay
-        print(f"Splicing and proxying (shared relay): {url}")
-        relay = StreamRelay(url, name=name, group=group, logo=logo)
-        _active_relays[url] = relay
+        print(f"Splicing and proxying (shared relay): {url} seek={int(start_offset)}")
+        relay = StreamRelay(url, name=name, group=group, logo=logo, start_offset=start_offset)
+        relay.key = key
+        _active_relays[key] = relay
         return relay
 
 
@@ -648,7 +657,11 @@ def stream():
     name = (request.args.get('name') or '').strip()
     group = (request.args.get('group') or '').strip()
     logo = (request.args.get('logo') or '').strip()
-    relay = _get_or_create_relay(url, name=name, group=group, logo=logo)
+    try:
+        start_sec = max(0.0, float(request.args.get('start') or 0))
+    except (TypeError, ValueError):
+        start_sec = 0.0
+    relay = _get_or_create_relay(url, name=name, group=group, logo=logo, start_offset=start_sec)
     start_seq = relay.subscribe(preview)
     unsub_done = [False]
 

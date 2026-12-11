@@ -303,6 +303,7 @@ html, body {
     font-size: 13px;
     font-weight: 600;
 }
+.mc-sec-head > span:not(.mc-sec-meta) { margin-right: 14px; cursor: pointer; }
 .mc-sec-meta {
     float: right;
     color: #64748B;

@@ -79,6 +79,8 @@ var UI = {
         focusIdx: 0,
         kbIdx: 0,
         kbCols: 7,
+        kbCount: 28,
+        kbKeys: [],
         empty: "Digite no teclado e pressione Buscar.",
         seq: 0,
         loaded: false,
@@ -1494,9 +1496,32 @@ var UI = {
                 return;
             }
             row.items = [{ isSeeAll: true, seeAllCat: row.query, title: row.title }].concat(chans.slice(0, 3));
+            self.dedupeAppRows();
             self.renderAppRow(idx);
             if (self.focusArea === "appRows" && self.app.rowIdx === idx) self.refreshFocus();
         });
+    },
+
+    dedupeAppRows: function() {
+        var seen = {};
+        var rows = this.app.rows || [];
+        for (var i = 0; i < rows.length; i++) {
+            var row = rows[i];
+            if (!row.loaded || !row.items) continue;
+            var kept = [];
+            for (var j = 0; j < row.items.length; j++) {
+                var it = row.items[j];
+                if (it.isSeeAll) { kept.push(it); continue; }
+                var key = it.id || it.url || it.title;
+                if (!key || seen[key]) continue;
+                seen[key] = 1;
+                kept.push(it);
+            }
+            if (kept.length !== row.items.length) {
+                row.items = kept;
+                this.renderAppRow(i);
+            }
+        }
     },
 
     pageAppRow: function(idx, dir) {
@@ -1654,6 +1679,8 @@ var UI = {
 
     /* ---------- IPTV FULL CATEGORY (Ver mais) ---------- */
     openCategory: function(catName, catTitle) {
+        this.app.prevItems = Main.items || [];
+        this.app.prevCardIdx = Main.cardIdx || 0;
         this.app.iptvView = "cat";
         this.app.catName = catName || "";
         this.app.catTitle = catTitle || catName || "";
@@ -1671,6 +1698,11 @@ var UI = {
         this.app.iptvView = "rows";
         this.app.catName = "";
         this.app.catItems = [];
+        if (this.app.prevItems) {
+            Main.items = this.app.prevItems;
+            Main.cardIdx = this.app.prevCardIdx || 0;
+            this.app.prevItems = null;
+        }
         this.focusArea = "appRows";
         this.renderApp(true);
     },
@@ -1680,7 +1712,7 @@ var UI = {
         this.openHome();
     },
 
-    loadMoreCategory: function(reset) {
+    loadMoreCategory: function(reset, done) {
         if (this.app.catLoading) return;
         var self = this;
         var offset = reset ? 0 : this.app.catOffset;
@@ -1701,6 +1733,11 @@ var UI = {
                 } catch (e) {}
             }
             self.renderCategoryGrid();
+            if (self.app.iptvView === "cat") {
+                // Keep the player tray / CH+/- scoped to this category too.
+                Main.items = self.app.catItems;
+            }
+            if (typeof done === "function") done();
             if (self.focusArea === "catGrid") self.refreshFocus();
         });
     },
@@ -1709,7 +1746,10 @@ var UI = {
         var grid = document.getElementById("appGrid");
         if (!grid) return;
         var items = this.app.catItems || [];
-        var html = '<div class="mc-sec-head" style="margin:0 0 8px 0;"><span>Voltar</span><span class="mc-sec-meta">' + this.esc(this.app.catTitle || "") + (items.length ? " (" + items.length + ")" : "") + '</span></div>';
+        var html = '<div class="mc-sec-head" style="margin:0 0 8px 0;">' +
+            '<span id="catBackBtn" onclick="UI.closeCategory();">Voltar</span>' +
+            '<span id="catSearchBtn" onclick="UI.openCategorySearch();">Buscar</span>' +
+            '<span class="mc-sec-meta">' + this.esc(this.app.catTitle || "") + (items.length ? " (" + items.length + ")" : "") + '</span></div>';
         if (!items.length) {
             grid.innerHTML = html + '<div class="mc-row-loading">' + (this.app.catLoading ? "Carregando canais..." : "Nenhum canal nesta categoria.") + '</div>';
             return;
@@ -1760,7 +1800,13 @@ var UI = {
     activateCategoryCard: function(idx) {
         var it = (this.app.catItems || [])[idx];
         if (!it) return;
+        Main.items = this.app.catItems || [];
+        Main.cardIdx = idx;
         this.playItem(it, "app");
+    },
+
+    openCategorySearch: function() {
+        this.openSearch();
     },
 
     updateCategoryScroll: function() {
@@ -1769,11 +1815,12 @@ var UI = {
         var items = this.app.catItems || [];
         var rowH = 118;
         var cols = 4;
-        var totalRows = Math.ceil((items.length + 1) / cols);
-        var contentH = totalRows * rowH + 40;
+        var totalRows = Math.ceil(items.length / cols);
+        var headerH = 30;
+        var contentH = headerH + totalRows * rowH + 40;
         var max = Math.max(0, contentH - 476);
         var focusedRow = Math.floor(this.app.cardIdx / cols);
-        var scroll = (this.focusArea === "catGrid") ? (focusedRow * rowH - 60) : 0;
+        var scroll = (this.focusArea === "catGrid") ? (headerH + focusedRow * rowH - 60) : 0;
         if (scroll < 0) scroll = 0;
         if (scroll > max) scroll = max;
         this.app.gridScrollY = scroll;
@@ -1799,7 +1846,6 @@ var UI = {
         this.setRemoteUrl();
         this.loadSettingsStatus();
         this.loadSettingsIptv(false);
-        this.loadSettingsSync();
         this.loadSettingsYoutube();
         this.renderSettingsTabs();
         this.selectSettingsTab(this.settings.tab, true);
@@ -1876,6 +1922,7 @@ var UI = {
         this.focusArea = silent ? this.focusArea : "settingsTabs";
         this.renderSettingsTabs();
         this.renderSettingsPanel();
+        if (id === "listas") this.loadSettingsSync();
         if (id === "logs") this.startLogs();
         else this.stopLogs();
         this.refreshFocus();
@@ -2125,6 +2172,7 @@ var UI = {
             self.toast(msg);
             self.loadSettingsStatus();
             if (self.settings.tab === "iptv" || self.settings.tab === "listas") self.loadSettingsIptv(true);
+            if (self.settings.tab === "listas") self.loadSettingsSync();
         });
     },
 
@@ -2220,19 +2268,32 @@ var UI = {
     },
 
     renderSearchKeyboard: function() {
-        var letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZÇÁÉÍÓÚÃÕÊÔÀ".split("");
+        chars.push(" ");
+        chars.push("⌫");
+        this.search.kbKeys = chars;
         var html = "";
-        var idx = 0;
-        for (var i = 0; i < letters.length; i++) {
-            html += '<span id="sk-' + idx + '" class="mc-kb-key" onclick="UI.typeSearchChar(\'' + letters[i] + '\');">' + letters[i] + '</span>';
-            idx++;
+        for (var i = 0; i < chars.length; i++) {
+            var id = "sk-" + i;
+            if (i === chars.length - 1) {
+                html += '<span id="' + id + '" class="mc-kb-key del" onclick="UI.typeSearchBackspace();"><svg class="ic"><use xlink:href="#i-backspace"></use></svg></span>';
+            } else if (i === chars.length - 2) {
+                html += '<span id="' + id + '" class="mc-kb-key space" onclick="UI.typeSearchChar(\' \');">ESP</span>';
+            } else {
+                html += '<span id="' + id + '" class="mc-kb-key" onclick="UI.typeSearchChar(\'' + chars[i] + '\');">' + chars[i] + '</span>';
+            }
         }
-        html += '<span id="sk-' + idx + '" class="mc-kb-key space" onclick="UI.typeSearchChar(\' \');">ESP</span>';
-        idx++;
-        html += '<span id="sk-' + idx + '" class="mc-kb-key del" onclick="UI.typeSearchBackspace();"><svg class="ic"><use xlink:href="#i-backspace"></use></svg></span>';
         this.setHtml("searchKeyboard", html);
-        this.search.kbCols = 7;
-        if (this.search.kbIdx >= 28) this.search.kbIdx = 0;
+        var keys = document.querySelectorAll("#searchKeyboard .mc-kb-key");
+        var cols = 7;
+        if (keys.length > 1) {
+            var top = keys[0].offsetTop;
+            cols = 1;
+            while (cols < keys.length && keys[cols].offsetTop === top) cols++;
+        }
+        this.search.kbCols = cols || 7;
+        this.search.kbCount = keys.length || chars.length;
+        if (this.search.kbIdx >= this.search.kbCount) this.search.kbIdx = 0;
     },
 
     renderSearchRecent: function() {
@@ -2536,6 +2597,7 @@ var UI = {
             else if (a === "cards") this.addFocus("appCard-" + (this.app.cardIdx - this.app.cardOffset));
             else if (a === "grid") this.addFocus("appGridCard-" + this.app.cardIdx);
             else if (a === "catGrid") this.addFocus("catGridCard-" + this.app.cardIdx);
+            else if (a === "catHead") this.addFocus(this.app.catHeadIdx ? "catSearchBtn" : "catBackBtn");
             else if (a === "appRows") {
                 var arow = this.app.rows[this.app.rowIdx];
                 if (arow) {
@@ -2729,6 +2791,17 @@ var UI = {
             this.refreshFocus(); return false;
         }
         if (this.app.tab === 1) {
+            if (a === "catHead") {
+                if (l) this.app.catHeadIdx = 0;
+                else if (r) this.app.catHeadIdx = 1;
+                else if (d) { this.focusArea = "catGrid"; this.app.cardIdx = 0; }
+                else if (enter) {
+                    if (this.app.catHeadIdx) this.openCategorySearch();
+                    else this.closeCategory();
+                    return false;
+                } else if (ret) { this.closeCategory(); return false; }
+                this.refreshFocus(); return false;
+            }
             if (a === "catGrid") {
                 var citems = this.app.catItems || [];
                 var cn = citems.length;
@@ -2738,16 +2811,23 @@ var UI = {
                     if (this.app.cardIdx < cn - 1) this.app.cardIdx++;
                 } else if (u) {
                     if (this.app.cardIdx >= 4) this.app.cardIdx -= 4;
+                    else { this.focusArea = "catHead"; this.app.catHeadIdx = 0; }
                 } else if (d) {
                     if (this.app.cardIdx + 4 < cn) this.app.cardIdx += 4;
-                    else if (this.app.catHasMore) this.loadMoreCategory(false);
+                    else if (this.app.catHasMore && !this.app.catLoading) {
+                        var self = this;
+                        var before = cn;
+                        this.loadMoreCategory(false, function() {
+                            self.app.cardIdx = Math.min(before, (self.app.catItems || []).length - 1);
+                        });
+                    }
                 } else if (enter) {
                     this.activateCategoryCard(this.app.cardIdx);
                     return false;
                 }
                 this.updateCategoryScroll();
                 this.refreshFocus();
-                if (this.app.cardIdx >= cn - 8 && this.app.catHasMore) this.loadMoreCategory(false);
+                if (this.app.cardIdx >= cn - 4 && this.app.catHasMore && !this.app.catLoading) this.loadMoreCategory(false);
                 return false;
             }
             if (a === "appRows") {
@@ -2908,27 +2988,35 @@ var UI = {
         }
         if (a === "searchInput") {
             if (u) { this.focusArea = "topbar"; this.topIndex = 1; }
-            else if (d) this.focusArea = "searchFilters";
+            else if (d) this.focusArea = "searchKeyboard";
             else if (enter) this.openKeyboardForSearch();
             this.refreshFocus(); return false;
         }
         if (a === "searchKeyboard") {
             var cols = this.search.kbCols || 7;
-            if (l) { if (this.search.kbIdx > 0) this.search.kbIdx--; }
-            else if (r) { if (this.search.kbIdx < 27) this.search.kbIdx++; }
+            var cnt = this.search.kbCount || 28;
+            var idx = this.search.kbIdx;
+            if (l) {
+                if (idx > 0 && (idx % cols) !== 0) this.search.kbIdx--;
+                else this.focusArea = "searchInput";
+            }
+            else if (r) {
+                if (idx < cnt - 1 && (idx % cols) !== cols - 1) this.search.kbIdx++;
+                else { this.focusArea = "searchResults"; this.search.focusIdx = 0; }
+            }
             else if (u) {
-                if (this.search.kbIdx >= cols) this.search.kbIdx -= cols;
-                else this.focusArea = "searchFilters";
+                if (idx >= cols) this.search.kbIdx -= cols;
+                else this.focusArea = "searchInput";
             }
             else if (d) {
-                if (this.search.kbIdx + cols < 28) this.search.kbIdx += cols;
+                if (idx + cols < cnt) this.search.kbIdx += cols;
                 else { this.focusArea = "searchResults"; this.search.focusIdx = 0; }
             }
             else if (enter) {
                 var ki = this.search.kbIdx;
-                if (ki === 27) this.typeSearchBackspace();
-                else if (ki === 26) this.typeSearchChar(" ");
-                else this.typeSearchChar(String.fromCharCode(65 + ki));
+                var key = (this.search.kbKeys || [])[ki];
+                if (key === "⌫") this.typeSearchBackspace();
+                else this.typeSearchChar(key === " " ? " " : (key || String.fromCharCode(65 + ki)));
             }
             this.refreshFocus(); return false;
         }
@@ -2936,7 +3024,7 @@ var UI = {
             var n = 4;
             if (l) this.search.filter = ["all", "IPTV", "YouTube", "Arquivos"][(this.searchFilterIndex() + n - 1) % n];
             else if (r) this.search.filter = ["all", "IPTV", "YouTube", "Arquivos"][(this.searchFilterIndex() + 1) % n];
-            else if (u) this.focusArea = "searchInput";
+            else if (u) this.focusArea = "searchKeyboard";
             else if (d) { this.focusArea = "searchResults"; this.search.focusIdx = 0; }
             else if (enter) this.applySearchResults();
             this.applySearchResults();

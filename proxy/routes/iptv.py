@@ -18,6 +18,7 @@ from core.channel_health import (
     health_registry,
     normalize_category,
     parse_quality_from_name,
+    viewers_active,
 )
 from core import catalog_db
 from core.sanitize import clean_public_url, clean_text
@@ -1064,6 +1065,13 @@ def cleanup_channels():
 
     payload: Dict[str, Any] = request.get_json(silent=True) or {}
     mode = (payload.get("mode") or "scan").strip().lower()
+    if viewers_active() and not payload.get("force"):
+        health_registry.cleanup_state["last_summary"] = "Limpeza pausada: ha espectadores ativos."
+        return jsonify({
+            "ok": False,
+            "paused": True,
+            **health_registry.get_summary(),
+        }), 200
     if mode == "reset":
         health_registry.reset_qualifications()
         return jsonify({"ok": True, **health_registry.get_summary()}), 200
