@@ -1147,21 +1147,27 @@ var Main = {
                 if (st === 200) {
                     try {
                         var data = JSON.parse(txt);
-                        var cats = ["Todas"];
                         var rawCats = data.categories || [];
-                        var ci;
-                        for (ci = 0; ci < rawCats.length; ci++) {
-                            cats.push(rawCats[ci].name);
+                        // Compact responses deliberately omit categories; the
+                        // dedicated /categories call owns them. Never reset to
+                        // ["Todas"] here or the row grid disappears.
+                        if (rawCats.length) {
+                            var cats = ["Todas"];
+                            for (var ci = 0; ci < rawCats.length; ci++) {
+                                cats.push(rawCats[ci].name);
+                            }
+                            self.iptvCategories = cats;
+                            self.iptvCategoryCounts = rawCats;
+                            var selPos = cats.indexOf(catName);
+                            self.iptvCatIdx = (selPos !== -1) ? selPos : 0;
+                            if (self.focusZone !== "filters") {
+                                self.filterFocusIdx = self.iptvCatIdx;
+                            } else if (self.filterFocusIdx >= cats.length) {
+                                self.filterFocusIdx = 0;
+                            }
                         }
-                        self.iptvCategories = cats;
-                        self.iptvCategoryCounts = rawCats;
-                        self.iptvFavoritesCount = data.favorites_count || 0;
-                        var selPos = cats.indexOf(catName);
-                        self.iptvCatIdx = (selPos !== -1) ? selPos : 0;
-                        if (self.focusZone !== "filters") {
-                            self.filterFocusIdx = self.iptvCatIdx;
-                        } else if (self.filterFocusIdx >= cats.length) {
-                            self.filterFocusIdx = 0;
+                        if (typeof data.favorites_count === "number") {
+                            self.iptvFavoritesCount = data.favorites_count;
                         }
 
                         var stats = data.stats || {};
