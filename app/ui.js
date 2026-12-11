@@ -308,7 +308,17 @@ var UI = {
             self.applyHomeData();
         }
         Main.xhrGet(PROXY_URL + "/api/iptv/categories?" + ts, function(st, txt) {
-            if (st === 200) { try { cats = (JSON.parse(txt) || {}).categories || []; } catch (e5) {} }
+            if (st === 200) {
+                try {
+                    cats = (JSON.parse(txt) || {}).categories || [];
+                    if (cats.length) {
+                        var names = ["Todas"];
+                        for (var ci = 0; ci < cats.length; ci++) names.push(cats[ci].name);
+                        Main.iptvCategories = names;
+                        Main.iptvCategoryCounts = cats;
+                    }
+                } catch (e5) {}
+            }
             done();
         });
         Main.xhrGet(PROXY_URL + "/api/iptv/favorites?limit=16&" + ts, function(st, txt) {

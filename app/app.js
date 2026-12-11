@@ -1116,6 +1116,21 @@ var Main = {
                 }
             });
         } else if (tabIdx === 1) {
+            var selfCats = this;
+            Main.xhrGet(PROXY_URL + "/api/iptv/categories?_t=" + new Date().getTime(), function(cst, ctxt) {
+                if (cst !== 200) return;
+                try {
+                    var cd = JSON.parse(ctxt) || {};
+                    var raw = cd.categories || [];
+                    var names = ["Todas"];
+                    for (var ri = 0; ri < raw.length; ri++) names.push(raw[ri].name);
+                    selfCats.iptvCategories = names;
+                    selfCats.iptvCategoryCounts = raw;
+                    if (selfCats.activeTab === 1 && typeof UI !== "undefined" && UI.screen === "app" && UI.app.iptvView !== "cat") {
+                        UI.renderApp(true);
+                    }
+                } catch (eca) {}
+            });
             var catName = this.iptvCategories[this.iptvCatIdx] || "Todas";
             var qualName = this.iptvQualities[this.iptvQualIdx] || "Todas";
             var filterUrl = PROXY_URL + "/api/iptv/channels?compact=1&limit=300&q=" + encodeURIComponent(query || "");
