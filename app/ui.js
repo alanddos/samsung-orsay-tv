@@ -482,7 +482,7 @@ var UI = {
         var badge = "";
         var iconName = "movie";
         if (it.source === "iptv" || (it.kind === "direct_ts" && it.source !== "files")) {
-            badge = '<span class="mc-card-badge live">AO VIVO</span>';
+            badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
             iconName = "tv";
         } else if (it.source === "youtube") {
             badge = '<span class="mc-card-badge yt">YOUTUBE</span>';
@@ -924,7 +924,7 @@ var UI = {
         var badge = "";
         var iconName = "movie";
         if (it.source === "iptv" || it.kind === "direct_ts" && it.source !== "files") {
-            badge = '<span class="mc-card-badge live">AO VIVO</span>';
+            badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
             iconName = "tv";
         } else if (it.source === "youtube") {
             badge = '<span class="mc-card-badge yt">YOUTUBE</span>';
@@ -1389,7 +1389,7 @@ var UI = {
                 '<div class="mc-card-sub">' + this.esc(it.title || "Abrir") + '</div></div></div>';
         }
         var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
-        var badge = '<span class="mc-card-badge live">AO VIVO</span>';
+        var badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
         var title = it.title || "Sem título";
         var sub = it.nowProgram || it.sub || "";
         var click = ' onclick="UI.activateAppRowCard(' + rowIdx + ',' + itemIdx + ');"';
@@ -1688,6 +1688,9 @@ var UI = {
         this.app.catOffset = 0;
         this.app.catHasMore = false;
         this.app.catLoading = false;
+        this.app.catIsSeries = /s[eé]rie|series/i.test(catName || "");
+        this.app.catSubView = "";
+        this.app.catEpisodes = [];
         this.app.cardIdx = 0;
         this.focusArea = "catGrid";
         this.renderApp(true);
@@ -1730,6 +1733,7 @@ var UI = {
                     else self.app.catItems = self.app.catItems.concat(batch);
                     self.app.catOffset += batch.length;
                     self.app.catHasMore = !!d.has_more;
+                    if (self.app.catIsSeries) self.buildSeriesShows();
                 } catch (e) {}
             }
             self.renderCategoryGrid();
@@ -1742,14 +1746,88 @@ var UI = {
         });
     },
 
+    seriesShowKey: function(title) {
+        return String(title || "")
+            .replace(/\s*[ST]\d{1,2}\s*E\d{1,3}.*$/i, "")
+            .replace(/\s*\b(ep\.?|epis[oó]dio)\s*\d+.*$/i, "")
+            .replace(/\s*\(\s*\d{4}\s*\)/, "")
+            .replace(/\s+/g, " ")
+            .trim();
+    },
+
+    buildSeriesShows: function() {
+        var map = {};
+        var order = [];
+        var items = this.app.catItems || [];
+        for (var i = 0; i < items.length; i++) {
+            var it = items[i];
+            var key = this.seriesShowKey(it.title || "");
+            if (!key) continue;
+            if (!map[key]) {
+                map[key] = {
+                    id: "show:" + key,
+                    title: key,
+                    sub: "",
+                    isShow: true,
+                    items: [],
+                    thumb: it.thumb || "",
+                    fallbackThumb: it.fallbackThumb || ""
+                };
+                order.push(key);
+            }
+            map[key].items.push(it);
+        }
+        this.app.catShows = [];
+        for (var j = 0; j < order.length; j++) {
+            var show = map[order[j]];
+            show.sub = show.items.length + " episódios";
+            this.app.catShows.push(show);
+        }
+    },
+
+    catGridActivate: function(idx) {
+        if (this.app.catIsSeries && this.app.catSubView !== "episodes") this.openSeriesShow(idx);
+        else this.activateCategoryCard(idx);
+    },
+
+    openSeriesShow: function(idx) {
+        var show = (this.app.catShows || [])[idx];
+        if (!show) return;
+        this.app.catShowTitle = show.title;
+        this.app.catEpisodes = show.items.slice();
+        this.app.catSubView = "episodes";
+        this.app.cardIdx = 0;
+        this.focusArea = "catGrid";
+        Main.items = this.app.catEpisodes;
+        this.renderCategoryGrid();
+        this.updateCategoryScroll();
+        this.refreshFocus();
+    },
+
+    closeSeriesShow: function() {
+        this.app.catSubView = "";
+        this.app.catEpisodes = [];
+        this.app.cardIdx = 0;
+        this.renderCategoryGrid();
+        this.refreshFocus();
+    },
+
+    catBackAction: function() {
+        if (this.app.catSubView === "episodes") this.closeSeriesShow();
+        else this.closeCategory();
+    },
+
     renderCategoryGrid: function() {
         var grid = document.getElementById("appGrid");
         if (!grid) return;
-        var items = this.app.catItems || [];
+        var showMode = this.app.catIsSeries && this.app.catSubView !== "episodes";
+        var items = showMode ? (this.app.catShows || [])
+            : (this.app.catSubView === "episodes" ? (this.app.catEpisodes || []) : (this.app.catItems || []));
+        var headTitle = showMode ? this.app.catTitle : ("Séries • " + (this.app.catShowTitle || ""));
         var html = '<div class="mc-sec-head" style="margin:0 0 8px 0;">' +
-            '<span id="catBackBtn" onclick="UI.closeCategory();">Voltar</span>' +
+            '<span id="catBackBtn" onclick="UI.catBackAction();">' + (showMode ? "Voltar" : "Todas as séries") + '</span>' +
             '<span id="catSearchBtn" onclick="UI.openCategorySearch();">Buscar</span>' +
-            '<span class="mc-sec-meta">' + this.esc(this.app.catTitle || "") + (items.length ? " (" + items.length + ")" : "") + '</span></div>';
+            '<span class="mc-sec-meta">' + this.esc(headTitle || "") + (items.length ? " (" + items.length + ")" : "") + '</span></div>';
         if (!items.length) {
             grid.innerHTML = html + '<div class="mc-row-loading">' + (this.app.catLoading ? "Carregando canais..." : "Nenhum canal nesta categoria.") + '</div>';
             return;
@@ -1774,10 +1852,10 @@ var UI = {
     catGridCardHtml: function(it, idx, last) {
         var cls = "mc-card" + (last ? " last" : "");
         var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
-        var badge = '<span class="mc-card-badge live">AO VIVO</span>';
+        var badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
         var title = it.title || "Sem título";
         var sub = it.nowProgram || it.sub || "";
-        var click = ' onclick="UI.activateCategoryCard(' + idx + ');"';
+        var click = ' onclick="UI.catGridActivate(' + idx + ');"';
         if (it.thumb || it.fallbackThumb) {
             var mediaHtml = '<div class="mc-card-iconbg"></div>';
             if (it.fallbackThumb && it.fallbackThumb !== it.thumb) {
@@ -2337,7 +2415,6 @@ var UI = {
         this.search.query = q;
         var inp = document.getElementById("searchInput");
         if (inp) inp.value = q;
-        this.search.filter = "all";
         this.search.focusIdx = 0;
         this.updateSearchMeta();
         if (!q) {
@@ -2534,7 +2611,10 @@ var UI = {
 
     searchBadge: function(r) {
         var label = "ARQUIVOS", cls = "files";
-        if (r.type === "IPTV") { label = "AO VIVO"; cls = "live"; }
+        if (r.type === "IPTV") {
+            label = (r.item && r.item.isVod) ? "SOB DEMANDA" : "AO VIVO";
+            cls = (r.item && r.item.isVod) ? "vod" : "live";
+        }
         else if (r.type === "YouTube") { label = "YOUTUBE"; cls = "yt"; }
         return '<span class="mc-sr-badge ' + cls + '">' + label + '</span>';
     },
@@ -2743,7 +2823,7 @@ var UI = {
     handleAppKey: function(l, r, u, d, enter, ret, chUp, chDown, exit, red, green, yellow, blue) {
         var a = this.focusArea;
         if (ret) {
-            if (this.app.tab === 1 && this.app.iptvView === "cat") { this.closeCategory(); return false; }
+            if (this.app.tab === 1 && this.app.iptvView === "cat") { this.catBackAction(); return false; }
             this.openHome(); return false;
         }
         if (exit) { this.openHome(); return false; }
@@ -2797,9 +2877,9 @@ var UI = {
                 else if (d) { this.focusArea = "catGrid"; this.app.cardIdx = 0; }
                 else if (enter) {
                     if (this.app.catHeadIdx) this.openCategorySearch();
-                    else this.closeCategory();
+                    else this.catBackAction();
                     return false;
-                } else if (ret) { this.closeCategory(); return false; }
+                } else if (ret) { this.catBackAction(); return false; }
                 this.refreshFocus(); return false;
             }
             if (a === "catGrid") {
@@ -2810,7 +2890,8 @@ var UI = {
                 } else if (r) {
                     if (this.app.cardIdx < cn - 1) this.app.cardIdx++;
                 } else if (u) {
-                    if (this.app.cardIdx >= 4) this.app.cardIdx -= 4;
+                    if (this.app.catSubView === "episodes" && this.app.cardIdx < 4) this.closeSeriesShow();
+                    else if (this.app.cardIdx >= 4) this.app.cardIdx -= 4;
                     else { this.focusArea = "catHead"; this.app.catHeadIdx = 0; }
                 } else if (d) {
                     if (this.app.cardIdx + 4 < cn) this.app.cardIdx += 4;
@@ -2822,7 +2903,7 @@ var UI = {
                         });
                     }
                 } else if (enter) {
-                    this.activateCategoryCard(this.app.cardIdx);
+                    this.catGridActivate(this.app.cardIdx);
                     return false;
                 }
                 this.updateCategoryScroll();

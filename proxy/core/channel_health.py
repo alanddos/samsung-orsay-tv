@@ -505,7 +505,7 @@ class ChannelHealthRegistry:
                         changed_visible = True
             elif evt in ("error", "bad", "mark_bad"):
                 rec["errors"] = int(rec.get("errors", 0)) + (3 if evt == "mark_bad" else 1)
-                if evt == "mark_bad" or rec["errors"] >= 2 or rec.get("ok_plays", 0) == 0:
+                if evt == "mark_bad" or rec["errors"] >= 2:
                     rec["status"] = "bad"
                     if notify:
                         self.iptv_version += 1

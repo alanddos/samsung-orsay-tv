@@ -21,6 +21,7 @@ import os
 import re
 import sqlite3
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -124,6 +125,8 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                 id TEXT PRIMARY KEY,
                 url TEXT NOT NULL UNIQUE,
                 name TEXT NOT NULL DEFAULT 'Canal',
+                name_norm TEXT NOT NULL DEFAULT '',
+                group_key TEXT NOT NULL DEFAULT '',
                 group_name TEXT NOT NULL DEFAULT 'Outros',
                 raw_group TEXT NOT NULL DEFAULT '',
                 quality TEXT NOT NULL DEFAULT 'Auto',
@@ -143,6 +146,9 @@ def ensure_schema(path: Optional[Path] = None) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_channels_group
                 ON channels(active, group_name, name);
+            CREATE INDEX IF NOT EXISTS idx_channels_group_order
+                ON channels(active, group_name COLLATE NOCASE, priority,
+                            name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_channels_kind
                 ON channels(active, kind);
             CREATE INDEX IF NOT EXISTS idx_channels_source
@@ -200,6 +206,24 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                 "ALTER TABLE sources ADD COLUMN duplicates_removed "
                 "INTEGER NOT NULL DEFAULT 0"
             )
+        ccols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(channels)").fetchall()
+        }
+        if "name_norm" not in ccols:
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN name_norm TEXT NOT NULL DEFAULT ''"
+            )
+        if "group_key" not in ccols:
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN group_key TEXT NOT NULL DEFAULT ''"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_group_key "
+                "ON channels(active, group_key, priority)"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_channels_name_norm ON channels(name_norm)"
+        )
         conn.commit()
 
 
@@ -228,6 +252,18 @@ def catalog_ready(path: Optional[Path] = None) -> bool:
 # ---------------------------------------------------------------------------
 # Parsing / import
 # ---------------------------------------------------------------------------
+
+
+def norm_text(value: str) -> str:
+    """Lowercase, accent-free text for case/accents-insensitive search."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(c for c in text if not unicodedata.combining(c)).lower().strip()
+
+
+def channel_group_key(name: str, group: str) -> str:
+    """Stable key for equivalent channels across providers (name + category)."""
+    raw = norm_text(name) + "|" + norm_text(group)
+    return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
 def source_key_for_url(url: str) -> str:
@@ -318,6 +354,8 @@ def iter_m3u_entries(
             "id": channel_id_for_url(stream_url),
             "url": stream_url,
             "name": name,
+            "nameNorm": norm_text(name),
+            "groupKey": channel_group_key(name, group),
             "group": normalize_category(group),
             "rawGroup": group,
             "quality": quality,
@@ -343,13 +381,17 @@ def _batch_upsert(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> 
     conn.executemany(
         f"""
         INSERT INTO channels (
-            id, url, name, group_name, raw_group, quality, height, logo,
-            tvg_id, source_key, source_name, kind, priority, host, port,
-            active, created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+            id, url, name, name_norm, group_key, group_name, raw_group, quality,
+            height, logo, tvg_id, source_key, source_name, kind, priority, host,
+            port, active, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
         ON CONFLICT(url) DO UPDATE SET
             name=CASE WHEN {_TAKE_EXCLUDED}
                       THEN excluded.name ELSE channels.name END,
+            name_norm=CASE WHEN {_TAKE_EXCLUDED}
+                           THEN excluded.name_norm ELSE channels.name_norm END,
+            group_key=CASE WHEN {_TAKE_EXCLUDED}
+                           THEN excluded.group_key ELSE channels.group_key END,
             group_name=CASE WHEN {_TAKE_EXCLUDED}
                             THEN excluded.group_name ELSE channels.group_name END,
             raw_group=CASE WHEN {_TAKE_EXCLUDED}
@@ -378,6 +420,55 @@ def _batch_upsert(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> 
         """,
         rows,
     )
+
+
+def backfill_group_keys(path: Optional[Path] = None) -> int:
+    """Fill group_key for channels imported before URL fallback grouping."""
+    if not db_exists(path):
+        return 0
+    updated = 0
+    with _connect(path) as conn:
+        while True:
+            rows = conn.execute(
+                "SELECT id, name, group_name FROM channels WHERE group_key='' LIMIT 5000"
+            ).fetchall()
+            if not rows:
+                break
+            conn.executemany(
+                "UPDATE channels SET group_key=? WHERE id=?",
+                [
+                    (channel_group_key(r["name"], r["group_name"]), r["id"])
+                    for r in rows
+                ],
+            )
+            conn.commit()
+            updated += len(rows)
+    if updated:
+        invalidate_query_cache()
+    return updated
+
+
+def backfill_name_norms(path: Optional[Path] = None) -> int:
+    """Fill name_norm for rows imported before accent-free search existed."""
+    if not db_exists(path):
+        return 0
+    updated = 0
+    with _connect(path) as conn:
+        while True:
+            rows = conn.execute(
+                "SELECT id, name FROM channels WHERE name_norm='' LIMIT 5000"
+            ).fetchall()
+            if not rows:
+                break
+            conn.executemany(
+                "UPDATE channels SET name_norm=? WHERE id=?",
+                [(norm_text(r["name"]), r["id"]) for r in rows],
+            )
+            conn.commit()
+            updated += len(rows)
+    if updated:
+        invalidate_query_cache()
+    return updated
 
 
 def import_stream(
@@ -433,6 +524,8 @@ def import_stream(
                     entry["id"],
                     entry["url"],
                     entry["name"],
+                    norm_text(entry["name"]),
+                    entry["groupKey"],
                     entry["group"],
                     entry["rawGroup"],
                     entry["quality"],
@@ -756,6 +849,68 @@ _SELECT_CHANNEL = """
 """
 
 
+def fallbacks_for_channels(
+    rows: Sequence[sqlite3.Row], path: Optional[Path] = None, per_group: int = 5
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Alternative URLs for the same channel (normalized name + category)."""
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    keys = sorted({str(r["group_key"] or "") for r in rows if r["group_key"]})
+    current_ids = {str(r["id"]) for r in rows}
+    if not keys or not db_exists(path):
+        return out
+    for start in range(0, len(keys), 400):
+        chunk = keys[start : start + 400]
+        with _connect(path) as conn:
+            found = conn.execute(
+                f"""
+                SELECT c.*, COALESCE(h.status,'unknown') AS health,
+                       h.avg_kbps AS h_avg_kbps, h.stalls AS h_stalls,
+                       h.ttfb_ms AS h_ttfb_ms, h.height AS h_height
+                FROM channels c
+                LEFT JOIN channel_health h ON h.channel_id=c.id
+                WHERE c.active=1
+                  AND c.group_key IN ({','.join('?' for _ in chunk)})
+                ORDER BY c.group_key, c.priority ASC, c.name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                chunk + [max(50, len(chunk) * per_group * 4)],
+            ).fetchall()
+        for r in found:
+            if str(r["id"]) in current_ids or str(r["health"] or "") == "bad":
+                continue
+            key = str(r["group_key"])
+            bucket = out.setdefault(key, [])
+            if len(bucket) >= per_group:
+                continue
+            ch = _row_to_channel(r)
+            bucket.append({
+                "id": ch["id"],
+                "url": ch["url"],
+                "name": ch["name"],
+                "group": ch["group"],
+                "quality": ch["quality"],
+                "health": ch["health"],
+                "logo": ch["logo"],
+                "streamPath": ch["streamPath"],
+            })
+            if len(out[key]) >= per_group:
+                continue
+    return out
+
+
+def _channels_with_fallbacks(rows: Sequence[sqlite3.Row], path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    channels = []
+    for r in rows:
+        ch = _row_to_channel(r)
+        ch["groupKey"] = str(r["group_key"] or "")
+        ch["fallbacks"] = []
+        channels.append(ch)
+    fallbacks = fallbacks_for_channels(rows, path=path)
+    for ch in channels:
+        ch["fallbacks"] = fallbacks.get(ch["groupKey"]) or []
+    return channels
+
+
 def list_channels(
     category: str = "",
     quality: str = "",
@@ -839,14 +994,16 @@ def list_channels(
     qtext = (query or "").strip()
     if qtext:
         like = "%" + _like_escape(qtext.lower()) + "%"
+        nlike = "%" + _like_escape(norm_text(qtext)) + "%"
         query_clause = (
-            "(LOWER(c.name) LIKE ? ESCAPE '\\' OR LOWER(c.group_name) LIKE ? ESCAPE '\\' "
+            "(c.name_norm LIKE ? ESCAPE '\\' OR LOWER(c.name) LIKE ? ESCAPE '\\' "
+            "OR LOWER(c.group_name) LIKE ? ESCAPE '\\' "
             "OR LOWER(c.quality) LIKE ? ESCAPE '\\')"
         )
         clauses.append(query_clause)
-        params.extend([like, like, like])
+        params.extend([nlike, like, like, like])
         simple_clauses.append(query_clause)
-        simple_params.extend([like, like, like])
+        simple_params.extend([nlike, like, like, like])
 
     where = " AND ".join(clauses)
     health_rank = (
@@ -911,7 +1068,7 @@ def list_channels(
                 params + [limit, offset],
             ).fetchall()
     return {
-        "channels": [_row_to_channel(r) for r in rows],
+        "channels": _channels_with_fallbacks(rows, path=path),
         "total": total,
         "offset": offset,
         "has_more": (offset + len(rows)) < total,
@@ -933,7 +1090,7 @@ def get_channels_by_cids(
                 f"{_SELECT_CHANNEL} WHERE c.id IN ({','.join('?' for _ in chunk)})",
                 chunk,
             ).fetchall()
-        out.extend(_row_to_channel(r) for r in rows)
+        out.extend(_channels_with_fallbacks(rows, path=path))
     return out
 
 
@@ -951,7 +1108,7 @@ def get_channels_by_urls(
                 f"{_SELECT_CHANNEL} WHERE c.url IN ({','.join('?' for _ in chunk)})",
                 chunk,
             ).fetchall()
-        out.extend(_row_to_channel(r) for r in rows)
+        out.extend(_channels_with_fallbacks(rows, path=path))
     return out
 
 

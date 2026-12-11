@@ -418,6 +418,7 @@ html, body {
     letter-spacing: 0.3px;
 }
 .mc-card-badge.live { background-color: #EF4444; color: #FFFFFF; }
+.mc-card-badge.vod { background-color: #3B82F6; color: #FFFFFF; }
 .mc-card-badge.yt { background-color: #F8FAFC; color: #0B0E14; }
 .mc-card-badge.dur { left: auto; right: 8px; }
 .mc-card-iconbg {
@@ -907,6 +908,7 @@ html, body {
 .mc-sr-card .mc-sr-badge.live { color: #22C55E; }
 .mc-sr-card .mc-sr-badge.yt { color: #3B82F6; }
 .mc-sr-card .mc-sr-badge.music { color: #EAB308; }
+.mc-sr-card .mc-sr-badge.vod { color: #3B82F6; }
 .mc-sr-card .mc-sr-badge.files { color: #38BDF8; }
 .mc-search-empty { padding-top: 80px; color: #64748B; font-size: 12px; text-align: center; }
 

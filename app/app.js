@@ -192,6 +192,8 @@ var Main = {
     seekDebounceTimer: null,
     pendingDirectSeek: null,
     directSeekTimer: null,
+    fallbackIdx: 0,
+    switchingFallback: false,
     castHasNext: false,
     castQueueCount: 0,
     castQueueIndex: -1,
@@ -1203,6 +1205,8 @@ var Main = {
                 source: "iptv",
                 isVod: ch.kind === "vod" || /filme|movie|vod|série|serie/i.test(cleanGroup),
                 id: ch.id || "",
+                groupKey: ch.groupKey || "",
+                fallbacks: ch.fallbacks || [],
                 url: ch.url || "",
                 tvgId: ch.tvgId || "",
                 title: ch.name,
@@ -1582,6 +1586,8 @@ var Main = {
     },
 
     markCurrentChannelBad: function() {
+        var fbList = (this.currentChannelMeta && this.currentChannelMeta.fallbacks) || [];
+        if (this.fallbackIdx < fbList.length && this.playFallback()) return;
         var rmUrl = (this.currentChannelMeta && this.currentChannelMeta.url) ? this.currentChannelMeta.url : "";
         var rmId = (this.currentChannelMeta && this.currentChannelMeta.id) ? this.currentChannelMeta.id : "";
         if (rmUrl) {
@@ -1870,9 +1876,11 @@ var Main = {
         }
         this.pollSeq++;
         this.castMode = false;
+            this.fallbackIdx = 0;
+            this.switchingFallback = false;
             this.relatedItems = [];
             this.activeCastItem = null;
-            var badgeLbl = (it.source === "files" || String(it.streamUrl || "").indexOf("/local_stream") !== -1) ? "ARQUIVO" : "AO VIVO";
+            var badgeLbl = (it.source === "files" || String(it.streamUrl || "").indexOf("/local_stream") !== -1) ? "ARQUIVO" : (it.isVod ? "SOB DEMANDA" : "AO VIVO");
             this.openPlayer(badgeLbl, it.title || "Canal", it.streamUrl, it);
         } else {
             var mediaType = (it.kind === "cast_music") ? "music" : "video";
@@ -2539,6 +2547,31 @@ var Main = {
             try { this.videoEl.play(); } catch (e2) { logToPC("play_err=" + e2); }
         }
         this.pollStatusNow();
+    },
+
+    playFallback: function() {
+        var meta = this.currentChannelMeta || {};
+        var list = meta.fallbacks || [];
+        if (this.castMode || !list.length || this.fallbackIdx >= list.length) return false;
+        var fb = list[this.fallbackIdx++];
+        this.switchingFallback = true;
+        this.offlinePromptOpen = false;
+        if (this.videoEl) {
+            try { this.videoEl.pause(); this.videoEl.src = ""; this.videoEl.removeAttribute("src"); } catch (e) {}
+        }
+        var title = fb.name || this.currentStreamTitle || "Canal";
+        this.showLoadingPanel(
+            this.currentStreamBadge || "VIDEO",
+            title,
+            meta.quality || "AUTO",
+            "TENTANDO URL ALTERNATIVA " + this.fallbackIdx + "/" + list.length + "..."
+        );
+        var nextMeta = {};
+        for (var k in meta) if (Object.prototype.hasOwnProperty.call(meta, k)) nextMeta[k] = meta[k];
+        nextMeta.fallbacks = list;
+        nextMeta.isVod = !!meta.isVod;
+        this.openPlayer(this.currentStreamBadge || "VIDEO", title, PROXY_URL + fb.streamPath, nextMeta, false);
+        return true;
     },
 
     reconnectLiveStream: function(fromUser) {
@@ -3568,7 +3601,7 @@ var Main = {
             logToPC("video_err=" + code);
             var gotBytes = (self.lastProxyStats && self.lastProxyStats.bytes_sent > 0);
             if (!self.castMode && (!gotBytes || !IS_WEB_PREVIEW)) {
-                self.showOfflinePrompt("Canal offline ou sem resposta (" + code + ").");
+                if (!self.playFallback()) self.showOfflinePrompt("Canal offline ou sem resposta (" + code + ").");
                 return;
             }
             if (IS_WEB_PREVIEW) {
@@ -3582,7 +3615,7 @@ var Main = {
                 self.showOsd();
                 return;
             }
-            self.showOfflinePrompt("Erro de reproducao (" + code + ").");
+            if (!self.playFallback()) self.showOfflinePrompt("Erro de reproducao (" + code + ").");
         });
         this.videoEl.addEventListener("timeupdate", function() {
             var rawCur = self.videoEl.currentTime || 0;
@@ -3619,7 +3652,7 @@ var Main = {
             }
             if (self.isPlaying && self.currentStreamUrl) {
                 if (!self.hasStartedPlaying && (!self.lastProxyStats || self.lastProxyStats.bytes_sent === 0)) {
-                    self.showOfflinePrompt("Canal offline ou fora do ar.");
+                    if (!self.playFallback()) self.showOfflinePrompt("Canal offline ou fora do ar.");
                     return;
                 }
                 var playedSec = ((new Date().getTime()) - (self.playStartTs || 0)) / 1000.0;
@@ -3641,7 +3674,7 @@ var Main = {
                             self.reconnectLiveStream(false);
                         }
                     }, 1500);
-                } else {
+                } else if (!self.playFallback()) {
                     document.getElementById("osdState").innerHTML = "SINAL ENCERROU";
                     self.showLoadingPanel(
                         self.currentStreamBadge,
