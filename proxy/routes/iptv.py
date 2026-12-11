@@ -550,6 +550,32 @@ def _catalog_list_channels():
     }), 200
 
 
+@iptv_bp.route("/categories", methods=["GET"])
+def iptv_categories():
+    """Lightweight category list for the TV home screen (uses cached facets)."""
+    if not _catalog_enabled():
+        ensure_epg_loaded()
+        all_channels, _ = _collect_all_channels()
+        counts: Dict[str, int] = {}
+        for ch in all_channels:
+            g = ch.get("group") or "Outros"
+            counts[g] = counts.get(g, 0) + 1
+        cats = [{"name": k, "count": v} for k, v in counts.items()]
+    else:
+        hide_bad = request.args.get("hide_bad", "1") != "0"
+        hide_unstable = request.args.get("hide_unstable", "0") == "1"
+        facets = catalog_db.facets(hide_bad=hide_bad, hide_unstable=hide_unstable)
+        cats = [
+            {"name": str(k), "count": int(v)}
+            for k, v in (facets.get("categories") or {}).items()
+        ]
+    cats.sort(key=lambda c: (-int(c.get("count") or 0), str(c.get("name") or "").lower()))
+    fav_count = len(get_watch_map())
+    if fav_count:
+        cats.insert(0, {"name": "Favoritos", "count": fav_count})
+    return jsonify({"categories": cats[:30]}), 200
+
+
 @iptv_bp.route("/channels", methods=["GET"])
 def list_channels():
     """Return channels filtered by category, quality, search query, and health qualification."""

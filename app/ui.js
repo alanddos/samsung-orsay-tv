@@ -307,7 +307,7 @@ var UI = {
             self.home.categories = cats;
             self.applyHomeData();
         }
-        Main.xhrGet(PROXY_URL + "/api/iptv/channels?limit=1&" + ts, function(st, txt) {
+        Main.xhrGet(PROXY_URL + "/api/iptv/categories?" + ts, function(st, txt) {
             if (st === 200) { try { cats = (JSON.parse(txt) || {}).categories || []; } catch (e5) {} }
             done();
         });

@@ -21,6 +21,14 @@ try {
         }
     }
 } catch (_previewErr) {}
+if (IS_WEB_PREVIEW && !PREVIEW_PROXY && window.location) {
+    var _localHost = String(window.location.hostname || "");
+    if (_localHost === "localhost" || _localHost === "127.0.0.1") {
+        PREVIEW_PROXY = window.location.protocol + "//" + _localHost + ":7833";
+        PROXY_URL = PREVIEW_PROXY;
+        LOG_URL = PREVIEW_PROXY + "/log";
+    }
+}
 
 function readPrefKey(key) {
     try {
