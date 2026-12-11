@@ -665,6 +665,25 @@ class CastManager:
                     print(f"[OrsayCast] yt-dlp ok with client={clients or 'default'} url={url}")
                     break
             if not info:
+                # Some videos expose only a single progressive format; a strict
+                # selector then fails on every client. Retry with the best
+                # available format before giving up.
+                for clients in (None, ['android_vr'], ['android']):
+                    retry_opts = dict(ydl_opts)
+                    retry_opts['format'] = 'best'
+                    if clients:
+                        retry_opts['extractor_args'] = {'youtube': {'player_client': clients}}
+                    try:
+                        with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                            info = ydl.extract_info(url, download=False)
+                    except Exception as _e:
+                        if first_err is None:
+                            first_err = _e
+                        info = None
+                    if info:
+                        print(f"[OrsayCast] yt-dlp ok (best fallback) client={clients or 'default'} url={url}")
+                        break
+            if not info:
                 if first_err is not None:
                     raise first_err
                 raise ValueError("yt-dlp returned empty metadata")
