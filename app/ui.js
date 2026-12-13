@@ -1360,8 +1360,9 @@ var UI = {
             if (cname === "Favoritos") { favName = cname; continue; }
             normal.push(cname);
         }
-        // Show only the top categories (a 1GB TV can't hold 40 rows of 12k channels).
-        normal = normal.slice(0, 11);
+        // Many categories (Doramas, Turcas, Netflix...) live below the first
+        // few rows; keep them reachable by scrolling instead of hiding them.
+        normal = normal.slice(0, 24);
         // Place "Favoritos" a little down the list so the screen opens with the
         // sensation that there's more to scroll.
         if (favName) normal.splice(2, 0, favName);
