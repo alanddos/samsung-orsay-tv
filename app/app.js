@@ -1232,7 +1232,7 @@ var Main = {
             mapped.push({
                 kind: "direct_ts",
                 source: "iptv",
-                isVod: ch.kind === "vod" || /filme|movie|vod|série|serie/i.test(cleanGroup),
+                isVod: (ch.kind ? ch.kind === "vod" : /\.(mp4|mkv|avi|mov|m4v)(\?|$)/i.test(ch.url || "")),
                 id: ch.id || "",
                 groupKey: ch.groupKey || "",
                 fallbacks: ch.fallbacks || [],

@@ -391,6 +391,7 @@ var UI = {
             out.push({
                 kind: "direct_ts",
                 source: "iptv",
+                isVod: /\.(mp4|mkv|avi|mov|m4v)(\?|$)/i.test(f.url || ""),
                 id: f.cid || "",
                 url: f.url || "",
                 tvgId: f.tvgId || "",

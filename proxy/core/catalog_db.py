@@ -92,13 +92,19 @@ def _connect(path: Optional[Path] = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
+_SCHEMA_READY: set = set()
+
+
 def ensure_schema(path: Optional[Path] = None) -> None:
+    target = str(Path(path) if path else db_path())
+    if target in _SCHEMA_READY:
+        return
     with _connect(path) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta (
@@ -227,6 +233,7 @@ def ensure_schema(path: Optional[Path] = None) -> None:
             "CREATE INDEX IF NOT EXISTS idx_channels_name_norm ON channels(name_norm)"
         )
         conn.commit()
+    _SCHEMA_READY.add(target)
 
 
 def db_exists(path: Optional[Path] = None) -> bool:
