@@ -1475,7 +1475,8 @@ var UI = {
         var self = this;
         row.loading = true;
         this.renderAppRow(idx);
-        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=3&_t=" + new Date().getTime();
+        var isSeries = /s[eé]rie|series/i.test(row.query || "");
+        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=" + (isSeries ? 80 : 3) + "&_t=" + new Date().getTime();
         if (row.query) url += "&cat=" + encodeURIComponent(row.query);
         Main.xhrGet(url, function(st, txt) {
             row.loading = false;
@@ -1506,7 +1507,25 @@ var UI = {
                 }
                 return;
             }
-            row.items = [{ isSeeAll: true, seeAllCat: row.query, title: row.title }].concat(chans.slice(0, 3));
+            var preview = chans.slice(0, 3);
+            if (isSeries && chans.length) {
+                // Show three different series instead of episodes 1, 2, 3 of
+                // the same show.
+                var seenShows = {};
+                preview = [];
+                for (var si = 0; si < chans.length && preview.length < 3; si++) {
+                    var skey = self.seriesShowKey(chans[si].title || "");
+                    if (!skey || seenShows[skey]) continue;
+                    seenShows[skey] = 1;
+                    var showCard = chans[si];
+                    showCard.title = skey;
+                    showCard.sub = "Série";
+                    showCard.isShow = true;
+                    showCard.showKey = skey;
+                    preview.push(showCard);
+                }
+            }
+            row.items = [{ isSeeAll: true, seeAllCat: row.query, title: row.title }].concat(preview);
             self.dedupeAppRows();
             self.renderAppRow(idx);
             if (self.focusArea === "appRows" && self.app.rowIdx === idx) self.refreshFocus();
@@ -1561,6 +1580,10 @@ var UI = {
         var it = row.items[itemIdx];
         if (it.isSeeAll) {
             this.openCategory(it.seeAllCat || row.query, row.title);
+            return;
+        }
+        if (it.isShow) {
+            this.openCategory(row.query, row.title, it.showKey);
             return;
         }
         this.playItem(it, "app");
@@ -1689,9 +1712,19 @@ var UI = {
     },
 
     /* ---------- IPTV FULL CATEGORY (Ver mais) ---------- */
-    openCategory: function(catName, catTitle) {
+    openCategory: function(catName, catTitle, showKey) {
         this.app.prevItems = Main.items || [];
         this.app.prevCardIdx = Main.cardIdx || 0;
+        this.app.catPendingShowKey = showKey || "";
+        if (showKey) {
+            this.app.catSubView = "episodes";
+            this.app.catShowTitle = showKey;
+            this.app.catEpisodes = [];
+        } else {
+            this.app.catSubView = "";
+            this.app.catShowTitle = "";
+            this.app.catEpisodes = [];
+        }
         this.app.iptvView = "cat";
         this.app.catName = catName || "";
         this.app.catTitle = catTitle || catName || "";
@@ -1734,6 +1767,9 @@ var UI = {
         if (reset) { this.app.catItems = []; this.app.catOffset = 0; this.renderCategoryGrid(); }
         var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=20&offset=" + offset + "&_t=" + new Date().getTime();
         if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
+        if (this.app.catSubView === "episodes" && this.app.catShowTitle) {
+            url += "&q=" + encodeURIComponent(this.app.catShowTitle);
+        }
         Main.xhrGet(url, function(st, txt) {
             self.app.catLoading = false;
             if (st === 200) {
@@ -1745,6 +1781,16 @@ var UI = {
                     self.app.catOffset += batch.length;
                     self.app.catHasMore = !!d.has_more;
                     if (self.app.catIsSeries) self.buildSeriesShows();
+                    var pendingShow = self.app.catPendingShowKey || "";
+                    if (pendingShow && self.app.catSubView !== "episodes") {
+                        for (var si = 0; si < (self.app.catShows || []).length; si++) {
+                            if (self.seriesShowKey(self.app.catShows[si].title) === pendingShow) {
+                                self.app.catPendingShowKey = "";
+                                self.openSeriesShow(si);
+                                break;
+                            }
+                        }
+                    }
                 } catch (e) {}
             }
             self.renderCategoryGrid();
