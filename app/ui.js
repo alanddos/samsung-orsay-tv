@@ -296,10 +296,15 @@ var UI = {
         var self = this;
         var ts = "_t=" + now;
         var pending = 5;
+        var applied = false;
+        var homeTimer = null;
         var favs = [], yts = [], files = [], status = null, cats = [];
         function done() {
             pending--;
             if (pending > 0) return;
+            if (homeTimer) { clearTimeout(homeTimer); homeTimer = null; }
+            if (applied) return;
+            applied = true;
             self.home.favorites = favs;
             self.home.yt = yts;
             self.home.files = files;
@@ -307,6 +312,11 @@ var UI = {
             self.home.categories = cats;
             self.applyHomeData();
         }
+        // One slow endpoint (YouTube feed, local files) must not keep the whole
+        // home on "loading" for the 25s XHR timeout.
+        homeTimer = setTimeout(function() {
+            if (pending > 0) { pending = 0; done(); }
+        }, 8000);
         Main.xhrGet(PROXY_URL + "/api/iptv/categories?" + ts, function(st, txt) {
             if (st === 200) {
                 try {
@@ -1768,6 +1778,7 @@ var UI = {
         this.app.catHasMore = false;
         this.app.catLoading = false;
         this.app.catIsSeries = /s[eé]rie|series/i.test(catName || "");
+        this.app.catShows = [];
         this.app.catSubView = "";
         this.app.catEpisodes = [];
         this.app.cardIdx = 0;
@@ -2026,9 +2037,12 @@ var UI = {
     },
 
     activateCategoryCard: function(idx) {
-        var it = (this.app.catItems || [])[idx];
+        var items = (this.app.catSubView === "episodes")
+            ? (this.app.catEpisodes || [])
+            : (this.app.catItems || []);
+        var it = items[idx];
         if (!it) return;
-        Main.items = this.app.catItems || [];
+        Main.items = items;
         Main.cardIdx = idx;
         this.playItem(it, "app");
     },
