@@ -569,8 +569,38 @@ def iptv_categories():
             {"name": str(k), "count": int(v)}
             for k, v in (facets.get("categories") or {}).items()
         ]
-    cats.sort(key=lambda c: (-int(c.get("count") or 0), str(c.get("name") or "").lower()))
-    fav_count = len(get_watch_map())
+    watch_map = get_watch_map()
+    cat_watch: Dict[str, int] = {}
+    for entry in watch_map.values():
+        g = entry.get("group") or ""
+        if g:
+            cat_watch[g] = cat_watch.get(g, 0) + int(entry.get("watch_sec") or 0)
+    cat_scores = get_category_scores()
+    vod_words = (
+        "filme", "série", "serie", "vod", "on demand", "netflix", "amazon",
+        "disney", "premiere", "crunchy", "paramount", "apple", "globoplay",
+        "hbo", "max", "star plus", "turcas", "coreanas", "indianas", "novelas",
+    )
+
+    def _sort_key(c: Dict[str, Any]):
+        name = str(c.get("name") or "")
+        low = name.lower()
+        usage = float(cat_watch.get(name, 0)) + float(cat_scores.get(low, 0.0))
+        is_vod = any(w in low for w in vod_words)
+        is_premiere = "premiere" in low
+        has_usage = 1 if usage > 0 else 0
+        if "radios" in low or "rádios" in low:
+            tier = 3
+        elif is_vod:
+            tier = 2
+        elif (not is_premiere) and (low not in ("filmes", "series", "séries")):
+            tier = 0
+        else:
+            tier = 1
+        return (tier, -has_usage, -usage, -int(c.get("count") or 0), low)
+
+    cats.sort(key=_sort_key)
+    fav_count = len(watch_map)
     if fav_count:
         cats.insert(0, {"name": "Favoritos", "count": fav_count})
     return jsonify({"categories": cats}), 200
