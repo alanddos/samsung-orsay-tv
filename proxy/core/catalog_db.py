@@ -286,14 +286,16 @@ def classify_kind(raw_group: str, name: str, url: str) -> str:
     group = (raw_group or "").upper()
     if any(tok in group for tok in _RADIO_GROUP_TOKENS):
         return "radio"
+    # A direct media file is always on-demand, even when a sloppy group-title
+    # says "CANAIS". This keeps VOD out of routine health maintenance.
+    low_url = (url or "").lower().split("?", 1)[0]
+    if any(low_url.endswith(ext) for ext in (".mp4", ".mkv", ".avi", ".mov", ".m4v")):
+        return "vod"
     # Live markers win over "filmes" because groups such as
     # "CANAIS: FILMES E SÉRIES" are live movie channels.
     if any(tok in group for tok in _LIVE_GROUP_TOKENS):
         return "live"
     if any(tok in group for tok in _VOD_GROUP_TOKENS):
-        return "vod"
-    low_url = (url or "").lower()
-    if any(ext in low_url for ext in (".mp4", ".mkv", ".avi", ".mov", ".m4v")):
         return "vod"
     return "live"
 
@@ -1435,8 +1437,10 @@ def record_host_result(
     return {"host": host, "port": int(port), "status": status, "fail_count": fail_count}
 
 
-def mark_host_bad(host: str, port: int, path: Optional[Path] = None) -> int:
-    """Hide every channel on a provider whose TCP endpoint is confirmed dead."""
+def mark_host_bad(
+    host: str, port: int, path: Optional[Path] = None, limit: int = 250
+) -> int:
+    """Hide a bounded number of live channels on a confirmed-dead provider."""
     host = (host or "").lower()
     if not host:
         return 0
@@ -1444,22 +1448,33 @@ def mark_host_bad(host: str, port: int, path: Optional[Path] = None) -> int:
     if not db_exists(path):
         return 0
     with _connect(path) as conn:
-        conn.execute(
+        ids = [
+            str(r[0])
+            for r in conn.execute(
+                """
+                SELECT id FROM channels
+                WHERE active=1 AND kind='live' AND host=? AND port=?
+                ORDER BY priority, name LIMIT ?
+                """,
+                (host, int(port), max(1, limit)),
+            ).fetchall()
+        ]
+        rows = [
+            (cid, now, now)
+            for cid in ids
+        ]
+        conn.executemany(
             """
-            INSERT INTO channel_health(
-                channel_id,url,name,status,checked_at,updated_at
-            )
-            SELECT c.id,c.url,c.name,'bad',?,?
-            FROM channels c
-            WHERE c.active=1 AND c.host=? AND c.port=?
+            INSERT INTO channel_health(channel_id,status,checked_at,updated_at)
+            VALUES (?,'bad',?,?)
             ON CONFLICT(channel_id) DO UPDATE SET
                 status='bad',
                 checked_at=excluded.checked_at,
                 updated_at=excluded.updated_at
             """,
-            (now, now, host, int(port)),
+            rows,
         )
-        changed = conn.total_changes
+        changed = len(ids)
         conn.commit()
     invalidate_query_cache()
     return int(changed)

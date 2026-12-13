@@ -573,7 +573,7 @@ def iptv_categories():
     fav_count = len(get_watch_map())
     if fav_count:
         cats.insert(0, {"name": "Favoritos", "count": fav_count})
-    return jsonify({"categories": cats[:30]}), 200
+    return jsonify({"categories": cats}), 200
 
 
 @iptv_bp.route("/channels", methods=["GET"])
