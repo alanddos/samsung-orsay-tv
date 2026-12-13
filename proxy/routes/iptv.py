@@ -597,7 +597,10 @@ def iptv_categories():
             tier = 0
         else:
             tier = 1
-        return (tier, -has_usage, -usage, -int(c.get("count") or 0), low)
+        # Usage always wins: the categories the user actually watches/opens
+        # come first, regardless of being live or VOD. Tier only breaks ties
+        # for categories with no usage yet (live before VOD), then volume.
+        return (-has_usage, -usage, tier, -int(c.get("count") or 0), low)
 
     cats.sort(key=_sort_key)
     fav_count = len(watch_map)
