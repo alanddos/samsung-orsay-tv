@@ -1315,6 +1315,7 @@ var UI = {
             this.app.rows = [];
             this.app.rowIdx = 0;
             this.app.rowCardIdx = 0;
+            this.app.catPage = 1;
             this.app.iptvView = "rows";
             this.app.catName = "";
             this.app.catItems = [];
@@ -1360,9 +1361,14 @@ var UI = {
             if (cname === "Favoritos") { favName = cname; continue; }
             normal.push(cname);
         }
-        // Many categories (Doramas, Turcas, Netflix...) live below the first
-        // few rows; keep them reachable by scrolling instead of hiding them.
-        normal = normal.slice(0, 24);
+        // Categories are revealed in pages: the order never changes, older
+        // categories are never hidden, and the home does not render 100+ rows
+        // (and 100+ requests) at once.
+        var CAT_PAGE = 24;
+        var page = Math.max(1, parseInt(this.app.catPage, 10) || 1);
+        var totalCats = normal.length;
+        var shown = Math.min(totalCats, CAT_PAGE * page);
+        normal = normal.slice(0, shown);
         // Place "Favoritos" a little down the list so the screen opens with the
         // sensation that there's more to scroll.
         if (favName) normal.splice(2, 0, favName);
@@ -1384,20 +1390,51 @@ var UI = {
             }));
         }
         for (var k = 0; k < normal.length; k++) pushRow(normal[k]);
+        if (shown < totalCats) {
+            rows.push({
+                id: "iptv_morecats",
+                title: "Categorias",
+                kind: "morecats",
+                query: "",
+                unit: "categorias",
+                items: [{ isMoreCats: true, remaining: totalCats - shown }],
+                loaded: true,
+                loading: false,
+                total: totalCats - shown,
+                offset: 0
+            });
+        }
         this.app.rows = rows;
         if (this.app.rowIdx >= rows.length) this.app.rowIdx = Math.max(0, rows.length - 1);
         if (this.app.rowIdx < 0) this.app.rowIdx = 0;
         if (this.app.rowCardIdx < 0) this.app.rowCardIdx = 0;
     },
 
+    showMoreCategories: function() {
+        var oldLen = (this.app.rows || []).length;
+        this.app.catPage = (parseInt(this.app.catPage, 10) || 1) + 1;
+        this.buildAppRows();
+        var firstNew = Math.max(0, oldLen - 1);
+        if (firstNew >= this.app.rows.length) firstNew = Math.max(0, this.app.rows.length - 1);
+        this.app.rowIdx = firstNew;
+        this.app.rowCardIdx = 0;
+        this.focusArea = "appRows";
+        this.renderAppRows();
+        this.updateAppScroll();
+        this.refreshFocus();
+        for (var k = 0; k < 4; k++) this.ensureAppRow(firstNew + k);
+    },
+
     appRowCardHtml: function(it, id, last, rowIdx, itemIdx) {
         var cls = "mc-card" + (last ? " last" : "");
-        if (it.isSeeAll) {
+        if (it.isSeeAll || it.isMoreCats) {
             var saClick = ' onclick="UI.activateAppRowCard(' + rowIdx + ',' + itemIdx + ');"';
+            var saTitle = it.isMoreCats ? "Ver mais categorias" : "Ver mais";
+            var saSub = it.isMoreCats ? (it.remaining + " restantes") : (it.title || "Abrir");
             return '<div id="' + id + '" class="' + cls + ' mc-card-seeall"' + saClick + '>' +
                 '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic("grid") + '</div>' +
-                '<div class="mc-card-text"><div class="mc-card-title">Ver mais</div>' +
-                '<div class="mc-card-sub">' + this.esc(it.title || "Abrir") + '</div></div></div>';
+                '<div class="mc-card-text"><div class="mc-card-title">' + saTitle + '</div>' +
+                '<div class="mc-card-sub">' + this.esc(saSub) + '</div></div></div>';
         }
         var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
         var badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
@@ -1425,8 +1462,9 @@ var UI = {
 
     appRowCardsHtml: function(row, rowIdx) {
         var items = row.items || [];
-        if (row.loading && !items.length) return '<div class="mc-row-loading">Carregando...</div>';
-        if (!items.length) return '<div class="mc-row-loading">Carregando...</div>';
+        if (!items.length) {
+            return '<div class="mc-row-loading">' + (row.empty ? "Sem canais agora" : "Carregando...") + '</div>';
+        }
         var total = items.length;
         var max = Math.min(total, 4);
         var html = "";
@@ -1472,6 +1510,7 @@ var UI = {
         var rows = this.app.rows || [];
         var row = rows[idx];
         if (!row || row.loaded || row.loading) return;
+        if (row.kind === "morecats") return;
         var self = this;
         row.loading = true;
         this.renderAppRow(idx);
@@ -1490,23 +1529,15 @@ var UI = {
                 } catch (e) { chans = []; }
             }
             if (!chans.length) {
-                var at = -1;
-                for (var i = 0; i < self.app.rows.length; i++) {
-                    if (self.app.rows[i] === row) { at = i; break; }
-                }
-                if (at !== -1) {
-                    self.app.rows.splice(at, 1);
-                    if (at < self.app.rowIdx) self.app.rowIdx--;
-                    else if (at === self.app.rowIdx) {
-                        if (self.app.rowIdx >= self.app.rows.length) self.app.rowIdx = Math.max(0, self.app.rows.length - 1);
-                        self.app.rowCardIdx = 0;
-                    }
-                    self.renderAppRows();
-                    self.updateAppScroll();
-                    self.refreshFocus();
-                }
+                // Keep the row in place and show an empty state. Splicing it
+                // out made categories "disappear" and shifted the whole home.
+                row.empty = true;
+                row.loaded = true;
+                row.items = [];
+                self.renderAppRow(idx);
                 return;
             }
+            row.empty = false;
             var preview = chans.slice(0, 3);
             if (isSeries && chans.length) {
                 // Show three different series instead of episodes 1, 2, 3 of
@@ -1541,7 +1572,7 @@ var UI = {
             var kept = [];
             for (var j = 0; j < row.items.length; j++) {
                 var it = row.items[j];
-                if (it.isSeeAll) { kept.push(it); continue; }
+                if (it.isSeeAll || it.isMoreCats) { kept.push(it); continue; }
                 var key = it.id || it.url || it.title;
                 if (!key || seen[key]) continue;
                 seen[key] = 1;
@@ -1578,6 +1609,10 @@ var UI = {
         this.app.rowIdx = rowIdx;
         this.app.rowCardIdx = itemIdx;
         var it = row.items[itemIdx];
+        if (it.isMoreCats) {
+            this.showMoreCategories();
+            return;
+        }
         if (it.isSeeAll) {
             this.openCategory(it.seeAllCat || row.query, row.title);
             return;
@@ -1780,7 +1815,7 @@ var UI = {
                     else self.app.catItems = self.app.catItems.concat(batch);
                     self.app.catOffset += batch.length;
                     self.app.catHasMore = !!d.has_more;
-                    if (self.app.catIsSeries) self.buildSeriesShows();
+                    if (self.app.catIsSeries && self.app.catSubView !== "episodes") self.buildSeriesShows();
                     var pendingShow = self.app.catPendingShowKey || "";
                     if (pendingShow && self.app.catSubView !== "episodes") {
                         for (var si = 0; si < (self.app.catShows || []).length; si++) {
@@ -1847,11 +1882,35 @@ var UI = {
         else this.activateCategoryCard(idx);
     },
 
+    episodeSortKey: function(title) {
+        var t = String(title || "");
+        var m = t.match(/S(\d{1,2})\s*E(\d{1,3})/i);
+        if (m) return [parseInt(m[1], 10), parseInt(m[2], 10)];
+        m = t.match(/(?:ep\.?|epis[oó]dio)\s*(\d+)/i);
+        if (m) return [1, parseInt(m[1], 10)];
+        return [99, 9999];
+    },
+
+    sortEpisodes: function(list) {
+        var dec = [];
+        for (var i = 0; i < list.length; i++) {
+            dec.push({ it: list[i], k: this.episodeSortKey(list[i].title || ""), i: i });
+        }
+        dec.sort(function(a, b) {
+            if (a.k[0] !== b.k[0]) return a.k[0] - b.k[0];
+            if (a.k[1] !== b.k[1]) return a.k[1] - b.k[1];
+            return a.i - b.i;
+        });
+        var out = [];
+        for (var j = 0; j < dec.length; j++) out.push(dec[j].it);
+        return out;
+    },
+
     openSeriesShow: function(idx) {
         var show = (this.app.catShows || [])[idx];
         if (!show) return;
         this.app.catShowTitle = show.title;
-        this.app.catEpisodes = show.items.slice();
+        this.app.catEpisodes = this.sortEpisodes(show.items.slice());
         this.app.catSubView = "episodes";
         this.app.cardIdx = 0;
         this.focusArea = "catGrid";
@@ -1859,6 +1918,35 @@ var UI = {
         this.renderCategoryGrid();
         this.updateCategoryScroll();
         this.refreshFocus();
+        this.loadShowEpisodes(show.title);
+    },
+
+    loadShowEpisodes: function(title) {
+        // The category page only carries a slice of episodes. Fetch the whole
+        // show so "next episode" does not stop at the page boundary.
+        var self = this;
+        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=500&_t=" + new Date().getTime();
+        if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
+        url += "&q=" + encodeURIComponent(title || "");
+        Main.xhrGet(url, function(st, txt) {
+            if (st !== 200) return;
+            if (self.app.catSubView !== "episodes" || self.app.catShowTitle !== title) return;
+            try {
+                var d = JSON.parse(txt) || {};
+                var batch = Main.mapIptvArray(d.channels || []);
+                var episodes = [];
+                for (var i = 0; i < batch.length; i++) {
+                    if (self.seriesShowKey(batch[i].title || "") === title) episodes.push(batch[i]);
+                }
+                if (!episodes.length) return;
+                self.app.catEpisodes = self.sortEpisodes(episodes);
+                Main.items = self.app.catEpisodes;
+                if (self.app.cardIdx >= episodes.length) self.app.cardIdx = Math.max(0, episodes.length - 1);
+                self.renderCategoryGrid();
+                self.updateCategoryScroll();
+                self.refreshFocus();
+            } catch (e) {}
+        });
     },
 
     closeSeriesShow: function() {
@@ -1880,9 +1968,14 @@ var UI = {
         var showMode = this.app.catIsSeries && this.app.catSubView !== "episodes";
         var items = showMode ? (this.app.catShows || [])
             : (this.app.catSubView === "episodes" ? (this.app.catEpisodes || []) : (this.app.catItems || []));
-        var headTitle = showMode ? this.app.catTitle : ("Séries • " + (this.app.catShowTitle || ""));
+        var headTitle = showMode
+            ? this.app.catTitle
+            : (this.app.catSubView === "episodes"
+                ? ("Séries • " + (this.app.catShowTitle || ""))
+                : this.app.catTitle);
+        var backLabel = (this.app.catSubView === "episodes") ? "Todas as séries" : "Voltar";
         var html = '<div class="mc-sec-head" style="margin:0 0 8px 0;">' +
-            '<span id="catBackBtn" onclick="UI.catBackAction();">' + (showMode ? "Voltar" : "Todas as séries") + '</span>' +
+            '<span id="catBackBtn" onclick="UI.catBackAction();">' + backLabel + '</span>' +
             '<span id="catSearchBtn" onclick="UI.openCategorySearch();">Buscar</span>' +
             '<span class="mc-sec-meta">' + this.esc(headTitle || "") + (items.length ? " (" + items.length + ")" : "") + '</span></div>';
         if (!items.length) {
@@ -1900,7 +1993,7 @@ var UI = {
         }
         if (this.app.catLoading) {
             html += '<div class="mc-grid-load">Carregando mais canais...</div>';
-        } else if (this.app.catHasMore) {
+        } else if (this.app.catHasMore && this.app.catSubView !== "episodes") {
             html += '<div class="mc-grid-load">Continue descendo para carregar mais</div>';
         }
         grid.innerHTML = html;
@@ -1947,7 +2040,9 @@ var UI = {
     updateCategoryScroll: function() {
         var el = document.getElementById("appGridScroll");
         if (!el) return;
-        var items = this.app.catItems || [];
+        var items = (this.app.catSubView === "episodes")
+            ? (this.app.catEpisodes || [])
+            : (this.app.catIsSeries ? (this.app.catShows || []) : (this.app.catItems || []));
         var rowH = 118;
         var cols = 4;
         var totalRows = Math.ceil(items.length / cols);
@@ -2941,7 +3036,10 @@ var UI = {
             }
             if (a === "catGrid") {
                 var citems = this.app.catItems || [];
-                var cn = citems.length;
+                var vis = (this.app.catSubView === "episodes")
+                    ? (this.app.catEpisodes || [])
+                    : (this.app.catIsSeries ? (this.app.catShows || []) : citems);
+                var cn = vis.length;
                 if (l) {
                     if (this.app.cardIdx > 0) this.app.cardIdx--;
                 } else if (r) {
@@ -2952,7 +3050,7 @@ var UI = {
                     else { this.focusArea = "catHead"; this.app.catHeadIdx = 0; }
                 } else if (d) {
                     if (this.app.cardIdx + 4 < cn) this.app.cardIdx += 4;
-                    else if (this.app.catHasMore && !this.app.catLoading) {
+                    else if (this.app.catSubView !== "episodes" && this.app.catHasMore && !this.app.catLoading) {
                         var self = this;
                         var before = cn;
                         this.loadMoreCategory(false, function() {
@@ -2965,7 +3063,7 @@ var UI = {
                 }
                 this.updateCategoryScroll();
                 this.refreshFocus();
-                if (this.app.cardIdx >= cn - 4 && this.app.catHasMore && !this.app.catLoading) this.loadMoreCategory(false);
+                if (this.app.cardIdx >= cn - 4 && this.app.catSubView !== "episodes" && this.app.catHasMore && !this.app.catLoading) this.loadMoreCategory(false);
                 return false;
             }
             if (a === "appRows") {

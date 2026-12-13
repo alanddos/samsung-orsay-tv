@@ -151,6 +151,8 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                             name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_channels_kind
                 ON channels(active, kind);
+            CREATE INDEX IF NOT EXISTS idx_channels_quality
+                ON channels(active, quality);
             CREATE INDEX IF NOT EXISTS idx_channels_source
                 ON channels(source_key);
             CREATE INDEX IF NOT EXISTS idx_channels_host
@@ -697,13 +699,33 @@ def _quality_clause(quality_filter: str) -> Tuple[Optional[str], List[Any]]:
 
 
 _FACETS_CACHE: Dict[Any, Tuple[float, Dict[str, Dict[str, int]]]] = {}
+_BASE_FACETS_CACHE: Dict[str, Tuple[float, Dict[str, Dict[str, int]]]] = {}
 _STATS_CACHE: Dict[str, Tuple[float, Dict[str, int]]] = {}
 _QUERY_CACHE_TTL = 20.0
+_FACETS_TTL = 300.0
+_BASE_FACETS_TTL = 3600.0
 
 
 def invalidate_query_cache() -> None:
-    """Drop cached aggregates after catalog/health writes."""
+    """Drop cached aggregates after catalog writes."""
     _FACETS_CACHE.clear()
+    _BASE_FACETS_CACHE.clear()
+    _STATS_CACHE.clear()
+    try:
+        with _connect() as conn:
+            conn.execute("DELETE FROM meta WHERE key='base_facets_v1'")
+            conn.commit()
+    except Exception:
+        pass
+
+
+def invalidate_health_cache() -> None:
+    """Drop only health-dependent aggregates, keeping category facets.
+
+    The catalog checker writes health batches continuously. Clearing the
+    facets cache on every batch forced a full GROUP BY over 600k rows and made
+    the categories endpoint take seconds. Facets already expire by TTL.
+    """
     _STATS_CACHE.clear()
 
 
@@ -761,42 +783,100 @@ def facets(
     hide_unstable: bool = False,
     path: Optional[Path] = None,
 ) -> Dict[str, Dict[str, int]]:
-    """Return category and quality counts for the visible catalog."""
+    """Return category and quality counts for the visible catalog.
+
+    Counting is done from the index-only base totals and then adjusted by the
+    (small) health table. Joining 600k channels against health forced a full
+    scan and took seconds on every cache expiry.
+    """
     key = (str(path or db_path()), bool(hide_bad), bool(hide_unstable))
     cached = _FACETS_CACHE.get(key)
-    if cached and (time.time() - cached[0]) < _QUERY_CACHE_TTL:
+    if cached and (time.time() - cached[0]) < _FACETS_TTL:
         return cached[1]
     if not db_exists(path):
         result = {"categories": {}, "qualities": {}}
         _FACETS_CACHE[key] = (time.time(), result)
         return result
     with _connect(path) as conn:
-        vis, params = _visibility_clauses(hide_bad, hide_unstable)
-        where = " AND ".join(vis)
-        cats = conn.execute(
-            f"""
-            SELECT c.group_name, COUNT(*) AS n
-            FROM channels c
-            LEFT JOIN channel_health h ON h.channel_id=c.id
-            WHERE {where}
-            GROUP BY c.group_name
-            """,
-            params,
-        ).fetchall()
-        quals = conn.execute(
-            f"""
-            SELECT c.quality, COUNT(*) AS n
-            FROM channels c
-            LEFT JOIN channel_health h ON h.channel_id=c.id
-            WHERE {where}
-            GROUP BY c.quality
-            """,
-            params,
-        ).fetchall()
-    result = {
-        "categories": {str(r[0]): int(r[1]) for r in cats},
-        "qualities": {str(r[0]): int(r[1]) for r in quals},
-    }
+        base_key = str(path or db_path())
+        base = _BASE_FACETS_CACHE.get(base_key)
+        if not base or (time.time() - base[0]) >= _BASE_FACETS_TTL:
+            stored = None
+            try:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='base_facets_v1'"
+                ).fetchone()
+                if row and row[0]:
+                    stored = json.loads(row[0])
+            except Exception:
+                stored = None
+            if (
+                isinstance(stored, dict)
+                and isinstance(stored.get("categories"), dict)
+                and isinstance(stored.get("qualities"), dict)
+            ):
+                base = (time.time(), stored)
+            else:
+                base_cats = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute(
+                        "SELECT c.group_name, COUNT(*) FROM channels c "
+                        "INDEXED BY idx_channels_group "
+                        "WHERE c.active=1 GROUP BY c.group_name"
+                    ).fetchall()
+                }
+                base_quals = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute(
+                        "SELECT c.quality, COUNT(*) FROM channels c "
+                        "WHERE c.active=1 GROUP BY c.quality"
+                    ).fetchall()
+                }
+                base = (
+                    time.time(),
+                    {"categories": base_cats, "qualities": base_quals},
+                )
+                try:
+                    conn.execute(
+                        "INSERT INTO meta(key,value) VALUES('base_facets_v1',?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (json.dumps(base[1]),),
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
+            _BASE_FACETS_CACHE[base_key] = base
+        cats = dict(base[1]["categories"])
+        quals = dict(base[1]["qualities"])
+        excluded = set()
+        if hide_bad:
+            excluded.add("bad")
+        if hide_unstable:
+            excluded.add("unstable")
+        if excluded:
+            # Health has only a few thousand rows; start from it and probe the
+            # channel by primary key. CROSS JOIN prevents SQLite from inverting
+            # the order and scanning all 600k channels.
+            rows = conn.execute(
+                "SELECT c.group_name, c.quality, h.status, COUNT(*) "
+                "FROM channel_health h CROSS JOIN channels c "
+                "WHERE c.id=h.channel_id AND c.active=1 "
+                "GROUP BY c.group_name, c.quality, h.status"
+            ).fetchall()
+            for r in rows:
+                status = str(r[2] or "unknown")
+                if status not in excluded:
+                    continue
+                n = int(r[3] or 0)
+                g = str(r[0])
+                q = str(r[1])
+                if g in cats:
+                    cats[g] -= n
+                if q in quals:
+                    quals[q] -= n
+            cats = {k: v for k, v in cats.items() if v > 0}
+            quals = {k: v for k, v in quals.items() if v > 0}
+    result = {"categories": cats, "qualities": quals}
     _FACETS_CACHE[key] = (time.time(), result)
     return result
 
@@ -1264,7 +1344,7 @@ def upsert_health_records(
             rows,
         )
         conn.commit()
-    invalidate_query_cache()
+    invalidate_health_cache()
     return len(rows)
 
 
@@ -1476,7 +1556,7 @@ def mark_host_bad(
         )
         changed = len(ids)
         conn.commit()
-    invalidate_query_cache()
+    invalidate_health_cache()
     return int(changed)
 
 
