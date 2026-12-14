@@ -269,6 +269,24 @@ def norm_text(value: str) -> str:
     return "".join(c for c in text if not unicodedata.combining(c)).lower().strip()
 
 
+_SERIES_EP_SUFFIX_RE = re.compile(r"\s*[ST]\d{1,2}\s*E\d{1,3}.*$", re.I)
+_SERIES_ALT_EP_RE = re.compile(r"\s+\d{1,2}\s*x\s*\d{1,3}.*$", re.I)
+_SERIES_EP_WORD_RE = re.compile(r"\s*\b(?:ep\.?|epis[oó]dio)\s*\d+.*$", re.I)
+_SERIES_YEAR_RE = re.compile(r"\s*\(\s*\d{4}\s*\)")
+_SERIES_SEP_RE = re.compile(r"[\s\-–—:|•]+$")
+_SERIES_SPACES_RE = re.compile(r"\s+")
+
+
+def series_show_key(title: str) -> str:
+    """Show name behind an episode title (mirrors UI.seriesShowKey)."""
+    text = _SERIES_EP_SUFFIX_RE.sub("", str(title or ""))
+    text = _SERIES_ALT_EP_RE.sub("", text)
+    text = _SERIES_EP_WORD_RE.sub("", text)
+    text = _SERIES_YEAR_RE.sub("", text)
+    text = _SERIES_SPACES_RE.sub(" ", text).strip()
+    return _SERIES_SEP_RE.sub("", text).strip()
+
+
 def channel_group_key(name: str, group: str) -> str:
     """Stable key for equivalent channels across providers (name + category)."""
     raw = norm_text(name) + "|" + norm_text(group)
@@ -710,7 +728,7 @@ _BASE_FACETS_CACHE: Dict[str, Tuple[float, Dict[str, Dict[str, int]]]] = {}
 _STATS_CACHE: Dict[str, Tuple[float, Dict[str, int]]] = {}
 _QUERY_CACHE_TTL = 20.0
 _FACETS_TTL = 300.0
-_BASE_FACETS_TTL = 3600.0
+_BASE_FACETS_TTL = 86400.0
 
 
 def invalidate_query_cache() -> None:
@@ -718,9 +736,12 @@ def invalidate_query_cache() -> None:
     _FACETS_CACHE.clear()
     _BASE_FACETS_CACHE.clear()
     _STATS_CACHE.clear()
+    _SERIES_CACHE.clear()
     try:
         with _connect() as conn:
             conn.execute("DELETE FROM meta WHERE key='base_facets_v1'")
+            conn.execute("DELETE FROM meta WHERE key='base_facets_v2'")
+            conn.execute("DELETE FROM meta WHERE key='series_cache_v1'")
             conn.commit()
     except Exception:
         pass
@@ -811,7 +832,7 @@ def facets(
             stored = None
             try:
                 row = conn.execute(
-                    "SELECT value FROM meta WHERE key='base_facets_v1'"
+                    "SELECT value FROM meta WHERE key='base_facets_v2'"
                 ).fetchone()
                 if row and row[0]:
                     stored = json.loads(row[0])
@@ -827,9 +848,10 @@ def facets(
                 base_cats = {
                     str(r[0]): int(r[1])
                     for r in conn.execute(
-                        "SELECT c.group_name, COUNT(*) FROM channels c "
-                        "INDEXED BY idx_channels_group "
-                        "WHERE c.active=1 GROUP BY c.group_name"
+                        "SELECT MAX(c.group_name), COUNT(*) FROM channels c "
+                        "INDEXED BY idx_channels_group_order "
+                        "WHERE c.active=1 "
+                        "GROUP BY c.group_name COLLATE NOCASE"
                     ).fetchall()
                 }
                 base_quals = {
@@ -845,7 +867,7 @@ def facets(
                 )
                 try:
                     conn.execute(
-                        "INSERT INTO meta(key,value) VALUES('base_facets_v1',?) "
+                        "INSERT INTO meta(key,value) VALUES('base_facets_v2',?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (json.dumps(base[1]),),
                     )
@@ -868,24 +890,34 @@ def facets(
                 "SELECT c.group_name, c.quality, h.status, COUNT(*) "
                 "FROM channel_health h CROSS JOIN channels c "
                 "WHERE c.id=h.channel_id AND c.active=1 "
-                "GROUP BY c.group_name, c.quality, h.status"
+                "GROUP BY c.group_name COLLATE NOCASE, c.quality, h.status"
             ).fetchall()
+            by_lower = {str(k).lower(): str(k) for k in cats}
             for r in rows:
                 status = str(r[2] or "unknown")
                 if status not in excluded:
                     continue
                 n = int(r[3] or 0)
                 g = str(r[0])
+                gkey = by_lower.get(g.lower())
                 q = str(r[1])
-                if g in cats:
-                    cats[g] -= n
+                if gkey and gkey in cats:
+                    cats[gkey] = max(0, cats[gkey] - n)
                 if q in quals:
-                    quals[q] -= n
-            cats = {k: v for k, v in cats.items() if v > 0}
+                    quals[q] = max(0, quals[q] - n)
+            # Keep categories that lost every visible channel: dropping them
+            # made Dorama/Turcas/Netflix disappear from the home entirely.
+            # They render as "Sem canais agora" and stay reachable.
             quals = {k: v for k, v in quals.items() if v > 0}
     result = {"categories": cats, "qualities": quals}
     _FACETS_CACHE[key] = (time.time(), result)
     return result
+
+
+def _logo_proxy_url(logo: str) -> str:
+    if not logo:
+        return ""
+    return "/logo?b64=" + base64.b64encode(str(logo).encode("utf-8")).decode("ascii")
 
 
 def _row_to_channel(row: sqlite3.Row) -> Dict[str, Any]:
@@ -893,9 +925,7 @@ def _row_to_channel(row: sqlite3.Row) -> Dict[str, Any]:
     name = row["name"] or "Canal"
     group = row["group_name"] or "Outros"
     logo = row["logo"] or ""
-    logo_proxy = ""
-    if logo:
-        logo_proxy = "/logo?b64=" + base64.b64encode(logo.encode("utf-8")).decode("ascii")
+    logo_proxy = _logo_proxy_url(logo)
     b64_stream = base64.b64encode(url.encode("utf-8")).decode("ascii")
     stream_path = (
         f"/stream.ts?b64={b64_stream}"
@@ -1161,6 +1191,114 @@ def list_channels(
         "total": total,
         "offset": offset,
         "has_more": (offset + len(rows)) < total,
+    }
+
+
+_SERIES_CACHE: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]] = {}
+_SERIES_CACHE_TTL = 3600.0
+_SERIES_META_KEY = "series_cache_v1"
+
+
+def _series_cache_read(conn: sqlite3.Connection) -> Dict[str, Any]:
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key=?", (_SERIES_META_KEY,)
+        ).fetchone()
+        if row and row[0]:
+            data = json.loads(row[0])
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _series_cache_write(conn: sqlite3.Connection, data: Dict[str, Any]) -> None:
+    now = int(time.time())
+    # Drop stale categories so the meta row cannot grow forever.
+    data = {
+        k: v
+        for k, v in data.items()
+        if isinstance(v, dict) and now - int(v.get("at") or 0) < 21600
+    }
+    if len(data) > 20:
+        keep = sorted(data.items(), key=lambda kv: -int(kv[1].get("at") or 0))[:20]
+        data = dict(keep)
+    try:
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_SERIES_META_KEY, json.dumps(data, ensure_ascii=False)),
+        )
+        conn.commit()
+    except Exception:
+        pass
+
+
+def list_series(
+    category: str = "", limit: int = 0, path: Optional[Path] = None
+) -> Dict[str, Any]:
+    """Distinct shows in a category, with episode counts.
+
+    The grouping is computed once per category and persisted in meta; health
+    changes never alter the show list, while catalog imports clear the cache.
+    """
+    cat = (category or "").strip()
+    if not cat or not db_exists(path):
+        return {"shows": [], "total": 0}
+    cache_key = (str(path or db_path()), norm_text(cat))
+    hit = _SERIES_CACHE.get(cache_key)
+    if hit and (time.time() - hit[0]) < _SERIES_CACHE_TTL:
+        shows = hit[1]
+        return {
+            "shows": shows[:limit] if limit > 0 else shows,
+            "total": len(shows),
+        }
+    with _connect(path) as conn:
+        stored = _series_cache_read(conn)
+        entry = stored.get(cache_key[1])
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("shows"), list)
+            and (time.time() - float(entry.get("at") or 0)) < _SERIES_CACHE_TTL
+        ):
+            shows = entry["shows"]
+            _SERIES_CACHE[cache_key] = (time.time(), shows)
+            return {
+                "shows": shows[:limit] if limit > 0 else shows,
+                "total": len(shows),
+            }
+        rows = conn.execute(
+            "SELECT c.name, c.logo FROM channels c "
+            "WHERE c.active=1 AND c.group_name = ? COLLATE NOCASE",
+            (cat,),
+        ).fetchall()
+        shows_map: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            key = series_show_key(row[0] or "")
+            if not key:
+                continue
+            item = shows_map.get(key)
+            if item is None:
+                shows_map[key] = {
+                    "title": key,
+                    "count": 1,
+                    "logo": _logo_proxy_url(row[1] or ""),
+                }
+            else:
+                item["count"] += 1
+                if not item["logo"] and row[1]:
+                    item["logo"] = _logo_proxy_url(row[1])
+        shows = sorted(
+            shows_map.values(),
+            key=lambda s: (-int(s.get("count") or 0), norm_text(s.get("title") or "")),
+        )
+        stored[cache_key[1]] = {"at": int(time.time()), "shows": shows}
+        _series_cache_write(conn, stored)
+    _SERIES_CACHE[cache_key] = (time.time(), shows)
+    return {
+        "shows": shows[:limit] if limit > 0 else shows,
+        "total": len(shows),
     }
 
 

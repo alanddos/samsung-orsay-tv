@@ -443,13 +443,13 @@ def _catalog_list_channels():
             ch = by_cid.get(cid)
             group = (ch or {}).get("group") or entry.get("group") or ""
             if group:
-                cat_watch[group] = cat_watch.get(group, 0) + int(entry.get("watch_sec") or 0)
+                cat_watch[group.strip().lower()] = cat_watch.get(group.strip().lower(), 0) + int(entry.get("watch_sec") or 0)
     cat_scores = get_category_scores()
 
     def _cat_sort_key(kv: Tuple[str, int]) -> Tuple[int, float, int, int, str]:
         cname, ccount = kv
         low = cname.strip().lower()
-        usage = float(cat_watch.get(cname, 0)) + cat_scores.get(low, 0.0)
+        usage = float(cat_watch.get(cname.strip().lower(), 0)) + cat_scores.get(low, 0.0)
         is_premiere = 1 if "premiere" in low else 0
         has_usage = 1 if usage > 0 else 0
         if "radios" in low or "rádios" in low:
@@ -574,7 +574,8 @@ def iptv_categories():
     for entry in watch_map.values():
         g = entry.get("group") or ""
         if g:
-            cat_watch[g] = cat_watch.get(g, 0) + int(entry.get("watch_sec") or 0)
+            gkey = g.strip().lower()
+            cat_watch[gkey] = cat_watch.get(gkey, 0) + int(entry.get("watch_sec") or 0)
     cat_scores = get_category_scores()
     vod_words = (
         "filme", "série", "serie", "vod", "on demand", "netflix", "amazon",
@@ -585,7 +586,7 @@ def iptv_categories():
     def _sort_key(c: Dict[str, Any]):
         name = str(c.get("name") or "")
         low = name.lower()
-        usage = float(cat_watch.get(name, 0)) + float(cat_scores.get(low, 0.0))
+        usage = float(cat_watch.get(name.strip().lower(), 0)) + float(cat_scores.get(low, 0.0))
         is_vod = any(w in low for w in vod_words)
         is_premiere = "premiere" in low
         has_usage = 1 if usage > 0 else 0
@@ -665,7 +666,8 @@ def list_channels():
         ch["watchSec"] = w_sec
         ch["watchLabel"] = fmt_watch_time(w_sec) if w_sec > 0 else ""
         if w_sec > 0:
-            cat_watch[ch["group"]] = cat_watch.get(ch["group"], 0) + w_sec
+            gkey = ch["group"].strip().lower()
+            cat_watch[gkey] = cat_watch.get(gkey, 0) + w_sec
         visible_base.append(ch)
 
     # Category & quality facets derived from active non-bad channels
@@ -735,7 +737,7 @@ def list_channels():
     def _cat_sort_key(kv: Tuple[str, int]) -> Tuple[int, float, int, int, str]:
         cname, ccount = kv
         low = cname.strip().lower()
-        usage = float(cat_watch.get(cname, 0)) + cat_scores.get(low, 0.0)
+        usage = float(cat_watch.get(cname.strip().lower(), 0)) + cat_scores.get(low, 0.0)
         is_premiere = 1 if "premiere" in low else 0
         has_usage = 1 if usage > 0 else 0
         if "radios" in low or "rádios" in low:
@@ -799,6 +801,52 @@ def list_channels():
         },
         "sources": _load_sources(),
         "errors": errors,
+    }), 200
+
+
+@iptv_bp.route("/series", methods=["GET"])
+def list_series_shows():
+    """Distinct show names (and episode counts) for a series category."""
+    category_filter = (request.args.get("cat") or "").strip()
+    if not category_filter:
+        return jsonify({"shows": [], "total": 0}), 200
+    try:
+        limit = min(500, max(0, int(request.args.get("limit", "0") or 0)))
+    except (TypeError, ValueError):
+        limit = 0
+    if _catalog_enabled():
+        result = catalog_db.list_series(category_filter, limit=limit)
+        return jsonify(result), 200
+    all_channels, _errors = _collect_all_channels()
+    hide_bad = request.args.get("hide_bad", "1") != "0"
+    cf = category_filter.lower()
+    shows_map: Dict[str, Dict[str, Any]] = {}
+    for ch in all_channels:
+        if hide_bad and ch.get("health") == "bad":
+            continue
+        if (ch.get("group") or "").lower() != cf:
+            continue
+        key = catalog_db.series_show_key(ch.get("name") or "")
+        if not key:
+            continue
+        item = shows_map.get(key)
+        if item is None:
+            shows_map[key] = {
+                "title": key,
+                "count": 1,
+                "logo": ch.get("logo") or "",
+            }
+        else:
+            item["count"] += 1
+            if not item["logo"] and ch.get("logo"):
+                item["logo"] = ch["logo"]
+    shows = sorted(
+        shows_map.values(),
+        key=lambda s: (-int(s.get("count") or 0), catalog_db.norm_text(s.get("title") or "")),
+    )
+    return jsonify({
+        "shows": shows[:limit] if limit > 0 else shows,
+        "total": len(shows),
     }), 200
 
 
