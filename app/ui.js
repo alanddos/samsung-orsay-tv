@@ -1451,6 +1451,14 @@ var UI = {
         if (this.app.rowCardIdx < 0) this.app.rowCardIdx = 0;
     },
 
+    categoryCount: function(name) {
+        var cc = Main.iptvCategoryCounts || [];
+        for (var i = 0; i < cc.length; i++) {
+            if (cc[i] && cc[i].name === name) return parseInt(cc[i].count, 10) || 0;
+        }
+        return -1;
+    },
+
     showMoreCategories: function() {
         var oldLen = (this.app.rows || []).length;
         this.app.catPage = (parseInt(this.app.catPage, 10) || 1) + 1;
@@ -1552,6 +1560,18 @@ var UI = {
         var row = rows[idx];
         if (!row || row.loaded || row.loading) return;
         if (row.kind === "morecats") return;
+        if (row.kind === "iptv_cat" && this.categoryCount(row.query) === 0) {
+            // The facets endpoint already says every channel in this category
+            // is hidden/bad. Don't ask /series: it groups the raw catalog and
+            // would show shows whose episodes are all inaccessible.
+            row.loading = false;
+            row.loaded = true;
+            row.empty = true;
+            row.items = [];
+            row.total = 0;
+            this.renderAppRow(idx);
+            return;
+        }
         var self = this;
         row.loading = true;
         this.renderAppRow(idx);
@@ -1855,6 +1875,7 @@ var UI = {
         this.app.catSubView = "";
         this.app.catShowTitle = "";
         this.renderApp(true);
+        if (this.categoryCount(catName) === 0) return;
         if (this.app.catIsSeries) this.loadSeriesShows();
         else this.loadMoreCategory(true);
     },
