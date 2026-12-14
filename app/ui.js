@@ -53,7 +53,15 @@ var UI = {
         catItems: [],
         catOffset: 0,
         catHasMore: false,
-        catLoading: false
+        catLoading: false,
+        catShowLimit: 80,
+        catEpisodes: [],
+        catEpsTotal: 0,
+        catEpsOffset: 0,
+        catEpLimit: 100,
+        catEpsHasMore: false,
+        catEpsLoading: false,
+        catToken: 0
     },
     settings: {
         tab: "iptv",
@@ -461,6 +469,11 @@ var UI = {
         this.buildHomeRows();
         this.home.loaded = new Date().getTime();
         this.renderHome();
+        if (this.screen === "app" && this.app.tab === 1 && this.app.iptvView === "rows") {
+            // Opened straight on ?screen=iptv: the category list arrives with
+            // the home payload, so draw the rows as soon as it is available.
+            this.renderApp(true);
+        }
         this.startViewerPoll();
         if (!hero && this.proxyReady) this.fetchFallbackHero();
     },
@@ -503,7 +516,7 @@ var UI = {
         var badge = "";
         var iconName = "movie";
         if (it.source === "iptv" || (it.kind === "direct_ts" && it.source !== "files")) {
-            badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
+            badge = it.isShow ? '<span class="mc-card-badge vod">SÉRIE</span>' : '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
             iconName = "tv";
         } else if (it.source === "youtube") {
             badge = '<span class="mc-card-badge yt">YOUTUBE</span>';
@@ -945,7 +958,7 @@ var UI = {
         var badge = "";
         var iconName = "movie";
         if (it.source === "iptv" || it.kind === "direct_ts" && it.source !== "files") {
-            badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
+            badge = it.isShow ? '<span class="mc-card-badge vod">SÉRIE</span>' : '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
             iconName = "tv";
         } else if (it.source === "youtube") {
             badge = '<span class="mc-card-badge yt">YOUTUBE</span>';
@@ -1014,6 +1027,13 @@ var UI = {
             this.app.iptvView = "rows";
             this.app.catName = "";
             this.app.catItems = [];
+            this.app.catShows = [];
+            this.app.catSubView = "";
+            this.app.catEpsTotal = 0;
+            this.app.catEpsOffset = 0;
+            this.app.catEpsHasMore = false;
+            this.app.catEpsLoading = false;
+            this.app.catLoading = false;
         } else if (tab === 0) {
             this.focusArea = "grid";
             this.app.cardIdx = 0;
@@ -1024,7 +1044,9 @@ var UI = {
         var q = "";
         if (tab === 0) q = (Main.tabQueries && Main.tabQueries[0]) ? Main.tabQueries[0] : "";
         if (tab === 2) q = "";
-        Main.loadTab(tab, q);
+        // The IPTV tab is rendered from /categories + /series by this UI; the
+        // legacy loadTab would fetch 300 channels and throw them away.
+        if (tab !== 1) Main.loadTab(tab, q);
         this.renderApp(true);
     },
 
@@ -1327,11 +1349,19 @@ var UI = {
             this.app.rowIdx = 0;
             this.app.rowCardIdx = 0;
             this.app.catPage = 1;
+            this.app.catToken = (parseInt(this.app.catToken, 10) || 0) + 1;
             this.app.iptvView = "rows";
             this.app.catName = "";
             this.app.catItems = [];
+            this.app.catShows = [];
+            this.app.catSubView = "";
+            this.app.catEpsTotal = 0;
+            this.app.catEpsOffset = 0;
+            this.app.catEpsHasMore = false;
+            this.app.catEpsLoading = false;
+            this.app.catLoading = false;
         }
-        Main.loadTab(tab, q);
+        if (tab !== 1) Main.loadTab(tab, q);
         this.renderApp(true);
     },
 
@@ -1448,7 +1478,7 @@ var UI = {
                 '<div class="mc-card-sub">' + this.esc(saSub) + '</div></div></div>';
         }
         var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
-        var badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
+        var badge = it.isShow ? '<span class="mc-card-badge vod">SÉRIE</span>' : '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
         var title = it.title || "Sem título";
         var sub = it.nowProgram || it.sub || "";
         var click = ' onclick="UI.activateAppRowCard(' + rowIdx + ',' + itemIdx + ');"';
@@ -1526,7 +1556,56 @@ var UI = {
         row.loading = true;
         this.renderAppRow(idx);
         var isSeries = /s[eé]rie|series/i.test(row.query || "");
-        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=" + (isSeries ? 80 : 3) + "&_t=" + new Date().getTime();
+        if (isSeries) {
+            // A series rail needs show names, not episode 1/2/3 of one show.
+            // /series groups server-side and gives us three distinct shows.
+            var surl = PROXY_URL + "/api/iptv/series?limit=12&_t=" + new Date().getTime();
+            if (row.query) surl += "&cat=" + encodeURIComponent(row.query);
+            Main.xhrGet(surl, function(st, txt) {
+                row.loading = false;
+                row.loaded = true;
+                var shows = [];
+                if (st === 200) {
+                    try {
+                        var d = JSON.parse(txt) || {};
+                        var raw = d.shows || [];
+                        for (var i = 0; i < raw.length; i++) {
+                            var s = raw[i] || {};
+                            var title = s.title || "";
+                            if (!title) continue;
+                            var count = parseInt(s.count, 10) || 0;
+                            var logo = s.logo || "";
+                            shows.push({
+                                id: "show:" + title,
+                                title: title,
+                                sub: count + (count === 1 ? " episódio" : " episódios"),
+                                isShow: true,
+                                showKey: title,
+                                source: "iptv",
+                                kind: "direct_ts",
+                                thumb: logo ? (/^https?:\/\//i.test(logo) ? logo : (PROXY_URL + logo)) : "",
+                                fallbackThumb: ""
+                            });
+                        }
+                        row.total = (typeof d.total === "number") ? d.total : shows.length;
+                    } catch (e) { shows = []; }
+                }
+                if (!shows.length) {
+                    row.empty = true;
+                    row.items = [];
+                    self.renderAppRow(idx);
+                    return;
+                }
+                row.empty = false;
+                row.items = [{ isSeeAll: true, seeAllCat: row.query, title: row.title }]
+                    .concat(shows.slice(0, 3));
+                self.dedupeAppRows();
+                self.renderAppRow(idx);
+                if (self.focusArea === "appRows" && self.app.rowIdx === idx) self.refreshFocus();
+            });
+            return;
+        }
+        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=3&_t=" + new Date().getTime();
         if (row.query) url += "&cat=" + encodeURIComponent(row.query);
         Main.xhrGet(url, function(st, txt) {
             row.loading = false;
@@ -1549,25 +1628,8 @@ var UI = {
                 return;
             }
             row.empty = false;
-            var preview = chans.slice(0, 3);
-            if (isSeries && chans.length) {
-                // Show three different series instead of episodes 1, 2, 3 of
-                // the same show.
-                var seenShows = {};
-                preview = [];
-                for (var si = 0; si < chans.length && preview.length < 3; si++) {
-                    var skey = self.seriesShowKey(chans[si].title || "");
-                    if (!skey || seenShows[skey]) continue;
-                    seenShows[skey] = 1;
-                    var showCard = chans[si];
-                    showCard.title = skey;
-                    showCard.sub = "Série";
-                    showCard.isShow = true;
-                    showCard.showKey = skey;
-                    preview.push(showCard);
-                }
-            }
-            row.items = [{ isSeeAll: true, seeAllCat: row.query, title: row.title }].concat(preview);
+            row.items = [{ isSeeAll: true, seeAllCat: row.query, title: row.title }]
+                .concat(chans.slice(0, 3));
             self.dedupeAppRows();
             self.renderAppRow(idx);
             if (self.focusArea === "appRows" && self.app.rowIdx === idx) self.refreshFocus();
@@ -1583,7 +1645,7 @@ var UI = {
             var kept = [];
             for (var j = 0; j < row.items.length; j++) {
                 var it = row.items[j];
-                if (it.isSeeAll || it.isMoreCats) { kept.push(it); continue; }
+                if (it.isSeeAll || it.isMoreCats || it.isShow) { kept.push(it); continue; }
                 var key = it.id || it.url || it.title;
                 if (!key || seen[key]) continue;
                 seen[key] = 1;
@@ -1759,18 +1821,9 @@ var UI = {
 
     /* ---------- IPTV FULL CATEGORY (Ver mais) ---------- */
     openCategory: function(catName, catTitle, showKey) {
+        this.app.catToken = (parseInt(this.app.catToken, 10) || 0) + 1;
         this.app.prevItems = Main.items || [];
         this.app.prevCardIdx = Main.cardIdx || 0;
-        this.app.catPendingShowKey = showKey || "";
-        if (showKey) {
-            this.app.catSubView = "episodes";
-            this.app.catShowTitle = showKey;
-            this.app.catEpisodes = [];
-        } else {
-            this.app.catSubView = "";
-            this.app.catShowTitle = "";
-            this.app.catEpisodes = [];
-        }
         this.app.iptvView = "cat";
         this.app.catName = catName || "";
         this.app.catTitle = catTitle || catName || "";
@@ -1780,15 +1833,36 @@ var UI = {
         this.app.catLoading = false;
         this.app.catIsSeries = /s[eé]rie|series/i.test(catName || "");
         this.app.catShows = [];
-        this.app.catSubView = "";
+        this.app.catShowLimit = 80;
         this.app.catEpisodes = [];
+        this.app.catEpsTotal = 0;
+        this.app.catEpsOffset = 0;
+        this.app.catEpLimit = 100;
+        this.app.catEpsHasMore = false;
+        this.app.catEpsLoading = false;
         this.app.cardIdx = 0;
         this.focusArea = "catGrid";
+        if (showKey) {
+            // Straight from a home show card: go to the episode list and skip
+            // loading a category page we would not display.
+            this.app.catSubView = "episodes";
+            this.app.catShowTitle = showKey;
+            this.app.catLoading = true;
+            this.renderApp(true);
+            this.loadShowEpisodes(showKey);
+            return;
+        }
+        this.app.catSubView = "";
+        this.app.catShowTitle = "";
         this.renderApp(true);
-        this.loadMoreCategory(true);
+        if (this.app.catIsSeries) this.loadSeriesShows();
+        else this.loadMoreCategory(true);
     },
 
     closeCategory: function() {
+        this.app.catToken = (parseInt(this.app.catToken, 10) || 0) + 1;
+        this.app.catLoading = false;
+        this.app.catSubView = "";
         this.app.iptvView = "rows";
         this.app.catName = "";
         this.app.catItems = [];
@@ -1809,6 +1883,7 @@ var UI = {
     loadMoreCategory: function(reset, done) {
         if (this.app.catLoading) return;
         var self = this;
+        var token = parseInt(this.app.catToken, 10) || 0;
         var offset = reset ? 0 : this.app.catOffset;
         this.app.catLoading = true;
         if (reset) { this.app.catItems = []; this.app.catOffset = 0; this.renderCategoryGrid(); }
@@ -1818,6 +1893,7 @@ var UI = {
             url += "&q=" + encodeURIComponent(this.app.catShowTitle);
         }
         Main.xhrGet(url, function(st, txt) {
+            if (token !== (parseInt(self.app.catToken, 10) || 0)) return;
             self.app.catLoading = false;
             if (st === 200) {
                 try {
@@ -1828,16 +1904,6 @@ var UI = {
                     self.app.catOffset += batch.length;
                     self.app.catHasMore = !!d.has_more;
                     if (self.app.catIsSeries && self.app.catSubView !== "episodes") self.buildSeriesShows();
-                    var pendingShow = self.app.catPendingShowKey || "";
-                    if (pendingShow && self.app.catSubView !== "episodes") {
-                        for (var si = 0; si < (self.app.catShows || []).length; si++) {
-                            if (self.seriesShowKey(self.app.catShows[si].title) === pendingShow) {
-                                self.app.catPendingShowKey = "";
-                                self.openSeriesShow(si);
-                                break;
-                            }
-                        }
-                    }
                 } catch (e) {}
             }
             self.renderCategoryGrid();
@@ -1850,12 +1916,57 @@ var UI = {
         });
     },
 
+    loadSeriesShows: function() {
+        var self = this;
+        var token = parseInt(this.app.catToken, 10) || 0;
+        this.app.catLoading = true;
+        this.app.catShows = [];
+        this.app.catShowLimit = 80;
+        this.renderCategoryGrid();
+        var url = PROXY_URL + "/api/iptv/series?cat=" + encodeURIComponent(this.app.catName || "") +
+            "&_t=" + new Date().getTime();
+        Main.xhrGet(url, function(st, txt) {
+            if (token !== (parseInt(self.app.catToken, 10) || 0)) return;
+            if (self.app.iptvView !== "cat") return;
+            self.app.catLoading = false;
+            if (st === 200) {
+                try {
+                    var d = JSON.parse(txt) || {};
+                    var raw = d.shows || [];
+                    var shows = [];
+                    for (var i = 0; i < raw.length; i++) {
+                        var s = raw[i] || {};
+                        var title = s.title || "";
+                        if (!title) continue;
+                        var count = parseInt(s.count, 10) || 0;
+                        var logo = s.logo || "";
+                        shows.push({
+                            id: "show:" + title,
+                            title: title,
+                            count: count,
+                            isShow: true,
+                            sub: count + (count === 1 ? " episódio" : " episódios"),
+                            thumb: logo ? (/^https?:\/\//i.test(logo) ? logo : (PROXY_URL + logo)) : "",
+                            fallbackThumb: ""
+                        });
+                    }
+                    self.app.catShows = shows;
+                } catch (e) { self.app.catShows = []; }
+            }
+            self.renderCategoryGrid();
+            self.updateCategoryScroll();
+            if (self.focusArea === "catGrid") self.refreshFocus();
+        });
+    },
+
     seriesShowKey: function(title) {
         return String(title || "")
             .replace(/\s*[ST]\d{1,2}\s*E\d{1,3}.*$/i, "")
+            .replace(/\s+\d{1,2}\s*x\s*\d{1,3}.*$/i, "")
             .replace(/\s*\b(ep\.?|epis[oó]dio)\s*\d+.*$/i, "")
             .replace(/\s*\(\s*\d{4}\s*\)/, "")
             .replace(/\s+/g, " ")
+            .replace(/[\s\-–—:|•]+$/, "")
             .trim();
     },
 
@@ -1898,6 +2009,8 @@ var UI = {
         var t = String(title || "");
         var m = t.match(/S(\d{1,2})\s*E(\d{1,3})/i);
         if (m) return [parseInt(m[1], 10), parseInt(m[2], 10)];
+        m = t.match(/(\d{1,2})\s*x\s*(\d{1,3})/i);
+        if (m) return [parseInt(m[1], 10), parseInt(m[2], 10)];
         m = t.match(/(?:ep\.?|epis[oó]dio)\s*(\d+)/i);
         if (m) return [1, parseInt(m[1], 10)];
         return [99, 9999];
@@ -1922,8 +2035,14 @@ var UI = {
         var show = (this.app.catShows || [])[idx];
         if (!show) return;
         this.app.catShowTitle = show.title;
-        this.app.catEpisodes = this.sortEpisodes(show.items.slice());
+        this.app.catEpisodes = [];
+        this.app.catEpsTotal = 0;
+        this.app.catEpsOffset = 0;
+        this.app.catEpLimit = 100;
+        this.app.catEpsHasMore = false;
+        this.app.catEpsLoading = false;
         this.app.catSubView = "episodes";
+        this.app.catLoading = true;
         this.app.cardIdx = 0;
         this.focusArea = "catGrid";
         Main.items = this.app.catEpisodes;
@@ -1933,40 +2052,91 @@ var UI = {
         this.loadShowEpisodes(show.title);
     },
 
-    loadShowEpisodes: function(title) {
-        // The category page only carries a slice of episodes. Fetch the whole
-        // show so "next episode" does not stop at the page boundary.
+    loadShowEpisodes: function(title, offset) {
+        // The server returns the whole show up to limit=500 per page. Novels
+        // routinely have 1000+ episodes, so the list is fetched incrementally
+        // and only the first 100 cards are rendered at a time (WebKit TVs get
+        // sluggish with 500+ DOM cards).
         var self = this;
-        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=500&_t=" + new Date().getTime();
+        var token = parseInt(this.app.catToken, 10) || 0;
+        var start = parseInt(offset, 10) || 0;
+        var first = start === 0;
+        if (first) {
+            this.app.catEpisodes = [];
+            this.app.catEpsTotal = 0;
+            this.app.catEpsOffset = 0;
+            this.app.catEpLimit = 100;
+            this.app.catEpsHasMore = false;
+            this.app.catLoading = true;
+        } else {
+            this.app.catEpsLoading = true;
+        }
+        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=500&offset=" + start + "&_t=" + new Date().getTime();
         if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
         url += "&q=" + encodeURIComponent(title || "");
         Main.xhrGet(url, function(st, txt) {
-            if (st !== 200) return;
+            if (token !== (parseInt(self.app.catToken, 10) || 0)) return;
             if (self.app.catSubView !== "episodes" || self.app.catShowTitle !== title) return;
+            self.app.catLoading = false;
+            self.app.catEpsLoading = false;
+            if (st !== 200) {
+                self.renderCategoryGrid();
+                return;
+            }
             try {
                 var d = JSON.parse(txt) || {};
                 var batch = Main.mapIptvArray(d.channels || []);
-                var episodes = [];
-                for (var i = 0; i < batch.length; i++) {
-                    if (self.seriesShowKey(batch[i].title || "") === title) episodes.push(batch[i]);
+                var raw = batch.length;
+                var episodes = first ? [] : (self.app.catEpisodes || []);
+                var seen = {};
+                for (var s = 0; s < episodes.length; s++) {
+                    seen[episodes[s].url || episodes[s].title || ("#" + s)] = true;
                 }
-                if (!episodes.length) return;
+                for (var i = 0; i < batch.length; i++) {
+                    if (self.seriesShowKey(batch[i].title || "") !== title) continue;
+                    var key = batch[i].url || batch[i].title || "";
+                    if (seen[key]) continue;
+                    seen[key] = true;
+                    episodes.push(batch[i]);
+                }
                 self.app.catEpisodes = self.sortEpisodes(episodes);
+                self.app.catEpsTotal = parseInt(d.total || 0, 10) || (start + raw);
+                self.app.catEpsOffset = start + raw;
+                self.app.catEpsHasMore = raw > 0 && self.app.catEpsOffset < self.app.catEpsTotal;
+                if (!first && raw > 0) {
+                    self.app.catEpLimit = Math.min(self.app.catEpisodes.length, (parseInt(self.app.catEpLimit, 10) || 100) + 100);
+                }
                 Main.items = self.app.catEpisodes;
-                if (self.app.cardIdx >= episodes.length) self.app.cardIdx = Math.max(0, episodes.length - 1);
-                self.renderCategoryGrid();
-                self.updateCategoryScroll();
-                self.refreshFocus();
-            } catch (e) {}
+                var visible = self.visibleCatItems().length;
+                if (self.app.cardIdx >= visible) {
+                    self.app.cardIdx = Math.max(0, visible - 1);
+                }
+            } catch (e) {
+                if (first) self.app.catEpisodes = [];
+            }
+            self.renderCategoryGrid();
+            self.updateCategoryScroll();
+            self.refreshFocus();
         });
     },
 
     closeSeriesShow: function() {
         this.app.catSubView = "";
         this.app.catEpisodes = [];
+        this.app.catEpsTotal = 0;
+        this.app.catEpsOffset = 0;
+        this.app.catEpLimit = 100;
+        this.app.catEpsHasMore = false;
+        this.app.catEpsLoading = false;
+        this.app.catLoading = false;
         this.app.cardIdx = 0;
         this.renderCategoryGrid();
         this.refreshFocus();
+        if (this.app.catIsSeries && !(this.app.catShows || []).length) {
+            // Opened straight from a home show card: the shows grid was never
+            // loaded, so fill it before the user lands on an empty screen.
+            this.loadSeriesShows();
+        }
     },
 
     catBackAction: function() {
@@ -1974,12 +2144,55 @@ var UI = {
         else this.closeCategory();
     },
 
+    visibleCatItems: function() {
+        if (this.app.catSubView === "episodes") {
+            var eps = this.app.catEpisodes || [];
+            var elim = parseInt(this.app.catEpLimit, 10) || 100;
+            return eps.slice(0, elim);
+        }
+        if (this.app.catIsSeries) {
+            var all = this.app.catShows || [];
+            var lim = parseInt(this.app.catShowLimit, 10) || 80;
+            return all.slice(0, lim);
+        }
+        return this.app.catItems || [];
+    },
+
+    showMoreShows: function() {
+        this.app.catShowLimit = (parseInt(this.app.catShowLimit, 10) || 80) + 80;
+        this.renderCategoryGrid();
+        this.updateCategoryScroll();
+        this.refreshFocus();
+    },
+
+    showMoreEpisodes: function() {
+        if (this.app.catSubView !== "episodes") return;
+        var eps = this.app.catEpisodes || [];
+        var lim = parseInt(this.app.catEpLimit, 10) || 100;
+        if (lim < eps.length) {
+            this.app.catEpLimit = lim + 100;
+            this.renderCategoryGrid();
+            this.updateCategoryScroll();
+            this.refreshFocus();
+            return;
+        }
+        if (this.app.catEpsHasMore && !this.app.catEpsLoading && !this.app.catLoading) {
+            this.app.catEpsLoading = true;
+            this.renderCategoryGrid();
+            this.loadShowEpisodes(this.app.catShowTitle, this.app.catEpsOffset);
+        }
+    },
+
     renderCategoryGrid: function() {
         var grid = document.getElementById("appGrid");
         if (!grid) return;
         var showMode = this.app.catIsSeries && this.app.catSubView !== "episodes";
-        var items = showMode ? (this.app.catShows || [])
-            : (this.app.catSubView === "episodes" ? (this.app.catEpisodes || []) : (this.app.catItems || []));
+        var items = this.visibleCatItems();
+        var totalShows = showMode
+            ? (this.app.catShows || []).length
+            : (this.app.catSubView === "episodes"
+                ? (parseInt(this.app.catEpsTotal, 10) || items.length)
+                : items.length);
         var headTitle = showMode
             ? this.app.catTitle
             : (this.app.catSubView === "episodes"
@@ -1989,9 +2202,15 @@ var UI = {
         var html = '<div class="mc-sec-head" style="margin:0 0 8px 0;">' +
             '<span id="catBackBtn" onclick="UI.catBackAction();">' + backLabel + '</span>' +
             '<span id="catSearchBtn" onclick="UI.openCategorySearch();">Buscar</span>' +
-            '<span class="mc-sec-meta">' + this.esc(headTitle || "") + (items.length ? " (" + items.length + ")" : "") + '</span></div>';
+            '<span class="mc-sec-meta">' + this.esc(headTitle || "") + (totalShows ? " (" + totalShows + ")" : "") + '</span></div>';
         if (!items.length) {
-            grid.innerHTML = html + '<div class="mc-row-loading">' + (this.app.catLoading ? "Carregando canais..." : "Nenhum canal nesta categoria.") + '</div>';
+            var emptyMsg = "Nenhum canal nesta categoria.";
+            if (this.app.catLoading) {
+                emptyMsg = showMode ? "Carregando séries..." : "Carregando episódios...";
+            } else if (this.app.catSubView === "episodes") {
+                emptyMsg = "Nenhum episódio encontrado.";
+            }
+            grid.innerHTML = html + '<div class="mc-row-loading">' + this.esc(emptyMsg) + '</div>';
             return;
         }
         var cols = 4;
@@ -2003,9 +2222,22 @@ var UI = {
             }
             html += '</div>';
         }
-        if (this.app.catLoading) {
+        if (showMode && (this.app.catShows || []).length > items.length) {
+            var remaining = (this.app.catShows || []).length - items.length;
+            html += '<div class="mc-grid-load" style="cursor:pointer;" onclick="UI.showMoreShows();">' +
+                'Ver mais séries (' + remaining + ' restantes)</div>';
+        } else if (this.app.catSubView === "episodes") {
+            var epsTotal = parseInt(this.app.catEpsTotal, 10) || (this.app.catEpisodes || []).length;
+            var epsLeft = Math.max(0, epsTotal - items.length);
+            if (this.app.catEpsLoading || this.app.catLoading) {
+                html += '<div class="mc-grid-load">Carregando episódios...</div>';
+            } else if ((this.app.catEpisodes || []).length > items.length || this.app.catEpsHasMore) {
+                html += '<div class="mc-grid-load" style="cursor:pointer;" onclick="UI.showMoreEpisodes();">' +
+                    'Ver mais episódios (' + epsLeft + ' restantes)</div>';
+            }
+        } else if (this.app.catLoading) {
             html += '<div class="mc-grid-load">Carregando mais canais...</div>';
-        } else if (this.app.catHasMore && this.app.catSubView !== "episodes") {
+        } else if (this.app.catHasMore) {
             html += '<div class="mc-grid-load">Continue descendo para carregar mais</div>';
         }
         grid.innerHTML = html;
@@ -2014,7 +2246,7 @@ var UI = {
     catGridCardHtml: function(it, idx, last) {
         var cls = "mc-card" + (last ? " last" : "");
         var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
-        var badge = '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
+        var badge = it.isShow ? '<span class="mc-card-badge vod">SÉRIE</span>' : '<span class="mc-card-badge ' + (it.isVod ? 'vod' : 'live') + '">' + (it.isVod ? 'SOB DEMANDA' : 'AO VIVO') + '</span>';
         var title = it.title || "Sem título";
         var sub = it.nowProgram || it.sub || "";
         var click = ' onclick="UI.catGridActivate(' + idx + ');"';
@@ -2055,9 +2287,7 @@ var UI = {
     updateCategoryScroll: function() {
         var el = document.getElementById("appGridScroll");
         if (!el) return;
-        var items = (this.app.catSubView === "episodes")
-            ? (this.app.catEpisodes || [])
-            : (this.app.catIsSeries ? (this.app.catShows || []) : (this.app.catItems || []));
+        var items = this.visibleCatItems();
         var rowH = 118;
         var cols = 4;
         var totalRows = Math.ceil(items.length / cols);
@@ -3050,11 +3280,13 @@ var UI = {
                 this.refreshFocus(); return false;
             }
             if (a === "catGrid") {
-                var citems = this.app.catItems || [];
-                var vis = (this.app.catSubView === "episodes")
-                    ? (this.app.catEpisodes || [])
-                    : (this.app.catIsSeries ? (this.app.catShows || []) : citems);
+                var vis = this.visibleCatItems();
                 var cn = vis.length;
+                var hasMoreShows = (this.app.catIsSeries && this.app.catSubView !== "episodes" &&
+                    (this.app.catShows || []).length > cn);
+                var hasMoreEpisodes = (this.app.catSubView === "episodes" &&
+                    ((this.app.catEpisodes || []).length > cn || this.app.catEpsHasMore));
+                var expanded = false;
                 if (l) {
                     if (this.app.cardIdx > 0) this.app.cardIdx--;
                 } else if (r) {
@@ -3065,7 +3297,19 @@ var UI = {
                     else { this.focusArea = "catHead"; this.app.catHeadIdx = 0; }
                 } else if (d) {
                     if (this.app.cardIdx + 4 < cn) this.app.cardIdx += 4;
-                    else if (this.app.catSubView !== "episodes" && this.app.catHasMore && !this.app.catLoading) {
+                    else if (hasMoreShows) {
+                        var beforeShow = cn;
+                        this.showMoreShows();
+                        this.app.cardIdx = Math.min(beforeShow, this.visibleCatItems().length - 1);
+                        expanded = true;
+                    } else if (hasMoreEpisodes) {
+                        var beforeEp = cn;
+                        this.showMoreEpisodes();
+                        if (this.visibleCatItems().length > cn) {
+                            this.app.cardIdx = Math.min(beforeEp, this.visibleCatItems().length - 1);
+                        }
+                        expanded = true;
+                    } else if (this.app.catSubView !== "episodes" && this.app.catHasMore && !this.app.catLoading) {
                         var self = this;
                         var before = cn;
                         this.loadMoreCategory(false, function() {
@@ -3078,7 +3322,9 @@ var UI = {
                 }
                 this.updateCategoryScroll();
                 this.refreshFocus();
-                if (this.app.cardIdx >= cn - 4 && this.app.catSubView !== "episodes" && this.app.catHasMore && !this.app.catLoading) this.loadMoreCategory(false);
+                if (!expanded && hasMoreShows && this.app.cardIdx >= cn - 4) this.showMoreShows();
+                else if (!expanded && hasMoreEpisodes && this.app.cardIdx >= cn - 4) this.showMoreEpisodes();
+                else if (this.app.cardIdx >= cn - 4 && this.app.catSubView !== "episodes" && this.app.catHasMore && !this.app.catLoading) this.loadMoreCategory(false);
                 return false;
             }
             if (a === "appRows") {
