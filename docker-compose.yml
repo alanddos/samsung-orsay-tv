@@ -5,6 +5,11 @@ services:
       dockerfile: Dockerfile
     container_name: orsay-proxy
     restart: unless-stopped
+    # gthread worker: every live relay keeps one request thread while the
+    # client is connected, so the pool must be larger than the number of
+    # simultaneous TVs/browsers. 8 threads let a handful of stale streams
+    # starve /health and every API call.
+    command: ["gunicorn", "-w", "1", "--threads", "32", "-b", "0.0.0.0:7833", "--access-logfile", "-", "--error-logfile", "-", "server:app"]
     # Padrão: exposto na rede (proxy rodando no PC).
     # Para a TV usar só o Zenfone, defina PROXY_BIND=127.0.0.1 no .env.
     ports:
