@@ -21,6 +21,34 @@ HEALTH_FILE = CACHE_ROOT / "channel_health.json"
 
 _RES_RE = re.compile(r"\b(2160p|1080p|1080i|720p|576p|576i|480p|404p|360p|240p|4k|fhd|hd|sd)\b", re.I)
 
+_NET_CHECK = {"ts": 0.0, "ok": True}
+
+
+def _local_network_ok() -> bool:
+    """Check the PC/container internet before blaming IPTV providers.
+
+    A missing IPv4 default route made every probe fail once and the cleanup
+    marked the whole catalog offline. This guard aborts the pass instead.
+    """
+    now = time.time()
+    if (now - float(_NET_CHECK["ts"])) < 30.0:
+        return bool(_NET_CHECK["ok"])
+    ok = False
+    for host, port in (
+        ("1.1.1.1", 53),
+        ("8.8.8.8", 53),
+        ("208.67.222.222", 53),
+    ):
+        try:
+            with socket.create_connection((host, port), timeout=3.0):
+                ok = True
+                break
+        except Exception:
+            continue
+    _NET_CHECK["ts"] = now
+    _NET_CHECK["ok"] = ok
+    return ok
+
 CATEGORY_MAP = {
     "sports": "Esportes",
     "esportes": "Esportes",
@@ -483,9 +511,12 @@ class ChannelHealthRegistry:
                 changed_visible = prev_status != "unstable"
             elif evt == "review_bad":
                 rec["errors"] = int(rec.get("errors", 0)) + 1
-                rec["status"] = "bad"
+                # One bad sample is not enough to hide a channel: providers
+                # drop connections randomly. Require two consecutive verdicts.
+                if int(rec.get("errors", 0)) >= 2:
+                    rec["status"] = "bad"
                 rec["reviewed_at"] = now
-                changed_visible = prev_status != "bad"
+                changed_visible = prev_status != rec.get("status")
             elif evt == "ok":
                 rec["ok_plays"] = int(rec.get("ok_plays", 0)) + 1
                 if kbps >= 1200 and (ttfb_ms <= 2800 or ttfb_ms == 0):
@@ -659,7 +690,13 @@ class ChannelHealthRegistry:
             except Exception:
                 return False
 
-        def apply_probe(ch: Dict[str, str], status: str, ttfb_ms: int = 0, height: int = 0) -> None:
+        def apply_probe(
+            ch: Dict[str, str],
+            status: str,
+            ttfb_ms: int = 0,
+            height: int = 0,
+            force_bad: bool = False,
+        ) -> None:
             url = ch["url"]
             name = ch.get("name", "")
             cid = channel_id_for_url(url)
@@ -683,15 +720,34 @@ class ChannelHealthRegistry:
                     rec["ttfb_ms"] = ttfb_ms
                 # Allow fast healthy cleanup probes to recover unstable channels without errors
                 if status == "bad":
-                    rec["status"] = "bad"
-                    rec["errors"] = max(1, int(rec.get("errors", 0)))
-                    self.cleanup_state["removed"] += 1
-                elif rec.get("status") == "unstable" and status == "ok" and ttfb_ms <= 1500 and int(rec.get("errors", 0)) == 0:
-                    rec["status"] = "ok"
-                    rec["stalls"] = 0
-                elif rec.get("status") not in ("bad", "unstable"):
-                    rec["status"] = status
-                    if status == "unstable":
+                    prev_bad = rec.get("status") == "bad"
+                    streak = int(rec.get("fail_streak") or 0) + 1
+                    rec["fail_streak"] = streak
+                    # A single failed HTTP probe is common on overloaded
+                    # panels. Hide only after a second failure so a channel
+                    # never disappears because of one random timeout.
+                    if force_bad or prev_bad or streak >= 2:
+                        rec["status"] = "bad"
+                        rec["errors"] = max(1, int(rec.get("errors", 0)))
+                        if not prev_bad:
+                            self.cleanup_state["removed"] += 1
+                    else:
+                        rec["status"] = "unknown"
+                elif status == "ok":
+                    rec["fail_streak"] = 0
+                    # A confirmed working stream must clear a previous bad
+                    # verdict; otherwise a single outage hides the channel
+                    # forever even after the provider recovers.
+                    if rec.get("status") in ("bad", "unstable") and (ttfb_ms <= 2500 or ttfb_ms == 0):
+                        rec["status"] = "ok"
+                        rec["stalls"] = 0
+                        rec["errors"] = 0
+                    elif rec.get("status") not in ("bad", "unstable"):
+                        rec["status"] = "ok"
+                elif status == "unstable":
+                    rec["fail_streak"] = 0
+                    if rec.get("status") not in ("bad", "unstable"):
+                        rec["status"] = "unstable"
                         self.cleanup_state["unstable"] += 1
                 rec["updated_at"] = int(time.time())
                 self._records[cid] = rec
@@ -728,11 +784,26 @@ class ChannelHealthRegistry:
                     bad_streak += 1
 
                 if host_ok == 0 and bad_streak >= 80 and not viewers_active():
+                    if not _local_network_ok():
+                        # Internet dropped mid-pass; do not condemn the rest
+                        # of the provider based on our own network failure.
+                        break
                     for rest in group[idx + 1:]:
-                        apply_probe(rest, "bad")
+                        apply_probe(rest, "bad", force_bad=True)
                     break
 
         try:
+            if not _local_network_ok():
+                with self._lock:
+                    self.cleanup_state["running"] = False
+                    self.cleanup_state["last_summary"] = (
+                        "Sem internet local; limpeza cancelada sem ocultar canais."
+                    )
+                    self.iptv_version += 1
+                    self.iptv_event = self.cleanup_state["last_summary"]
+                    self._event_cond.notify_all()
+                return
+
             # First reject dead providers as a whole. A single unreachable host
             # can own thousands of channels, and probing each one sequentially
             # is what made the old cleanup stop after ~400 entries.
@@ -753,12 +824,17 @@ class ChannelHealthRegistry:
                         except Exception:
                             dead_hosts.add(key)
 
+            can_mark_dead = _local_network_ok()
             live_groups: List[List[Dict[str, str]]] = []
             for key, group in groups.items():
-                if not key[0] or key in dead_hosts:
+                if not key[0]:
                     if not viewers_active():
                         for ch in group:
-                            apply_probe(ch, "bad")
+                            apply_probe(ch, "bad", force_bad=True)
+                elif key in dead_hosts:
+                    if can_mark_dead and not viewers_active():
+                        for ch in group:
+                            apply_probe(ch, "bad", force_bad=True)
                 else:
                     live_groups.append(group)
 

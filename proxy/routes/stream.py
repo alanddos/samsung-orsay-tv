@@ -10,7 +10,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 import urllib.parse
 import urllib.request
-from flask import Blueprint, Response, request
+from flask import Blueprint, Response, jsonify, request
 
 from core.channel_health import health_registry, stream_tracker
 from core.iptv_profile import MIN_WATCH_SESSION_SEC, record_iptv_watch
@@ -26,6 +26,11 @@ stream_bp = Blueprint('stream', __name__)
 
 _relays_lock = threading.Lock()
 _active_relays: Dict[str, "StreamRelay"] = {}
+
+# Total media duration per VOD URL. Cached because probing an MP4 can take a
+# couple of seconds and the TV asks again on every seek/reconnect.
+_duration_lock = threading.Lock()
+_duration_cache: Dict[str, Tuple[float, float]] = {}
 
 
 _XTREAM_TS_RE = re.compile(r"^(https?://[^/]+)/([^/]+)/([^/]+)/(\d+)\.ts(?:\?.*)?$", re.I)
@@ -632,6 +637,50 @@ def _get_or_create_relay(
         relay.key = key
         _active_relays[key] = relay
         return relay
+
+
+@stream_bp.route('/api/iptv/duration', methods=['GET'])
+def media_duration():
+    """Return the real total duration of a VOD URL (for resume/end detection)."""
+    try:
+        url = base64.b64decode(request.args.get('b64') or '').decode('utf-8')
+    except Exception:
+        return jsonify({"duration": 0}), 200
+    url = is_safe_remote_url(url, schemes=("http", "https", "rtsp"))
+    if not url:
+        return jsonify({"duration": 0}), 200
+    now = time.time()
+    with _duration_lock:
+        cached = _duration_cache.get(url)
+    if cached and (now - cached[1]) < 6 * 3600:
+        return jsonify({"duration": cached[0]}), 200
+    duration = 0.0
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error",
+                "-user_agent", "VLC/3.0.18 LibVLC/3.0.18",
+                "-rw_timeout", "6000000",
+                "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1",
+                url,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        ).decode("utf-8", errors="ignore").strip()
+        value = float((out.splitlines() or ["0"])[0])
+        if 0 < value < 24 * 3600:
+            duration = round(value, 1)
+    except Exception:
+        duration = 0.0
+    if duration > 0:
+        with _duration_lock:
+            _duration_cache[url] = (duration, now)
+            if len(_duration_cache) > 500:
+                oldest = sorted(_duration_cache.items(), key=lambda kv: kv[1][1])[:100]
+                for key, _ in oldest:
+                    _duration_cache.pop(key, None)
+    return jsonify({"duration": duration}), 200
 
 
 @stream_bp.route('/stream.ts')

@@ -88,11 +88,49 @@ def _probe_host(host: str, port: int) -> bool:
         return False
 
 
+_NET_CHECK_CACHE = {"ts": 0.0, "ok": True}
+
+
+def _local_network_ok() -> bool:
+    """Distinguish a dead provider from this PC/container having no internet.
+
+    Without this guard a Wi-Fi/DHCP/VPN failure made the checker mark every
+    live channel as bad and the UI silently hid them.
+    """
+    now = time.time()
+    if (now - float(_NET_CHECK_CACHE["ts"])) < 30.0:
+        return bool(_NET_CHECK_CACHE["ok"])
+    ok = False
+    for control_host, control_port in (
+        ("1.1.1.1", 53),
+        ("8.8.8.8", 53),
+        ("208.67.222.222", 53),
+    ):
+        if _probe_host(control_host, control_port):
+            ok = True
+            break
+    _NET_CHECK_CACHE["ts"] = now
+    _NET_CHECK_CACHE["ok"] = ok
+    return ok
+
+
 def _probe_channel(
     url: str, name: str, probe_resolution: bool = False
 ) -> Tuple[str, int, int]:
+    # A single HTTP hiccup used to hide the channel from the whole category.
+    # Confirm a failure once before reporting it as bad.
     if not is_safe_remote_url(url, schemes=("http", "https", "rtsp")):
         return ("bad", 0, 0)
+    result = _probe_channel_once(url, probe_resolution)
+    if result[0] != "bad":
+        return result
+    time.sleep(0.4)
+    return _probe_channel_once(url, probe_resolution)
+
+
+def _probe_channel_once(
+    url: str, probe_resolution: bool = False
+) -> Tuple[str, int, int]:
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -163,6 +201,16 @@ def check_batch(
         host_ok = _probe_host(host, port)
         if should_stop and should_stop():
             return
+        if not host_ok and not _local_network_ok():
+            # Our own internet is down; do not blame the provider. Leaving
+            # the rows untouched keeps every channel visible until the next
+            # successful pass.
+            print(
+                f"[check] sem internet local; {host}:{port} nao sera marcado offline",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
         host_info = catalog_db.record_host_result(
             host, port, host_ok, fail_threshold=fail_threshold, path=db
         )
@@ -232,7 +280,7 @@ def main() -> int:
     parser.add_argument("--recheck-hours", type=float, default=6.0)
     parser.add_argument("--kinds", default="live", help="live,vod,radio")
     parser.add_argument("--host-workers", type=int, default=8)
-    parser.add_argument("--fail-threshold", type=int, default=2)
+    parser.add_argument("--fail-threshold", type=int, default=3)
     parser.add_argument("--probe-resolution", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--max-batches", type=int, default=0)

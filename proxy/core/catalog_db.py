@@ -179,6 +179,7 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                 avg_kbps REAL NOT NULL DEFAULT 0,
                 ttfb_ms INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
+                fail_streak INTEGER NOT NULL DEFAULT 0,
                 checked_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
@@ -228,6 +229,15 @@ def ensure_schema(path: Optional[Path] = None) -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_channels_group_key "
                 "ON channels(active, group_key, priority)"
+            )
+        hcols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(channel_health)").fetchall()
+        }
+        if "fail_streak" not in hcols:
+            conn.execute(
+                "ALTER TABLE channel_health ADD COLUMN fail_streak "
+                "INTEGER NOT NULL DEFAULT 0"
             )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_channels_name_norm ON channels(name_norm)"
@@ -757,6 +767,15 @@ def invalidate_health_cache() -> None:
     _STATS_CACHE.clear()
 
 
+def invalidate_facets_cache() -> None:
+    """Force category counts to be rebuilt after a bulk health recovery.
+
+    This is only used when a whole host comes back online; doing it on every
+    health batch would bring back the 600k-row GROUP BY stall.
+    """
+    _FACETS_CACHE.clear()
+
+
 def stats(path: Optional[Path] = None) -> Dict[str, int]:
     key = str(path or db_path())
     cached = _STATS_CACHE.get(key)
@@ -1075,10 +1094,9 @@ def list_channels(
                 return (ch.get("quality") or "").lower() == ql
 
             rows = [ch for ch in rows if _qual_ok(ch)]
-        if hide_bad:
-            rows = [ch for ch in rows if ch.get("health") != "bad"]
-        if hide_unstable:
-            rows = [ch for ch in rows if ch.get("health") != "unstable"]
+        # Never hide a user's favorites/watch history because of health.
+        # A stale probe (or a temporary provider outage) must not make the
+        # channels the user actually watches disappear from the Favoritos row.
         if allowed_health:
             rows = [ch for ch in rows if ch.get("health") in allowed_health]
         total = len(rows)
@@ -1585,7 +1603,6 @@ def select_for_check(
             LEFT JOIN channel_health h ON h.channel_id=c.id
             WHERE c.active=1
               AND c.kind IN ({','.join('?' for _ in kind_list)})
-              AND COALESCE(h.status,'unknown') <> 'bad'
               AND COALESCE(h.checked_at,0) <= ?
             ORDER BY COALESCE(h.checked_at,0) ASC
             LIMIT ?
@@ -1611,7 +1628,6 @@ def count_pending_check(
             LEFT JOIN channel_health h ON h.channel_id=c.id
             WHERE c.active=1
               AND c.kind IN ({','.join('?' for _ in kind_list)})
-              AND COALESCE(h.status,'unknown') <> 'bad'
               AND COALESCE(h.checked_at,0) <= ?
             """,
             kind_list + [cutoff],
@@ -1632,11 +1648,13 @@ def record_host_result(
         return {}
     now = int(time.time())
     ensure_schema(path)
+    recovered = 0
     with _connect(path) as conn:
         row = conn.execute(
             "SELECT * FROM hosts WHERE host=? AND port=?", (host, int(port))
         ).fetchone()
         fail_count = int(row["fail_count"] or 0) if row else 0
+        prev_status = str(row["status"] or "") if row else ""
         if ok:
             fail_count = 0
             status = "ok"
@@ -1658,7 +1676,29 @@ def record_host_result(
             """,
             (host, int(port), status, fail_count, last_ok, now, now + 3600),
         )
+        if ok and prev_status == "bad":
+            # mark_host_bad() hides live channels on a provider as a block.
+            # When the provider is reachable again those channels must come
+            # back immediately; the next individual probe re-marks only the
+            # streams that are still dead.
+            cur = conn.execute(
+                """
+                UPDATE channel_health
+                SET status='unknown', checked_at=0, fail_streak=0, updated_at=?
+                WHERE status='bad'
+                  AND channel_id IN (
+                      SELECT id FROM channels
+                      WHERE active=1 AND kind='live' AND host=? AND port=?
+                  )
+                """,
+                (now, host, int(port)),
+            )
+            recovered = int(cur.rowcount or 0)
         conn.commit()
+    if recovered > 0:
+        invalidate_health_cache()
+        invalidate_facets_cache()
+        print(f"[catalog] host {host}:{port} recuperado -> {recovered} canais voltaram")
     return {"host": host, "port": int(port), "status": status, "fail_count": fail_count}
 
 
@@ -1690,10 +1730,11 @@ def mark_host_bad(
         ]
         conn.executemany(
             """
-            INSERT INTO channel_health(channel_id,status,checked_at,updated_at)
-            VALUES (?,'bad',?,?)
+            INSERT INTO channel_health(channel_id,status,fail_streak,checked_at,updated_at)
+            VALUES (?,'bad',2,?,?)
             ON CONFLICT(channel_id) DO UPDATE SET
                 status='bad',
+                fail_streak=2,
                 checked_at=excluded.checked_at,
                 updated_at=excluded.updated_at
             """,
@@ -1740,7 +1781,13 @@ def mark_channels_checked(
                 url=excluded.url,
                 name=CASE WHEN excluded.name <> '' THEN excluded.name
                           ELSE channel_health.name END,
+                fail_streak=CASE WHEN excluded.status='bad'
+                                 THEN channel_health.fail_streak + 1
+                                 ELSE 0 END,
                 status=CASE
+                    WHEN excluded.status='bad' THEN
+                        CASE WHEN channel_health.fail_streak + 1 >= 2
+                             THEN 'bad' ELSE 'unknown' END
                     WHEN channel_health.status='unstable' AND excluded.status='ok'
                         THEN 'ok'
                     ELSE excluded.status END,

@@ -371,7 +371,7 @@ def _catalog_list_channels():
         cid for cid, _ in sorted(watch_map.items(), key=lambda kv: -kv[1]["watch_sec"])
     ]
 
-    hide_bad = request.args.get("hide_bad", "1") != "0"
+    hide_bad = request.args.get("hide_bad", "0") != "0"
     hide_unstable = request.args.get("hide_unstable", "0") == "1"
     category_filter = (request.args.get("cat") or "").strip()
     quality_filter = (request.args.get("qual") or "").strip().lower()
@@ -562,7 +562,7 @@ def iptv_categories():
             counts[g] = counts.get(g, 0) + 1
         cats = [{"name": k, "count": v} for k, v in counts.items()]
     else:
-        hide_bad = request.args.get("hide_bad", "1") != "0"
+        hide_bad = request.args.get("hide_bad", "0") != "0"
         hide_unstable = request.args.get("hide_unstable", "0") == "1"
         facets = catalog_db.facets(hide_bad=hide_bad, hide_unstable=hide_unstable)
         cats = [
@@ -619,7 +619,7 @@ def list_channels():
     all_channels, errors = _collect_all_channels()
     watch_map = get_watch_map()
 
-    hide_bad = request.args.get("hide_bad", "1") != "0"
+    hide_bad = request.args.get("hide_bad", "0") != "0"
     hide_unstable = request.args.get("hide_unstable", "0") == "1"
     category_filter = (request.args.get("cat") or "").strip()
     quality_filter = (request.args.get("qual") or "").strip().lower()
@@ -818,7 +818,7 @@ def list_series_shows():
         result = catalog_db.list_series(category_filter, limit=limit)
         return jsonify(result), 200
     all_channels, _errors = _collect_all_channels()
-    hide_bad = request.args.get("hide_bad", "1") != "0"
+    hide_bad = request.args.get("hide_bad", "0") != "0"
     cf = category_filter.lower()
     shows_map: Dict[str, Dict[str, Any]] = {}
     for ch in all_channels:

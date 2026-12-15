@@ -117,6 +117,11 @@ def stream_local_file():
     file_path = _resolve_safe_media(token)
     if not file_path:
         return "Arquivo nao encontrado", 404
+    try:
+        start_sec = max(0.0, float(request.args.get("start") or 0))
+    except Exception:
+        start_sec = 0.0
+    seek_args = ["-ss", f"{start_sec:.3f}"] if start_sec > 0 else []
 
     vcodec = _probe_video_codec(file_path)
     video_args = ["-c:v", "copy"] if vcodec == "h264" else [
@@ -129,6 +134,7 @@ def stream_local_file():
             get_ffmpeg_binary(),
             "-hide_banner", "-loglevel", "error",
             "-re", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=10",
+            *seek_args,
             "-i", str(file_path),
             "-shortest",
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
@@ -139,7 +145,7 @@ def stream_local_file():
         ffmpeg_cmd = [
             get_ffmpeg_binary(),
             "-hide_banner", "-loglevel", "error",
-            "-re", "-i", str(file_path),
+            "-re", *seek_args, "-i", str(file_path),
             "-map", "0:v:0", "-map", "0:a:0?",
             *video_args,
             "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",

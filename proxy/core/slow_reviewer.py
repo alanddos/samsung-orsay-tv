@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.channel_health import get_host_lock
+from core.channel_health import _local_network_ok, get_host_lock
 
 CACHE_ROOT = Path(os.environ.get("CACHE_DIR", "/app/cache"))
 STATUS_FILE = CACHE_ROOT / "slow_reviewer_status.json"
@@ -227,6 +227,12 @@ class SlowConnectionReviewer:
 
     def run_pass(self, scope: str = "slow_and_bad", ignore_playback_pause: bool = False) -> Dict[str, Any]:
         self.proxy_url = _resolve_proxy_url()
+        if not _local_network_ok():
+            self.state["running"] = False
+            self.state["last_heartbeat"] = int(time.time())
+            self.state["last_summary"] = "Sem internet local; revisao cancelada sem ocultar canais."
+            _write_status(self.state)
+            return dict(self.state)
         if not ignore_playback_pause and self._is_tv_playing():
             self.state["paused_for_playback"] = True
             self.state["last_heartbeat"] = int(time.time())
@@ -246,6 +252,7 @@ class SlowConnectionReviewer:
         self.state.update({
             "running": True,
             "paused_for_playback": False,
+            "_network_abort": False,
             "scope": scope,
             "checked": 0,
             "total": len(candidates),
@@ -275,6 +282,14 @@ class SlowConnectionReviewer:
         # Process in small chunks so we can yield cleanly if user starts watching TV
         chunk_size = MAX_WORKERS * 3
         for idx in range(0, len(candidates), chunk_size):
+            if not _local_network_ok():
+                self.state["running"] = False
+                self.state["_network_abort"] = True
+                self.state["last_summary"] = (
+                    f"Internet caiu; revisao interrompida ({checked}/{len(candidates)})."
+                )
+                _write_status(self.state)
+                break
             if not ignore_playback_pause and self._is_tv_playing():
                 self.state["paused_for_playback"] = True
                 self.state["running"] = False
@@ -336,7 +351,7 @@ class SlowConnectionReviewer:
                     })
                     _write_status(self.state)
 
-        if not self.state.get("paused_for_playback"):
+        if not self.state.get("paused_for_playback") and not self.state.get("_network_abort"):
             avg_k = round(speed_sum / speed_cnt, 1) if speed_cnt else 0.0
             speed_str = f"{round(avg_k / 1000.0, 2)} Mbps" if avg_k >= 1000 else f"{int(avg_k)} kbps"
             summary = (

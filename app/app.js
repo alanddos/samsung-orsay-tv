@@ -200,6 +200,11 @@ var Main = {
     seekDebounceTimer: null,
     pendingDirectSeek: null,
     directSeekTimer: null,
+    directSeekOffset: 0,
+    mediaDuration: 0,
+    lastResumeSaveTs: 0,
+    vodEndedOnce: false,
+    vodResumeAt: null,
     fallbackIdx: 0,
     switchingFallback: false,
     castHasNext: false,
@@ -1899,6 +1904,9 @@ var Main = {
     playItemObj: function(it, skipHistoryPush) {
         if (!it) return;
         if (it.kind === "direct_ts") {
+            if (this.isPlaying && this.currentStreamUrl && this.isResumableItem(this.currentChannelMeta)) {
+                this.saveResumePosition(true);
+            }
             var wasCast = this.castMode;
         if (this.activeCastKey) {
             this.dismissedCastKey = this.activeCastKey;
@@ -1909,8 +1917,15 @@ var Main = {
             this.switchingFallback = false;
             this.relatedItems = [];
             this.activeCastItem = null;
+            this.vodEndedOnce = false;
+            this.vodResumeAt = null;
+            var resumeAt = 0;
+            if (this.isResumableItem(it)) {
+                resumeAt = this.getResumePosition(it, it.streamUrl);
+                if (resumeAt > 0) this.showVolToast("Retomando de " + this.fmtTime(resumeAt));
+            }
             var badgeLbl = (it.source === "files" || String(it.streamUrl || "").indexOf("/local_stream") !== -1) ? "ARQUIVO" : (it.isVod ? "SOB DEMANDA" : "AO VIVO");
-            this.openPlayer(badgeLbl, it.title || "Canal", it.streamUrl, it);
+            this.openPlayer(badgeLbl, it.title || "Canal", it.streamUrl, it, false, resumeAt);
         } else {
             var mediaType = (it.kind === "cast_music") ? "music" : "video";
             if (!skipHistoryPush && this.activeCastItem && this.activeCastItem.url && this.activeCastItem.url !== it.url) {
@@ -2523,7 +2538,114 @@ var Main = {
         }
     },
 
-    openPlayer: function(badge, title, streamUrl, meta, keepRetries) {
+    isResumableItem: function(meta) {
+        if (!meta) return false;
+        if (meta.source === "files") return true;
+        return !!meta.isVod;
+    },
+
+    streamUrlWithStart: function(url, startSec) {
+        var raw = String(url || "");
+        var qIdx = raw.indexOf("?");
+        var base = qIdx === -1 ? raw : raw.slice(0, qIdx);
+        var params = qIdx === -1 ? [] : raw.slice(qIdx + 1).split("&");
+        var out = [];
+        for (var i = 0; i < params.length; i++) {
+            var p = params[i];
+            if (!p) continue;
+            if (p.indexOf("start=") === 0) continue;
+            out.push(p);
+        }
+        var start = Math.round(Number(startSec) || 0);
+        if (start > 0) out.push("start=" + start);
+        return base + (out.length ? "?" + out.join("&") : "");
+    },
+
+    startFromUrl: function(url) {
+        var m = String(url || "").match(/[?&]start=(\d+)/);
+        return m ? parseInt(m[1], 10) : 0;
+    },
+
+    resumeKeyFor: function(meta, streamUrl) {
+        if (meta && meta.id) return "id:" + String(meta.id);
+        if (meta && meta.url) return "url:" + String(meta.url);
+        return "src:" + this.streamUrlWithStart(streamUrl || "", 0);
+    },
+
+    loadResumeMap: function() {
+        var raw = "";
+        try { raw = readPrefKey("meutv_resume_v1"); } catch (e) {}
+        if (!raw) return {};
+        try {
+            var obj = JSON.parse(raw);
+            if (obj && typeof obj === "object") return obj;
+        } catch (e2) {}
+        return {};
+    },
+
+    getResumePosition: function(meta, streamUrl) {
+        var key = this.resumeKeyFor(meta, streamUrl);
+        var map = this.loadResumeMap();
+        var e = map[key];
+        if (!e || typeof e !== "object") return 0;
+        var pos = parseFloat(e.p || 0);
+        var ts = parseInt(e.u || 0, 10);
+        var age = (new Date().getTime()) - ts;
+        if (!(pos > 10) || !isFinite(pos)) return 0;
+        if (ts > 0 && age > 30 * 24 * 3600 * 1000) return 0;
+        return pos;
+    },
+
+    saveResumePosition: function(force) {
+        if (this.view !== "player" || this.castMode || !this.videoEl) return;
+        var meta = this.currentChannelMeta;
+        if (!this.isResumableItem(meta)) return;
+        var rawCur = this.videoEl.currentTime || 0;
+        var pos = (this.directSeekOffset || 0) + rawCur;
+        if (!(pos > 8) || !isFinite(pos)) return;
+        var map = this.loadResumeMap();
+        var key = this.resumeKeyFor(meta, this.currentStreamUrl);
+        var prev = map[key] || {};
+        var now = new Date().getTime();
+        if (!force && prev.u && (now - parseInt(prev.u, 10)) < 4500) return;
+        map[key] = { p: Math.round(pos), u: now };
+        var keys = [];
+        for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k)) keys.push(k);
+        if (keys.length > 60) {
+            keys.sort(function(a, b) {
+                return (parseInt(map[b].u || 0, 10)) - (parseInt(map[a].u || 0, 10));
+            });
+            for (var i = 60; i < keys.length; i++) delete map[keys[i]];
+        }
+        try { writePrefKey("meutv_resume_v1", JSON.stringify(map)); } catch (e) {}
+    },
+
+    fetchMediaDuration: function(meta) {
+        if (!meta || this.castMode) return;
+        var url = meta.url || "";
+        if (!url) return;
+        var b64 = this.safeB64(url);
+        if (!b64) return;
+        var self = this;
+        this.xhrGet(PROXY_URL + "/api/iptv/duration?b64=" + encodeURIComponent(b64), function(st, txt) {
+            if (st !== 200) return;
+            var d = 0;
+            try { d = parseFloat((JSON.parse(txt) || {}).duration || 0); } catch (e) {}
+            if (d > 0 && self.currentChannelMeta && (self.currentChannelMeta.url || "") === url) {
+                self.mediaDuration = d;
+            }
+        });
+    },
+
+    clearResumePosition: function(meta, streamUrl) {
+        var map = this.loadResumeMap();
+        var key = this.resumeKeyFor(meta || this.currentChannelMeta, streamUrl || this.currentStreamUrl);
+        if (!map[key]) return;
+        delete map[key];
+        try { writePrefKey("meutv_resume_v1", JSON.stringify(map)); } catch (e) {}
+    },
+
+    openPlayer: function(badge, title, streamUrl, meta, keepRetries, startOffset) {
         if (this.liveRetryTimer) {
             clearTimeout(this.liveRetryTimer);
             this.liveRetryTimer = null;
@@ -2533,10 +2655,20 @@ var Main = {
             this.directSeekTimer = null;
         }
         this.pendingDirectSeek = null;
+        var playOffset = 0;
+        if (typeof startOffset === "number" && isFinite(startOffset)) {
+            playOffset = Math.max(0, Math.round(startOffset));
+        } else {
+            playOffset = this.startFromUrl(streamUrl);
+        }
+        this.directSeekOffset = this.castMode ? 0 : playOffset;
+        this.lastResumeSaveTs = 0;
         if (!keepRetries) {
             this.liveRetryCount = 0;
         }
         this.currentChannelMeta = meta || null;
+        this.mediaDuration = 0;
+        if (!this.castMode && this.isResumableItem(meta)) this.fetchMediaDuration(meta);
         this.currentStreamBadge = badge || "VIDEO";
         this.currentStreamTitle = title || "Stream";
         this.currentStreamUrl = streamUrl || "";
@@ -2562,6 +2694,7 @@ var Main = {
         this.isPlaying = true;
         this.isPaused = false;
         var playUrl = streamUrl || "";
+        if (!this.castMode) playUrl = this.streamUrlWithStart(playUrl, playOffset);
         if (IS_WEB_PREVIEW && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=mp4";
         }
@@ -2583,6 +2716,11 @@ var Main = {
         var list = meta.fallbacks || [];
         if (this.castMode || !list.length || this.fallbackIdx >= list.length) return false;
         var fb = list[this.fallbackIdx++];
+        var resumeAt = 0;
+        if (this.isResumableItem(meta)) {
+            resumeAt = (this.directSeekOffset || 0) + (this.videoEl ? (this.videoEl.currentTime || 0) : 0);
+            if (!(resumeAt > 3) || !isFinite(resumeAt)) resumeAt = 0;
+        }
         this.switchingFallback = true;
         this.offlinePromptOpen = false;
         if (this.videoEl) {
@@ -2599,7 +2737,7 @@ var Main = {
         for (var k in meta) if (Object.prototype.hasOwnProperty.call(meta, k)) nextMeta[k] = meta[k];
         nextMeta.fallbacks = list;
         nextMeta.isVod = !!meta.isVod;
-        this.openPlayer(this.currentStreamBadge || "VIDEO", title, PROXY_URL + fb.streamPath, nextMeta, false);
+        this.openPlayer(this.currentStreamBadge || "VIDEO", title, PROXY_URL + fb.streamPath, nextMeta, false, resumeAt);
         return true;
     },
 
@@ -2609,18 +2747,36 @@ var Main = {
             clearTimeout(this.liveRetryTimer);
             this.liveRetryTimer = null;
         }
-        if (fromUser) this.liveRetryCount = 0;
+        var terminalEnd = !this.isPlaying;
+        if (fromUser) {
+            this.liveRetryCount = 0;
+            this.vodEndedOnce = false;
+            this.vodResumeAt = null;
+        }
+        var resumeAt = 0;
+        if (!terminalEnd && this.isResumableItem(this.currentChannelMeta)) {
+            resumeAt = (this.directSeekOffset || 0) + (this.videoEl ? (this.videoEl.currentTime || 0) : 0);
+            if (!(resumeAt > 3) || !isFinite(resumeAt)) resumeAt = 0;
+        }
+        if (terminalEnd && this.isResumableItem(this.currentChannelMeta)) {
+            // OK pressed after "FIM DO FILME" restarts intentionally from 0.
+            this.clearResumePosition(this.currentChannelMeta, this.currentStreamUrl);
+            this.directSeekOffset = 0;
+            resumeAt = 0;
+        }
         this.streamEnded = false;
         this.openPlayer(
             this.currentStreamBadge,
             this.currentStreamTitle,
             this.currentStreamUrl,
             this.currentChannelMeta,
-            true
+            true,
+            resumeAt
         );
     },
 
     stopPlayback: function(notifyServer) {
+        this.saveResumePosition(true);
         if (this.liveRetryTimer) {
             clearTimeout(this.liveRetryTimer);
             this.liveRetryTimer = null;
@@ -2629,11 +2785,19 @@ var Main = {
             clearTimeout(this.seekDebounceTimer);
             this.seekDebounceTimer = null;
         }
+        if (this.directSeekTimer) {
+            clearTimeout(this.directSeekTimer);
+            this.directSeekTimer = null;
+        }
+        this.pendingDirectSeek = null;
         this.isPlaying = false;
         this.isPaused = false;
         this.streamEnded = false;
         this.liveRetryCount = 0;
         this.currentStreamUrl = "";
+        this.directSeekOffset = 0;
+        this.vodEndedOnce = false;
+        this.vodResumeAt = null;
         if (this.activeCastKey) {
             this.dismissedCastKey = this.activeCastKey;
         }
@@ -2775,28 +2939,37 @@ var Main = {
             }, 450);
             return;
         }
-        var nextT = (this.videoEl.currentTime || 0) + deltaSec;
+        var basePos = (this.pendingDirectSeek !== null)
+            ? this.pendingDirectSeek
+            : ((this.directSeekOffset || 0) + (this.videoEl.currentTime || 0));
+        var nextT = basePos + deltaSec;
         if (nextT < 0) nextT = 0;
-        var seekable = this.videoEl.seekable;
-        if (seekable && seekable.length > 0) {
-            try {
-                var lo = seekable.start(0);
-                var hi = seekable.end(seekable.length - 1);
-                if (isFinite(lo) && isFinite(hi) && hi > lo) {
-                    this.videoEl.currentTime = Math.min(hi, Math.max(lo, nextT));
-                    this.showOsd();
-                    return;
-                }
-            } catch (e) {}
+        var durNow = (this.mediaDuration > 0) ? this.mediaDuration : (this.videoEl.duration || 0);
+        if (isFinite(durNow) && durNow > 0) {
+            var absEnd = (this.mediaDuration > 0)
+                ? durNow - 3
+                : ((this.directSeekOffset || 0) + durNow - 3);
+            if (nextT > absEnd) nextT = Math.max(0, absEnd);
         }
-        // MPEG-TS/HLS VOD is usually not seekable through currentTime. Reopen
-        // the relay at the requested offset (debounced so repeated taps work).
+        // Always reopen the relay at the requested absolute offset. Seeking
+        // inside the proxied MPEG-TS live pipe is unreliable and Chrome may
+        // re-request from byte 0, which made the OSD fall back to 0.
         this.pendingDirectSeek = Math.round(nextT);
+        this.vodEndedOnce = false;
+        this.vodResumeAt = null;
         var dirLbl = (deltaSec >= 0 ? ("AVANCAR +" + deltaSec + "s") : ("VOLTAR " + deltaSec + "s"));
         var stEl = document.getElementById("osdState");
         if (stEl) stEl.innerHTML = dirLbl + " (" + this.fmtTime(this.pendingDirectSeek) + ")";
         var tEl = document.getElementById("osdTime");
         if (tEl) tEl.innerHTML = this.fmtTime(this.pendingDirectSeek);
+        var pEl = document.getElementById("osdProgress");
+        if (pEl) {
+            var knownDur = (this.mediaDuration > 0) ? this.mediaDuration : (this.videoEl.duration || 0);
+            if (isFinite(knownDur) && knownDur > 0) {
+                if (!(this.mediaDuration > 0)) knownDur += (this.directSeekOffset || 0);
+                pEl.style.width = Math.min(100, (this.pendingDirectSeek / knownDur) * 100) + "%";
+            }
+        }
         this.showOsd();
         if (this.directSeekTimer) clearTimeout(this.directSeekTimer);
         var self = this;
@@ -2805,10 +2978,14 @@ var Main = {
             var target = self.pendingDirectSeek;
             self.pendingDirectSeek = null;
             if (target === null || !self.currentStreamUrl) return;
-            var u = self.currentStreamUrl;
-            u = u.replace(/([?&])start=\d+/, "").replace(/[?&]$/, "");
-            u += (u.indexOf("?") === -1 ? "?" : "&") + "start=" + target;
-            self.openPlayer(self.currentStreamBadge, self.currentStreamTitle, u, self.currentChannelMeta, false);
+            self.openPlayer(
+                self.currentStreamBadge,
+                self.currentStreamTitle,
+                self.currentStreamUrl,
+                self.currentChannelMeta,
+                false,
+                target
+            );
         }, 450);
     },
 
@@ -3648,9 +3825,18 @@ var Main = {
         });
         this.videoEl.addEventListener("timeupdate", function() {
             var rawCur = self.videoEl.currentTime || 0;
-            var cur = (self.castMode ? (self.castSeekOffset || 0) : 0) + rawCur;
+            var curBase = self.castMode ? (self.castSeekOffset || 0) : (self.directSeekOffset || 0);
+            var cur = curBase + rawCur;
             var rawDur = self.videoEl.duration || 0;
             var dur = (self.castMode && self.castDuration > 0) ? self.castDuration : rawDur;
+            if (!self.castMode && isFinite(rawDur) && rawDur > 0) {
+                // The relay starts at the saved/seek offset, so WebKit reports
+                // the remaining time as duration. Show the absolute position.
+                dur = curBase + rawDur;
+            }
+            if (!self.castMode && self.mediaDuration > 0) {
+                dur = self.mediaDuration;
+            }
             if (rawCur > 0.2 && !self.offlinePromptOpen) {
                 self.hasStartedPlaying = true;
                 self.hideLoadingPanel();
@@ -3664,6 +3850,13 @@ var Main = {
             // Live TS/HLS currentTime/duration can be negative or Infinity.
             // The EPG bar (renderOsdEpg) owns the live progress indicator.
             if (self.isLiveChannel()) return;
+            if (self.isResumableItem(self.currentChannelMeta)) {
+                var nowMs = new Date().getTime();
+                if ((nowMs - (self.lastResumeSaveTs || 0)) >= 5000) {
+                    self.lastResumeSaveTs = nowMs;
+                    self.saveResumePosition(false);
+                }
+            }
             var tEl = document.getElementById("osdTime");
             var pEl = document.getElementById("osdProgress");
             if (tEl) tEl.innerHTML = self.fmtTime(cur) + " / " + (dur > 0 && isFinite(dur) ? self.fmtTime(dur) : "--:--");
@@ -3682,6 +3875,64 @@ var Main = {
             if (self.isPlaying && self.currentStreamUrl) {
                 if (!self.hasStartedPlaying && (!self.lastProxyStats || self.lastProxyStats.bytes_sent === 0)) {
                     if (!self.playFallback()) self.showOfflinePrompt("Canal offline ou fora do ar.");
+                    return;
+                }
+                var isVod = self.isResumableItem(self.currentChannelMeta);
+                if (isVod) {
+                    var rawEndDur = self.videoEl.duration || 0;
+                    var rawEndCur = self.videoEl.currentTime || 0;
+                    var pos = (self.directSeekOffset || 0) + (self.videoEl.currentTime || 0);
+                    if (!(pos > 0) || !isFinite(pos)) pos = self.directSeekOffset || 0;
+                    var nearNaturalEnd = (self.mediaDuration > 0 && pos >= self.mediaDuration - 20)
+                        || (isFinite(rawEndDur) && rawEndDur > 0 && rawEndCur >= rawEndDur - 3);
+                    var endedAtResume = (self.vodResumeAt !== null && Math.abs(pos - self.vodResumeAt) < 25);
+                    if (nearNaturalEnd || (self.vodEndedOnce && endedAtResume)) {
+                        // The resumed stream ended almost immediately: this was
+                        // the real end of the film, not another mid-film drop.
+                        self.clearResumePosition(self.currentChannelMeta, self.currentStreamUrl);
+                        self.isPlaying = false;
+                        document.getElementById("osdState").innerHTML = "FIM DO FILME";
+                        self.showLoadingPanel(
+                            self.currentStreamBadge,
+                            self.currentStreamTitle,
+                            (self.currentChannelMeta && self.currentChannelMeta.quality) ? self.currentChannelMeta.quality : "AUTO",
+                            "FIM DO FILME - VOLTAR P/ SAIR | CIMA/BAIXO: TROCAR"
+                        );
+                        self.showOsd();
+                        return;
+                    }
+                    if (!self.vodEndedOnce && pos > 8) {
+                        self.vodEndedOnce = true;
+                        self.vodResumeAt = pos;
+                        self.saveResumePosition(true);
+                        document.getElementById("osdState").innerHTML = "RETOMANDO...";
+                        self.showLoadingPanel(
+                            self.currentStreamBadge,
+                            self.currentStreamTitle,
+                            (self.currentChannelMeta && self.currentChannelMeta.quality) ? self.currentChannelMeta.quality : "AUTO",
+                            "RETOMANDO DE " + self.fmtTime(pos) + "..."
+                        );
+                        self.showOsd();
+                        if (self.liveRetryTimer) clearTimeout(self.liveRetryTimer);
+                        self.liveRetryTimer = setTimeout(function() {
+                            self.liveRetryTimer = null;
+                            if (self.view === "player" && self.isPlaying && !self.castMode) {
+                                self.reconnectLiveStream(false);
+                            }
+                        }, 800);
+                        return;
+                    }
+                    if (!self.playFallback()) {
+                        self.isPlaying = false;
+                        document.getElementById("osdState").innerHTML = "FIM DO FILME";
+                        self.showLoadingPanel(
+                            self.currentStreamBadge,
+                            self.currentStreamTitle,
+                            (self.currentChannelMeta && self.currentChannelMeta.quality) ? self.currentChannelMeta.quality : "AUTO",
+                            "FIM DO FILME - VOLTAR P/ SAIR | CIMA/BAIXO: TROCAR"
+                        );
+                        self.showOsd();
+                    }
                     return;
                 }
                 var playedSec = ((new Date().getTime()) - (self.playStartTs || 0)) / 1000.0;
