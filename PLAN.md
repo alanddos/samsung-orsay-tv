@@ -379,3 +379,21 @@ Testes/validação:
 
 Pendências/próximo passo:
 - `orsay-proxy` ainda roda a imagem antiga (`--threads 32`, sem as rotas novas): no fechamento deste registro havia `active_stream_count=2` (dois ffmpeg ativos), então **não reiniciar agora**. Em janela ociosa rechecar `/health`/streams e recriar o serviço (`docker compose up -d --no-deps orsay-proxy`, não só `restart`, para aplicar `--threads 64`), validar `/health`, testar offload direto na LAN HTTP (`http://192.168.100.73:7833/tv`), `/play` HTTP pelo domínio (`http://tv.agilsystem.com.br/play#...`) e fallback proxy; confirmar na prática o limite/regra real do provedor IPTV para definir `MEUTV_IPTV_MAX_CONNECTIONS`.
+
+### 2026-12-29 — Validação pós-deploy do offload e do player público `/play`
+
+Deploy em janela ociosa:
+- `orsay-proxy` recriado às 01:14:48 (horário local) com `--threads 64` quando `/health` ficou em `active_stream_count=0` por ~6s; `/health` voltou OK sem erros nos logs. Smoke: `/play` local e público HTTP 200, `player.js`/`hls.min.js`/`mpegts.min.js` 200, lease inválida 404 `lease_expired`, `/api/iptv/resolve` sem auth 401, `/stream.ts` sem auth 403. O player de um cliente reconectou sozinho após a recriação.
+
+Testes executados depois do deploy:
+- Suíte completa novamente: **96 testes OK**.
+- Integração ao vivo via API (**29/29 checks**): `resolve` de MP4 público (`offload:true`, `mode:native`, `proxy_native_vod:true`), HLS (`mode:hls`) e TS público (`mode:mpegts`); `lease/open` local e via `http://tv.agilsystem.com.br` 200; `lease/heartbeat` (offload true/false) 200; `/stream.ts` com `lt` servindo MP4 (Range/206, `ftyp`); sem `lt`, com `b64` diferente ou assinatura inválida → 403; `release` idempotente e `open` pós-release 404 `lease_expired`; segundo `resolve` no mesmo dispositivo substitui a lease anterior; canal real do catálogo (HBO 4K/live) retornou `offload:true`/`mode:mpegts` com fonte direta `http://dorencdn.online` e GET com `Origin` respondendo `200`/`video/mp2t`/`Access-Control-Allow-Origin: *` (HEAD não trouxe ACAO, GET trouxe; `governosptx.org` também respondeu `*` em GET); mixed content com `page_https:true` devolveu `play_url: http://tv.agilsystem.com.br/play#<lease>`, página e `lease/open` via domínio HTTP 200; dispositivos de teste removidos ao final (5 dispositivos originais preservados).
+- Headless Chrome 158 no `/play` (**19/19 checks**): toca MP4 nativo direto (badge `MEUTV • DIRETO`, `currentTime` avançando), envia `lease/open` e heartbeat de 5s, libera lease no `pagehide` via sendBeacon (`open` vira 404); com URL direta bloqueada via CDP cai sozinho no proxy (`/stream.ts...&lt=`, badge `PROXY`, `sub` “via proxy”) e continua tocando; HLS direto via hls.js e MPEG-TS direto via mpegts.js ambos tocam com `blob:` MSE e badge `DIRETO`. Canal IPTV real (HBO XTREME HD, `sources: ['hls','mpegts']`) aberto por `/play#lease` tocou direto (`MEUTV • DIRETO`, blob MSE, posição avançando, sub “HBO”) e foi liberado em seguida.
+- Logs do SPA real mostraram o fallback automático funcionando quando as duas fontes diretas falharam (`hls_networkError` → `mpegts_NetworkError_Exception` → proxy). O upstream `governosptx.org` apresentou um 502 transitório no teste com `Origin` e depois respondeu 200/*; ou seja, fallback cobre a instabilidade do provedor.
+
+Achado importante (browser x origem HTTP pública):
+- O Chrome 158 faz upgrade automático de `http://tv.agilsystem.com.br/play` para `https://tv.agilsystem.com.br/play` (HTTPS by Default/HttpsUpgrades), mesmo sem HSTS. Em `/play` HTTPS, fontes IPTV `http://` são mixed content e o `player.js` cai no proxy (funciona, mas não faz offload direto). IP literal na LAN (`http://192.168.100.73:7833/...`) permanece HTTP e faz offload direto. Para familiares remotos terem offload direto de fontes HTTP em Chrome moderno será preciso uma origem HTTP que o browser não faça upgrade (ex.: IP público literal + porta) ou outra alternativa; enquanto isso o fallback proxy garante a reprodução.
+
+Pendências/próximo passo:
+- Definir `MEUTV_IPTV_MAX_CONNECTIONS` após confirmar na prática o limite/regra do provedor IPTV (continua default 0 = ilimitado).
+- Decidir se vale expor uma origem HTTP alternativa para offload remoto em fontes HTTP (o domínio público atual é promovido a HTTPS pelo Chrome) ou manter o fallback proxy para familiares remotos e offload direto na LAN/IP.
