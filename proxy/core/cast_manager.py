@@ -20,6 +20,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import ytdlp_cookie_opts
+from core.device_scope import DEFAULT_DEVICE_ID, normalize_device_id
 from core.process import kill_process, release_os_memory
 
 
@@ -78,12 +79,18 @@ class QueueItem:
         item_id: int,
         url: str,
         title: Optional[str] = None,
-        media_type: str = 'video'
+        media_type: str = 'video',
+        device_id: str = DEFAULT_DEVICE_ID,
+        profile_id: str = "",
     ) -> None:
         self.id: int = item_id
         self.url: str = url
         self.title: str = title or url
         self.media_type: str = media_type if media_type in ('video', 'music') else 'video'
+        # device_id is the physical target (TV/browser) that owns the cast queue/stream.
+        # profile_id is the profile (account acct_<id> or device) credited for watch history.
+        self.device_id: str = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+        self.profile_id: str = str(profile_id or "").strip() or self.device_id
         self.artist: Optional[str] = None
         self.thumbnail: Optional[str] = None
         self.lyrics: Optional[str] = None
@@ -108,14 +115,16 @@ class QueueItem:
             "status": self.status,
             "duration": self.duration,
             "has_audio": bool(self.direct_audio_url or self.direct_stream_url),
+            "device_id": self.device_id,
             "error": self.error,
         }
 
 
 class CastManager:
-    """Thread-safe singleton state and playlist manager for OrsayCast."""
+    """Thread-safe cast state and playlist manager scoped to one target device."""
 
-    def __init__(self) -> None:
+    def __init__(self, device_id: str = DEFAULT_DEVICE_ID) -> None:
+        self.device_id: str = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
         self.lock = threading.RLock()
         self.queue: List[QueueItem] = []
         self.queue_index: int = -1
@@ -143,6 +152,7 @@ class CastManager:
         with self.lock:
             curr = self.current_item()
             state: Dict[str, Any] = {
+                "device_id": self.device_id,
                 "status": self.status,
                 "playback_state": self.playback_state,
                 "cast_epoch": self._cast_epoch,
@@ -168,6 +178,7 @@ class CastManager:
         """Return full playlist queue metadata."""
         with self.lock:
             return {
+                "device_id": self.device_id,
                 "current_index": self.queue_index,
                 "count": len(self.queue),
                 "items": [item.to_dict() for item in self.queue],
@@ -306,6 +317,8 @@ class CastManager:
         title: Optional[str] = None,
         media_type: str = 'video',
         replace_queue: bool = False,
+        device_id: str = DEFAULT_DEVICE_ID,
+        profile_id: str = "",
     ) -> QueueItem:
         """Add a media URL (or YouTube playlist) to the playback queue."""
         worker_task = None
@@ -321,7 +334,14 @@ class CastManager:
 
             self.item_counter += 1
             first_url = f"https://www.youtube.com/watch?v={vid}" if (list_id and vid) else url
-            item = QueueItem(self.item_counter, first_url, title, media_type=media_type)
+            item = QueueItem(
+                self.item_counter,
+                first_url,
+                title,
+                media_type=media_type,
+                device_id=device_id,
+                profile_id=profile_id,
+            )
             self.queue.append(item)
 
             should_start = play_now or self.status == 'idle' or self.queue_index == -1
@@ -402,6 +422,11 @@ class CastManager:
             added_count = 0
             with self.lock:
                 anchor_pos = next((i for i, q in enumerate(self.queue) if q.id == anchor_item_id), len(self.queue) - 1)
+                anchor_device = DEFAULT_DEVICE_ID
+                anchor_profile = ""
+                if 0 <= anchor_pos < len(self.queue):
+                    anchor_device = getattr(self.queue[anchor_pos], "device_id", DEFAULT_DEVICE_ID)
+                    anchor_profile = getattr(self.queue[anchor_pos], "profile_id", "") or ""
                 if start_first_as_replace:
                     first_u, first_t = parsed_entries[0]
                     anchor_item = self.queue[anchor_pos]
@@ -421,7 +446,14 @@ class CastManager:
                 insert_at = anchor_pos + 1
                 for eu, et in rest:
                     self.item_counter += 1
-                    new_it = QueueItem(self.item_counter, eu, et, media_type=media_type)
+                    new_it = QueueItem(
+                        self.item_counter,
+                        eu,
+                        et,
+                        media_type=media_type,
+                        device_id=anchor_device,
+                        profile_id=anchor_profile,
+                    )
                     self.queue.insert(insert_at, new_it)
                     insert_at += 1
                     added_count += 1
@@ -457,9 +489,9 @@ class CastManager:
             ).start()
         return (True, target_item)
 
-    def start_cast(self, url: str, media_type: str = 'video') -> None:
+    def start_cast(self, url: str, media_type: str = 'video', device_id: str = DEFAULT_DEVICE_ID) -> None:
         """Shortcut to play a URL immediately."""
-        self.add_to_queue(url, play_now=True, media_type=media_type)
+        self.add_to_queue(url, play_now=True, media_type=media_type, device_id=device_id)
 
     def next_track(self) -> Tuple[bool, Optional[QueueItem]]:
         """Advance playback to the next track in the queue."""
@@ -736,7 +768,11 @@ class CastManager:
                             target_item = it
                             break
 
+                    target_device = DEFAULT_DEVICE_ID
+                    target_profile = ""
                     if target_item:
+                        target_device = getattr(target_item, "device_id", DEFAULT_DEVICE_ID)
+                        target_profile = getattr(target_item, "profile_id", "") or target_device
                         target_item.direct_stream_url = direct_v_url
                         target_item.direct_audio_url = direct_a_url
                         target_item.has_video = has_video
@@ -769,6 +805,7 @@ class CastManager:
                             title=title or '',
                             channel=info.get('channel') or info.get('uploader') or artist or '',
                             channel_id=info.get('channel_id') or '',
+                            device_id=target_profile or target_device,
                         )
                     except Exception:
                         pass
@@ -794,5 +831,57 @@ class CastManager:
             release_os_memory()
 
 
-# Global singleton instance
-cast_manager = CastManager()
+# Registry of per-device CastManager instances. The legacy singleton remains
+# available as the "default" device manager for clients without a device_id.
+_cast_managers_lock = threading.RLock()
+_cast_managers: Dict[str, CastManager] = {}
+
+
+def get_cast_manager(device_id: Optional[str] = None) -> CastManager:
+    """Return the cast manager for a physical device_id (creating it on demand)."""
+    key = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+    with _cast_managers_lock:
+        mgr = _cast_managers.get(key)
+        if mgr is None:
+            mgr = CastManager(key)
+            _cast_managers[key] = mgr
+        return mgr
+
+
+def list_cast_managers() -> Dict[str, CastManager]:
+    """Return a snapshot dict of all created device managers."""
+    with _cast_managers_lock:
+        return dict(_cast_managers)
+
+
+def drop_cast_manager(device_id: Optional[str] = None) -> bool:
+    """Stop and discard a device manager (used when removing a device)."""
+    key = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+    if key == DEFAULT_DEVICE_ID:
+        return False
+    with _cast_managers_lock:
+        mgr = _cast_managers.pop(key, None)
+    if mgr is not None:
+        try:
+            mgr.clear_queue()
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def reset_cast_managers() -> None:
+    """Stop and clear all non-default managers (test/helper utility)."""
+    managers = list_cast_managers()
+    for key, mgr in managers.items():
+        try:
+            mgr.clear_queue()
+        except Exception:
+            pass
+    with _cast_managers_lock:
+        _cast_managers.clear()
+        _cast_managers[DEFAULT_DEVICE_ID] = cast_manager
+
+
+cast_manager = CastManager(DEFAULT_DEVICE_ID)
+_cast_managers[DEFAULT_DEVICE_ID] = cast_manager

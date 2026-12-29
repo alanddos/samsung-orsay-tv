@@ -14,11 +14,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-PROXY_DIR = Path(__file__).resolve().parents[1]
-CACHE_ROOT = Path(os.environ.get("CACHE_DIR", str(PROXY_DIR / "cache")))
-PROFILE_FILE = CACHE_ROOT / "yt_profile.json"
-FEED_CACHE_FILE = CACHE_ROOT / "yt_feed_cache.json"
-HISTORY_FILE = CACHE_ROOT / "yt_history.json"
+from core.config import background_disabled
+from core.device_scope import DEFAULT_DEVICE_ID, device_file, known_device_ids, normalize_device_id
 
 FEED_TTL_SEC = 1200  # 20 minutes
 MAX_WATCHED_VIDS = 80
@@ -26,7 +23,7 @@ MAX_FAVORITE_CHANNELS = 20
 
 _lock = threading.RLock()
 _refresh_lock = threading.Lock()
-_refreshing = False
+_refreshing_devices: Set[str] = set()
 _scheduler_started = False
 
 _YT_HEADERS = {
@@ -53,6 +50,25 @@ def extract_video_id(url: str) -> str:
         return m.group(1)
     m2 = re.search(r"youtu\.be/([A-Za-z0-9_-]{11})", url or "")
     return m2.group(1) if m2 else ""
+
+
+def _profile_file(device_id: str = DEFAULT_DEVICE_ID) -> Path:
+    return device_file(normalize_device_id(device_id, DEFAULT_DEVICE_ID), "yt_profile.json")
+
+
+def _feed_cache_file(device_id: str = DEFAULT_DEVICE_ID) -> Path:
+    return device_file(normalize_device_id(device_id, DEFAULT_DEVICE_ID), "yt_feed_cache.json")
+
+
+def _history_file(device_id: str = DEFAULT_DEVICE_ID) -> Path:
+    return device_file(normalize_device_id(device_id, DEFAULT_DEVICE_ID), "yt_history.json")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _default_profile() -> Dict[str, Any]:
@@ -103,10 +119,11 @@ def _looks_foreign_title(title: str) -> bool:
     return False
 
 
-def _load_profile_locked() -> Dict[str, Any]:
+def _load_profile_locked(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
+    pfile = _profile_file(device_id)
     try:
-        if PROFILE_FILE.is_file():
-            data = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+        if pfile.is_file():
+            data = json.loads(pfile.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 data.setdefault("channels", {})
                 data.setdefault("watched_vids", [])
@@ -117,16 +134,19 @@ def _load_profile_locked() -> Dict[str, Any]:
     return _default_profile()
 
 
-def _save_profile_locked(profile: Dict[str, Any]) -> None:
-    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+def _save_profile_locked(profile: Dict[str, Any], device_id: str = DEFAULT_DEVICE_ID) -> None:
     profile["updated_at"] = int(time.time())
-    PROFILE_FILE.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(
+        _profile_file(device_id),
+        json.dumps(profile, ensure_ascii=False, indent=2),
+    )
 
 
-def _load_search_history() -> List[str]:
+def _load_search_history(device_id: str = DEFAULT_DEVICE_ID) -> List[str]:
     try:
-        if HISTORY_FILE.is_file():
-            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        hfile = _history_file(device_id)
+        if hfile.is_file():
+            data = json.loads(hfile.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return [str(x).strip() for x in data if str(x).strip()]
     except Exception:
@@ -244,15 +264,15 @@ def _ranked_channels_locked(profile: Dict[str, Any]) -> List[Tuple[str, Dict[str
     return ranked
 
 
-def get_watched_id_set() -> Set[str]:
+def get_watched_id_set(device_id: str = DEFAULT_DEVICE_ID) -> Set[str]:
     with _lock:
-        prof = _load_profile_locked()
+        prof = _load_profile_locked(device_id)
         return set(prof.get("watched_vids") or [])
 
 
-def get_profile_summary() -> Dict[str, Any]:
+def get_profile_summary(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
     with _lock:
-        prof = _load_profile_locked()
+        prof = _load_profile_locked(device_id)
         ranked = _ranked_channels_locked(prof)
         chans = [
             {
@@ -265,7 +285,7 @@ def get_profile_summary() -> Dict[str, Any]:
             }
             for k, rec, score in ranked
         ]
-        feed_info = _read_feed_cache() or {}
+        feed_info = _read_feed_cache(device_id) or {}
         return {
             "channels": chans,
             "watched_count": len(prof.get("watched_vids") or []),
@@ -281,6 +301,7 @@ def record_watch(
     title: str = "",
     channel: str = "",
     channel_id: str = "",
+    device_id: str = DEFAULT_DEVICE_ID,
 ) -> None:
     """Record a watched YouTube video and strengthen its channel affinity in background."""
     vid = (video_id or extract_video_id(url)).strip()
@@ -294,7 +315,7 @@ def record_watch(
         return
 
     with _lock:
-        prof = _load_profile_locked()
+        prof = _load_profile_locked(device_id)
         watched = [v for v in (prof.get("watched_vids") or []) if v != vid]
         if vid:
             watched.insert(0, vid)
@@ -329,16 +350,16 @@ def record_watch(
                 keep_keys = {k for k, _, _ in ranked[:MAX_FAVORITE_CHANNELS]}
                 prof["channels"] = {k: v for k, v in chans.items() if k in keep_keys}
 
-        _save_profile_locked(prof)
+        _save_profile_locked(prof, device_id)
 
     # Trigger async feed refresh so Home updates right after watching
-    trigger_async_feed_refresh(force=True)
+    trigger_async_feed_refresh(force=True, device_id=device_id)
 
 
-def remove_favorite_channel(key_or_name: str) -> Dict[str, Any]:
+def remove_favorite_channel(key_or_name: str, device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
     target = (key_or_name or "").strip().lower()
     with _lock:
-        prof = _load_profile_locked()
+        prof = _load_profile_locked(device_id)
         chans = prof.get("channels") or {}
         removed = False
         for k in list(chans.keys()):
@@ -347,26 +368,78 @@ def remove_favorite_channel(key_or_name: str) -> Dict[str, Any]:
                 del chans[k]
                 removed = True
         if removed:
-            _save_profile_locked(prof)
+            _save_profile_locked(prof, device_id)
     if removed:
-        trigger_async_feed_refresh(force=True)
-    return get_profile_summary()
+        trigger_async_feed_refresh(force=True, device_id=device_id)
+    return get_profile_summary(device_id)
 
 
-def clear_profile() -> Dict[str, Any]:
+def clear_profile(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
     with _lock:
-        _save_profile_locked(_default_profile())
+        _save_profile_locked(_default_profile(), device_id)
     try:
-        FEED_CACHE_FILE.unlink(missing_ok=True)
+        _feed_cache_file(device_id).unlink(missing_ok=True)
     except Exception:
         pass
-    return get_profile_summary()
+    return get_profile_summary(device_id)
 
 
-def _read_feed_cache() -> Optional[Dict[str, Any]]:
+def merge_profile_from(src_scope: str, dst_scope: str) -> Dict[str, int]:
+    """Merge YouTube channel affinities, watched IDs, and search history into dst_scope."""
+    src_id = normalize_device_id(src_scope, DEFAULT_DEVICE_ID)
+    dst_id = normalize_device_id(dst_scope, DEFAULT_DEVICE_ID)
+    if src_id == dst_id:
+        return {"channels": 0, "history": 0}
+    with _lock:
+        src = _load_profile_locked(src_id)
+        dst = _load_profile_locked(dst_id)
+        merged_ch = 0
+        dst_ch = dst.setdefault("channels", {})
+        for k, rec in (src.get("channels") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            cur = dst_ch.get(k)
+            if not isinstance(cur, dict):
+                dst_ch[k] = dict(rec)
+                merged_ch += 1
+            else:
+                cur["plays"] = max(int(cur.get("plays") or 0), int(rec.get("plays") or 0))
+                cur["score"] = max(float(cur.get("score") or 0), float(rec.get("score") or 0))
+                cur["last_ts"] = max(int(cur.get("last_ts") or 0), int(rec.get("last_ts") or 0))
+                if not cur.get("channel_id") and rec.get("channel_id"):
+                    cur["channel_id"] = rec["channel_id"]
+                merged_ch += 1
+        seen_vids = list(dst.get("watched_vids") or [])
+        seen_set = set(seen_vids)
+        for vid in (src.get("watched_vids") or []):
+            if vid and vid not in seen_set:
+                seen_vids.append(vid)
+                seen_set.add(vid)
+        dst["watched_vids"] = seen_vids[-80:]
+        _save_profile_locked(dst, dst_id)
+
+        src_hist = _load_search_history(src_id)
+        dst_hist = _load_search_history(dst_id)
+        merged_hist = 0
+        if src_hist:
+            existing = {x.lower() for x in dst_hist}
+            for item in src_hist:
+                if item.lower() not in existing:
+                    dst_hist.append(item)
+                    existing.add(item.lower())
+                    merged_hist += 1
+            _atomic_write_text(
+                _history_file(dst_id),
+                json.dumps(dst_hist[:20], ensure_ascii=False, indent=2),
+            )
+        return {"channels": merged_ch, "history": merged_hist}
+
+
+def _read_feed_cache(device_id: str = DEFAULT_DEVICE_ID) -> Optional[Dict[str, Any]]:
     try:
-        if FEED_CACHE_FILE.is_file():
-            data = json.loads(FEED_CACHE_FILE.read_text(encoding="utf-8"))
+        cfile = _feed_cache_file(device_id)
+        if cfile.is_file():
+            data = json.loads(cfile.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("items"), list):
                 return data
     except Exception:
@@ -374,25 +447,28 @@ def _read_feed_cache() -> Optional[Dict[str, Any]]:
     return None
 
 
-def _write_feed_cache(payload: Dict[str, Any]) -> None:
-    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-    FEED_CACHE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+def _write_feed_cache(payload: Dict[str, Any], device_id: str = DEFAULT_DEVICE_ID) -> None:
+    _atomic_write_text(
+        _feed_cache_file(device_id),
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
 
 
 def refresh_feed_sync(
     search_fn: Callable[[str, int], List[Dict[str, str]]],
     related_fn: Callable[[str, int], List[Dict[str, str]]],
     limit: int = 18,
+    device_id: str = DEFAULT_DEVICE_ID,
 ) -> Dict[str, Any]:
     """Build personalized YouTube Home feed from favorite channels + similar channel recommendations."""
     with _refresh_lock:
         with _lock:
-            prof = _load_profile_locked()
+            prof = _load_profile_locked(device_id)
             ranked = _ranked_channels_locked(prof)
             watched_list = list(prof.get("watched_vids") or [])
             watched_set = set(watched_list)
 
-        history = _load_search_history()
+        history = _load_search_history(device_id)
         fav_channels_meta: List[Dict[str, str]] = []
         channel_buckets: List[List[Dict[str, Any]]] = []
 
@@ -405,11 +481,11 @@ def refresh_feed_sync(
                 if cid:
                     cname = resolved_name or cname
                     with _lock:
-                        p2 = _load_profile_locked()
+                        p2 = _load_profile_locked(device_id)
                         if key in p2["channels"]:
                             p2["channels"][key]["channel_id"] = cid
                             p2["channels"][key]["name"] = cname
-                            _save_profile_locked(p2)
+                            _save_profile_locked(p2, device_id)
             if not cid and cname:
                 cid = _resolve_channel_id_by_name(cname)
 
@@ -554,7 +630,7 @@ def refresh_feed_sync(
             "items": combined[:limit],
             "updated_at": int(time.time()),
         }
-        _write_feed_cache(payload)
+        _write_feed_cache(payload, device_id=device_id)
         return payload
 
 
@@ -571,42 +647,44 @@ def configure_feed_providers(
     _related_impl = related_fn
 
 
-def trigger_async_feed_refresh(force: bool = False) -> None:
+def trigger_async_feed_refresh(force: bool = False, device_id: str = DEFAULT_DEVICE_ID) -> None:
     """Refresh pre-warmed YouTube Home feed in background without blocking callers."""
-    global _refreshing
+    if background_disabled():
+        return
     if not _search_impl or not _related_impl:
         return
+    dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
     if not force:
-        cached = _read_feed_cache()
+        cached = _read_feed_cache(dev)
         if cached and (time.time() - float(cached.get("updated_at") or 0)) < FEED_TTL_SEC:
             return
     with _lock:
-        if _refreshing:
+        if dev in _refreshing_devices:
             return
-        _refreshing = True
+        _refreshing_devices.add(dev)
 
     def _run() -> None:
-        global _refreshing
         try:
-            refresh_feed_sync(_search_impl, _related_impl)
+            refresh_feed_sync(_search_impl, _related_impl, device_id=dev)
         except Exception as exc:
-            print(f"[YT Profile] Background feed refresh error: {exc}")
+            print(f"[YT Profile] Background feed refresh error ({dev}): {exc}")
         finally:
             with _lock:
-                _refreshing = False
+                _refreshing_devices.discard(dev)
 
-    threading.Thread(target=_run, daemon=True, name="YTProfile-Refresh").start()
+    threading.Thread(target=_run, daemon=True, name=f"YTProfile-Refresh-{dev}").start()
 
 
-def get_prepared_feed(limit: int = 18) -> Dict[str, Any]:
+def get_prepared_feed(limit: int = 18, device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
     """Return pre-warmed personalized feed immediately if available, else build once."""
-    cached = _read_feed_cache()
+    dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+    cached = _read_feed_cache(dev)
     if cached and cached.get("items"):
         age = time.time() - float(cached.get("updated_at") or 0)
         if age >= FEED_TTL_SEC:
-            trigger_async_feed_refresh(force=True)
+            trigger_async_feed_refresh(force=True, device_id=dev)
         # Re-annotate latest watched status cleanly from profile memory
-        watched_set = get_watched_id_set()
+        watched_set = get_watched_id_set(dev)
         items = []
         for it in cached["items"][:limit]:
             copy_it = dict(it)
@@ -615,7 +693,7 @@ def get_prepared_feed(limit: int = 18) -> Dict[str, Any]:
         return {**cached, "items": items}
 
     if _search_impl and _related_impl:
-        return refresh_feed_sync(_search_impl, _related_impl, limit=limit)
+        return refresh_feed_sync(_search_impl, _related_impl, limit=limit, device_id=dev)
     return {"mode": "default", "favorite_channels": [], "items": [], "updated_at": 0}
 
 
@@ -631,9 +709,10 @@ def start_feed_scheduler() -> None:
         time.sleep(15)
         while True:
             try:
-                prof = _load_profile_locked()
-                if prof.get("channels") or _load_search_history():
-                    trigger_async_feed_refresh(force=False)
+                for dev in known_device_ids(include_default=True):
+                    prof = _load_profile_locked(dev)
+                    if prof.get("channels") or _load_search_history(dev):
+                        trigger_async_feed_refresh(force=False, device_id=dev)
             except Exception:
                 pass
             time.sleep(900)

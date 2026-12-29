@@ -16,6 +16,11 @@ SERVER_PORT = int(os.environ.get("SERVER_PORT", 7833))
 SERVER_HOST = os.environ.get("SERVER_HOST", "0.0.0.0")
 
 
+def background_disabled() -> bool:
+    """True when running tests/offline scripts that must not start daemon threads."""
+    return os.environ.get("MEUTV_DISABLE_BACKGROUND", "").strip().lower() in ("1", "true", "yes")
+
+
 def ytdlp_cookies_path() -> Optional[str]:
     """Return the path to a yt-dlp cookies.txt (Netscape format) if one is configured/available.
 

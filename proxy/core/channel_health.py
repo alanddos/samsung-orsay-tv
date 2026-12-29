@@ -19,7 +19,9 @@ from core.sanitize import is_safe_remote_url, safe_urlopen
 CACHE_ROOT = Path(os.environ.get("CACHE_DIR", "/app/cache"))
 HEALTH_FILE = CACHE_ROOT / "channel_health.json"
 
-_RES_RE = re.compile(r"\b(2160p|1080p|1080i|720p|576p|576i|480p|404p|360p|240p|4k|fhd|hd|sd)\b", re.I)
+_RES_RE = re.compile(r"\b(2160p|4k|uhd|1080p|1080i|720p|576p|576i|480p|404p|360p|240p|fhd|hd|sd)\b", re.I)
+_CATEGORY_SPLIT_RE = re.compile(r"[;,/|]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
 
 _NET_CHECK = {"ts": 0.0, "ok": True}
 
@@ -57,7 +59,7 @@ CATEGORY_MAP = {
     "filmes": "Filmes",
     "cinema": "Filmes",
     "series": "Series",
-    "novelas": "Series",
+    "novelas": "Novelas",
     "news": "Noticias",
     "noticias": "Noticias",
     "kids": "Infantil",
@@ -121,26 +123,38 @@ def channel_id_for_url(url: str) -> str:
 
 
 def normalize_category(raw_group: str) -> str:
-    """Map raw M3U group-title values (EN/PT) to clean Portuguese categories."""
+    """Map raw M3U group-title values while preserving film/series subgenres."""
     if not raw_group:
         return "Outros"
-    parts = [p.strip().lower() for p in re.split(r"[;,/|]+", raw_group) if p.strip()]
-    for token in parts:
-        if token in CATEGORY_MAP:
-            return CATEGORY_MAP[token]
-    for token in parts:
-        for key, label in CATEGORY_MAP.items():
-            if key in token:
-                return label
-    # Preserve user custom playlist group names if readable, stripping emojis unsupported by TV font
-    first = raw_group.split(";")[0].strip()
-    clean = "".join(ch for ch in first if ord(ch) <= 0x024F).strip()
-    clean = re.sub(r"^canais\s*:\s*", "", clean, flags=re.I).strip()
-    return clean[:24] if clean else "Outros"
+    clean_raw = "".join(ch for ch in str(raw_group) if ord(ch) <= 0x024F)
+    clean_raw = _MULTI_SPACE_RE.sub(" ", clean_raw).strip(" -/|:*")
+    if not clean_raw:
+        return "Outros"
+    has_semicolon = ";" in str(raw_group)
+    parts = [p.strip().lower() for p in _CATEGORY_SPLIT_RE.split(clean_raw) if p.strip()]
+    if has_semicolon or len(parts) <= 1:
+        for token in parts:
+            if token in CATEGORY_MAP:
+                return CATEGORY_MAP[token]
+        if has_semicolon:
+            for token in parts:
+                for key, label in CATEGORY_MAP.items():
+                    if key in token:
+                        return label
+    # Preserve compound Portuguese/custom group titles (e.g. "FILMES / AÇÃO",
+    # "Filmes | ADULTOS") after stripping unsupported emojis and prefixes.
+    first = clean_raw.split(";")[0].strip()
+    clean = re.sub(r"^canais\s*:\s*", "", first, flags=re.I)
+    clean = _MULTI_SPACE_RE.sub(" ", clean).strip(" -/|:*")
+    if not clean:
+        return "Outros"
+    if len(clean) > 32:
+        clean = clean[:32].strip(" -/|:*")
+    return clean or "Outros"
 
 
-def parse_quality_from_name(name: str, probed_height: int = 0) -> Tuple[str, int]:
-    """Infer stream quality badge and numeric height from probed metadata or title."""
+def parse_quality_from_name(name: str, probed_height: int = 0, raw_group: str = "") -> Tuple[str, int]:
+    """Infer stream quality badge and numeric height from probed metadata, title, or group."""
     if probed_height >= 1000:
         return "1080p", probed_height
     if probed_height >= 680:
@@ -151,10 +165,12 @@ def parse_quality_from_name(name: str, probed_height: int = 0) -> Tuple[str, int
         return "SD", probed_height
 
     m = _RES_RE.search(name or "")
+    if not m and raw_group:
+        m = _RES_RE.search(raw_group)
     if not m:
         return "Auto", 0
     tag = m.group(1).lower()
-    if tag in ("2160p", "4k"):
+    if tag in ("2160p", "4k", "uhd"):
         return "4K", 2160
     if tag in ("1080p", "1080i", "fhd"):
         return "1080p", 1080
@@ -174,13 +190,27 @@ class LiveStreamTracker:
         self._streams: Dict[int, Dict[str, Any]] = {}
         self._latest_id: Optional[int] = None
         self._last_offline: Dict[str, Any] = {}
+        self._last_offline_by_cid: Dict[str, Dict[str, Any]] = {}
+        self._viewers: Dict[str, Dict[str, Any]] = {}
 
-    def begin_stream(self, title: str, kind: str, url: str = "") -> int:
+    def begin_stream(
+        self,
+        title: str,
+        kind: str,
+        url: str = "",
+        account_id: str = "",
+        account_name: str = "",
+        device_id: str = "",
+        client: str = "",
+        group: str = "",
+    ) -> int:
         now = time.time()
         with self._lock:
             self._counter += 1
             sid = self._counter
             cid = channel_id_for_url(url) if url else ""
+            if cid:
+                self._last_offline_by_cid.pop(cid, None)
             if self._last_offline.get("cid") == cid:
                 self._last_offline = {}
             self._streams[sid] = {
@@ -189,6 +219,11 @@ class LiveStreamTracker:
                 "title": title or kind.upper(),
                 "kind": kind,
                 "url": url,
+                "group": group or "",
+                "account_id": account_id or "",
+                "account_name": account_name or "",
+                "device_id": device_id or "",
+                "client": client or "",
                 "state": "connecting",
                 "start_ts": now,
                 "first_byte_ts": None,
@@ -201,6 +236,129 @@ class LiveStreamTracker:
             }
             self._latest_id = sid
             return sid
+
+    def touch_viewer(
+        self,
+        viewer_key: str,
+        *,
+        account_id: str = "",
+        account_name: str = "",
+        device_id: str = "",
+        client: str = "",
+        title: str = "",
+        kind: str = "iptv",
+        group: str = "",
+        url: str = "",
+        cid: str = "",
+        state: str = "playing",
+        pos_sec: int = 0,
+        dur_sec: int = 0,
+    ) -> None:
+        key = str(viewer_key or device_id or account_id or "").strip()[:96]
+        if not key or not title:
+            return
+        now = time.time()
+        with self._lock:
+            prev = self._viewers.get(key)
+            started_at = prev.get("started_at", now) if (isinstance(prev, dict) and prev.get("title") == title) else now
+            self._viewers[key] = {
+                "key": key,
+                "account_id": account_id or "",
+                "account_name": account_name or "",
+                "device_id": device_id or "",
+                "client": client or "",
+                "title": str(title)[:120],
+                "kind": kind or "iptv",
+                "group": str(group or "")[:60],
+                "cid": cid or (channel_id_for_url(url) if url else ""),
+                "state": state or "playing",
+                "pos_sec": int(max(0, pos_sec)),
+                "dur_sec": int(max(0, dur_sec)),
+                "started_at": started_at,
+                "last_seen": now,
+            }
+
+    def clear_viewer(self, device_id: str = "", account_id: str = "") -> None:
+        dev = str(device_id or "").strip()
+        acct = str(account_id or "").strip()
+        with self._lock:
+            for k in list(self._viewers.keys()):
+                v = self._viewers[k]
+                if (dev and v.get("device_id") == dev) or (dev and k == dev) or (acct and v.get("account_id") == acct and not dev):
+                    del self._viewers[k]
+
+    def get_active_viewers(self, ttl_sec: float = 75.0) -> List[Dict[str, Any]]:
+        now = time.time()
+        out: List[Dict[str, Any]] = []
+        seen_keys = set()
+        with self._lock:
+            for k in list(self._viewers.keys()):
+                if (now - float(self._viewers[k].get("last_seen") or 0)) > ttl_sec:
+                    del self._viewers[k]
+            # Shared relays are registered anonymously at the stream level while
+            # each real client also reports a viewer/heartbeat entry. Avoid showing
+            # the same playback twice (an anonymous "Dispositivo" row next to the
+            # account row) when a tracked viewer already covers that channel.
+            tracked_cids = set()
+            tracked_titles = set()
+            for vw in self._viewers.values():
+                v_cid = str(vw.get("cid") or "").strip()
+                if v_cid:
+                    tracked_cids.add(v_cid)
+                v_title = str(vw.get("title") or "").strip().casefold()
+                if v_title:
+                    tracked_titles.add(v_title)
+            for st in self._streams.values():
+                if (now - float(st.get("last_ts") or 0)) > 20.0:
+                    continue
+                acct = st.get("account_id") or ""
+                dev = st.get("device_id") or ""
+                st_cid = str(st.get("cid") or "").strip()
+                st_title = str(st.get("title") or "").strip().casefold()
+                key = dev or acct or f"stream:{st['id']}"
+                if acct or dev:
+                    seen_keys.add((acct, dev))
+                elif (st_cid and st_cid in tracked_cids) or (st_title and st_title in tracked_titles):
+                    continue
+                out.append({
+                    "key": key,
+                    "account_id": acct,
+                    "account_name": st.get("account_name") or "",
+                    "device_id": dev,
+                    "client": st.get("client") or "",
+                    "title": st.get("title") or "",
+                    "kind": st.get("kind") or "iptv",
+                    "group": st.get("group") or "",
+                    "cid": st.get("cid") or "",
+                    "state": st.get("state") or "streaming",
+                    "kbps": round(float(st.get("kbps") or 0.0), 1),
+                    "elapsed_s": int(max(0.0, now - float(st.get("start_ts") or now))),
+                    "last_seen": int(st.get("last_ts") or now),
+                    "live_stream": True,
+                })
+            for v in self._viewers.values():
+                pair = (v.get("account_id") or "", v.get("device_id") or "")
+                if pair in seen_keys and pair != ("", ""):
+                    continue
+                out.append({
+                    "key": v.get("key") or "",
+                    "account_id": v.get("account_id") or "",
+                    "account_name": v.get("account_name") or "",
+                    "device_id": v.get("device_id") or "",
+                    "client": v.get("client") or "",
+                    "title": v.get("title") or "",
+                    "kind": v.get("kind") or "vod",
+                    "group": v.get("group") or "",
+                    "cid": v.get("cid") or "",
+                    "state": v.get("state") or "playing",
+                    "pos_sec": int(v.get("pos_sec") or 0),
+                    "dur_sec": int(v.get("dur_sec") or 0),
+                    "elapsed_s": int(max(0.0, now - float(v.get("started_at") or now))),
+                    "last_seen": int(v.get("last_seen") or now),
+                    "live_stream": False,
+                })
+        out.sort(key=lambda item: int(item.get("last_seen") or 0), reverse=True)
+        return out
 
     def record_chunk(self, sid: int, nbytes: int) -> None:
         if nbytes <= 0:
@@ -256,27 +414,57 @@ class LiveStreamTracker:
         target_cid = (cid or (channel_id_for_url(url) if url else "")).strip()
         if not target_cid:
             return
-        with self._lock:
-            self._last_offline = {
-                "cid": target_cid,
-                "reason": (reason or "Canal sem sinal").strip()[:120],
-                "ts": time.time(),
-            }
-
-    def get_active_stats(self) -> Dict[str, Any]:
         now = time.time()
+        entry = {
+            "cid": target_cid,
+            "reason": (reason or "Canal sem sinal").strip()[:120],
+            "ts": now,
+        }
+        with self._lock:
+            self._last_offline = entry
+            self._last_offline_by_cid[target_cid] = entry
+            stale = [k for k, v in self._last_offline_by_cid.items() if (now - float(v.get("ts") or 0)) > 15.0]
+            for k in stale:
+                del self._last_offline_by_cid[k]
+
+    def get_active_stats(self, device_id: str = "") -> Dict[str, Any]:
+        now = time.time()
+        req_dev = str(device_id or "").strip()
         with self._lock:
             off_cid = ""
             off_reason = ""
-            if self._last_offline and (now - float(self._last_offline.get("ts") or 0)) <= 15.0:
-                off_cid = self._last_offline.get("cid") or ""
-                off_reason = self._last_offline.get("reason") or ""
+            stale = [k for k, v in self._last_offline_by_cid.items() if (now - float(v.get("ts") or 0)) > 8.0]
+            for k in stale:
+                del self._last_offline_by_cid[k]
+            if self._last_offline and (now - float(self._last_offline.get("ts") or 0)) <= 8.0:
+                latest_off_cid = self._last_offline.get("cid") or ""
+                if latest_off_cid in self._last_offline_by_cid:
+                    off_cid = latest_off_cid
+                    off_reason = self._last_offline.get("reason") or ""
 
-            st = self._streams.get(self._latest_id) if self._latest_id is not None else None
+            st = None
+            if req_dev:
+                best_sid = -1
+                for sid, cand in self._streams.items():
+                    if cand.get("device_id") == req_dev and sid > best_sid:
+                        best_sid = sid
+                        st = cand
+                if st is None:
+                    viewer = self._viewers.get(req_dev)
+                    vcid = (viewer.get("cid") or "") if isinstance(viewer, dict) else ""
+                    if vcid:
+                        best_sid = -1
+                        for sid, cand in self._streams.items():
+                            if cand.get("cid") == vcid and sid > best_sid:
+                                best_sid = sid
+                                st = cand
+            elif self._latest_id is not None:
+                st = self._streams.get(self._latest_id)
             if not st:
                 return {
                     "active": False,
                     "state": "idle",
+                    "cid": "",
                     "kbps": 0.0,
                     "mbps": 0.0,
                     "bytes_sent": 0,
@@ -302,8 +490,17 @@ class LiveStreamTracker:
             else:
                 # 384 KB preroll gives TV hardware decoder comfortable GOP+audio start
                 buf_pct = min(100, max(25, int((bytes_sent / 393216.0) * 100)))
+            st_cid = st.get("cid") or ""
+            st_off_entry = self._last_offline_by_cid.get(st_cid) if st_cid else None
+            if st_off_entry and (now - float(st_off_entry.get("ts") or 0)) <= 8.0:
+                stream_off_cid = st_off_entry.get("cid") or ""
+                stream_off_reason = st_off_entry.get("reason") or ""
+            else:
+                stream_off_cid = ""
+                stream_off_reason = ""
             return {
                 "active": True,
+                "cid": st_cid,
                 "title": st["title"],
                 "kind": st["kind"],
                 "state": state,
@@ -315,8 +512,8 @@ class LiveStreamTracker:
                 "stalls": st.get("stalls", 0),
                 "elapsed_s": round(elapsed, 1),
                 "buffer_pct": buf_pct,
-                "offline_cid": off_cid,
-                "offline_reason": off_reason,
+                "offline_cid": stream_off_cid,
+                "offline_reason": stream_off_reason,
             }
 
 
@@ -332,7 +529,8 @@ class ChannelHealthRegistry:
         self._last_save = 0.0
         self._dirty = False
         self._dirty_cids: set = set()
-        self.iptv_version: int = 1
+        self._last_auto_run: float = 0.0
+        self.iptv_version: int = max(2, int(time.time()))
         self.iptv_event: str = ""
         self.cleanup_state: Dict[str, Any] = {
             "running": False,
@@ -867,8 +1065,70 @@ class ChannelHealthRegistry:
             if queued:
                 self.start_background_cleanup(queued[0], queued[1])
 
+    def run_auto_maintenance_tick(
+        self, collect_channels_fn: Any, min_interval: int = 1800
+    ) -> Dict[str, Any]:
+        """Run one periodic idle host-recovery + channel-check maintenance pass."""
+        if self.cleanup_state["running"] or viewers_active():
+            return {"skipped": True}
+        out: Dict[str, Any] = {"host_scan": None, "channel_cleanup_started": False}
+        if self._catalog_ready():
+            from core import catalog_db  # local import avoids a circular import
+
+            last_host_at = catalog_db.latest_host_probe_at()
+            if (time.time() - last_host_at) >= min_interval:
+                prev_bad = set(catalog_db.get_dead_hosts())
+                hres = catalog_db.probe_all_hosts()
+                out["host_scan"] = hres
+                if not hres.get("aborted"):
+                    next_bad = set(hres.get("bad_host_list") or [])
+                    summary = (
+                        f"Servidores verificados ({hres.get('hosts_checked', 0)}): "
+                        f"{hres.get('hosts_ok', 0)} online, "
+                        f"{hres.get('hosts_bad', 0)} fora do ar."
+                    )
+                    with self._lock:
+                        self.cleanup_state["last_summary"] = summary
+                        if next_bad != prev_bad:
+                            self.iptv_version += 1
+                            self.iptv_event = summary
+                            self._event_cond.notify_all()
+        if (time.time() - self._last_auto_run) >= min_interval and not viewers_active():
+            stale: List[Dict[str, str]] = []
+            if self._catalog_ready():
+                from core import catalog_db  # local import
+
+                rows = catalog_db.select_for_check(
+                    limit=180,
+                    kinds=("live",),
+                    recheck_after=min_interval,
+                )
+                stale = [
+                    {
+                        "id": row["id"],
+                        "url": row.get("url") or "",
+                        "name": row.get("name") or "",
+                    }
+                    for row in rows
+                ]
+            else:
+                all_channels, _ = collect_channels_fn()
+                now = int(time.time())
+                with self._lock:
+                    for ch in all_channels:
+                        rec = self._records.get(ch.get("id") or "")
+                        if not rec or (now - int(rec.get("updated_at") or 0)) > min_interval:
+                            stale.append(ch)
+                stale = stale[:120]
+            if stale:
+                out["channel_cleanup_started"] = self.start_background_cleanup(
+                    stale, probe_resolution=False
+                )
+                self._last_auto_run = time.time()
+        return out
+
     def start_auto_scheduler(self, collect_channels_fn: Any) -> None:
-        """Start periodic automatic background cleanup & quality verification."""
+        """Start periodic automatic background host + channel verification."""
         if os.environ.get("AUTO_CLEANUP_ENABLED", "1") == "0":
             return
         with self._lock:
@@ -879,46 +1139,9 @@ class ChannelHealthRegistry:
         def _loop() -> None:
             # Delay initial run briefly so server boot & TV requests stay snappy
             time.sleep(20)
-            last_run = 0.0
             while True:
                 try:
-                    if (
-                        not self.cleanup_state["running"]
-                        and (time.time() - last_run) >= 1800
-                        and not viewers_active()
-                    ):
-                        stale: List[Dict[str, str]] = []
-                        if self._catalog_ready():
-                            # The DB is the cursor: always continue from the
-                            # least-recently checked live channels. A small batch
-                            # keeps the proxy responsive on a phone.
-                            from core import catalog_db  # local import
-
-                            rows = catalog_db.select_for_check(
-                                limit=180,
-                                kinds=("live",),
-                                recheck_after=1800,
-                            )
-                            stale = [
-                                {
-                                    "id": row["id"],
-                                    "url": row.get("url") or "",
-                                    "name": row.get("name") or "",
-                                }
-                                for row in rows
-                            ]
-                        else:
-                            all_channels, _ = collect_channels_fn()
-                            now = int(time.time())
-                            with self._lock:
-                                for ch in all_channels:
-                                    rec = self._records.get(ch.get("id") or "")
-                                    if not rec or (now - int(rec.get("updated_at") or 0)) > 1800:
-                                        stale.append(ch)
-                            stale = stale[:120]
-                        if stale:
-                            self.start_background_cleanup(stale, probe_resolution=False)
-                            last_run = time.time()
+                    self.run_auto_maintenance_tick(collect_channels_fn)
                 except Exception:
                     pass
                 time.sleep(30)

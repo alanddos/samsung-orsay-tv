@@ -27,6 +27,8 @@
             <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" fill="currentColor"/></symbol>
             <symbol id="i-prev" viewBox="0 0 24 24"><path d="M18 5v14L8 12zM6 5v14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></symbol>
             <symbol id="i-next" viewBox="0 0 24 24"><path d="M6 5v14l10-7zM18 5v14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></symbol>
+            <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+            <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/><path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
             <symbol id="i-chev-left" viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
             <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="M9 4l8 8-8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
             <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4M6 10l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -157,6 +159,8 @@
                 </div>
             </section>
 
+            <div class="mc-iptv-bar" id="iptvMetaBar" style="display:none;"></div>
+
             <section class="mc-app-rows" id="appRowsSec" style="display:none;">
                 <div class="mc-app-scroll" id="appScroll">
                     <div class="mc-app-rows-inner" id="appRows"></div>
@@ -191,7 +195,7 @@
                 <h1 class="mc-title">Configurações</h1>
                 <div class="mc-server-line"><i id="cfgDot"></i><span id="cfgServerLine">Servidor MeuTV • Offline</span></div>
                 <div class="mc-cfg-tabs" id="settingsTabs"></div>
-                <div class="mc-remote-card">
+                <div class="mc-remote-card" id="settingsRemoteCard">
                     <div class="mc-remote-head"><span>Controle pelo celular</span><svg class="ic"><use xlink:href="#i-phone"></use></svg></div>
                     <div class="mc-remote-url" id="settingsRemoteUrl">http://.../remote</div>
                 </div>
@@ -216,15 +220,16 @@
         </div>
 
         <div class="mc-search-body">
-            <div class="mc-search-bar" id="searchBar" onclick="UI.openKeyboardForSearch();">
+            <div class="mc-search-bar" id="searchBar" onclick="UI.focusSearchBar();">
                 <svg class="ic mc-search-bar-ico"><use xlink:href="#i-search"></use></svg>
                 <span id="searchQuery" class="mc-search-query">Buscar em IPTV, YouTube e Arquivos</span>
                 <span id="searchCount" class="mc-search-count">0 resultados</span>
-                <span id="searchMicBtn" class="mc-search-mic" onclick="UI.openKeyboardForSearch();"><svg class="ic"><use xlink:href="#i-mic"></use></svg></span>
-                <span id="searchClearBtn" class="mc-search-clear" onclick="UI.clearSearch();">Limpar</span>
+                <span id="searchMicBtn" class="mc-search-mic" onclick="if(event&&event.stopPropagation)event.stopPropagation(); UI.openKeyboardForSearch();"><svg class="ic"><use xlink:href="#i-mic"></use></svg></span>
+                <span id="searchClearBtn" class="mc-search-clear" onclick="if(event&&event.stopPropagation)event.stopPropagation(); UI.clearSearch();">Limpar</span>
             </div>
 
             <div class="mc-pills" id="searchFilters"></div>
+            <div class="mc-pills mc-search-metapills" id="searchMetaFilters"></div>
 
             <div class="mc-search-cols">
                 <aside class="mc-search-left">
@@ -260,6 +265,10 @@
             <div id="loadOfflineActions" class="load-offline-actions" style="display:none;">
                 <span id="btnOfflineOk" class="offline-ok-btn" onclick="Main.markCurrentChannelBad();">[ OK ] Marcar OFF e tirar da lista</span>
                 <span class="offline-sec-btn" onclick="Main.stopPlayback(true);">VOLTAR: Sair</span>
+            </div>
+            <div id="loadVodActions" class="load-offline-actions" style="display:none;">
+                <span id="btnVodRetry" class="vod-retry-btn" onclick="Main.retryLoadPanelError();">[ OK ] Tentar novamente</span>
+                <span class="vod-sec-btn" onclick="Main.stopPlayback(true);">VOLTAR: Sair</span>
             </div>
         </div>
 
@@ -314,17 +323,24 @@
                 </div>
                 <div class="mc-po-progressrow">
                     <span class="mc-po-ptime" id="osdTime">0:00 / --:--</span>
-                    <div class="mc-po-progress"><div id="osdProgress" class="progress-fill"></div></div>
+                    <div class="mc-po-progress" id="osdProgressBar">
+                        <div class="mc-po-progress-track"><div id="osdBuffer" class="progress-buffer"></div><div id="osdProgress" class="progress-fill"></div></div>
+                        <div id="osdProgressTip" class="mc-po-ptip" style="display:none;">0:00</div>
+                    </div>
                     <span class="mc-po-live" id="osdLiveRight">AO VIVO</span>
                 </div>
                 <div class="mc-po-controls">
                     <div class="mc-po-cleft">
-                        <span class="mc-po-ctl" id="osdChPrevBtn" onclick="Main.zapRelative(-1);"><svg class="ic"><use xlink:href="#i-prev"></use></svg><span>CH-</span></span>
+                        <span class="mc-po-ctl" id="osdChPrevBtn" onclick="Main.zapRelative(-1);"><svg class="ic"><use xlink:href="#i-prev"></use></svg><span id="osdChPrevLabel">CH-</span></span>
                         <span class="mc-po-ctl mc-po-play" id="osdPauseBtn" onclick="Main.togglePlayPause();"><svg class="ic"><use xlink:href="#i-pause"></use></svg><span id="osdPlayLabel">Pausar</span></span>
-                        <span class="mc-po-ctl chplus" id="osdChNextBtn" onclick="Main.zapRelative(1);"><span>CH+</span><svg class="ic"><use xlink:href="#i-next"></use></svg></span>
+                        <span class="mc-po-ctl chplus" id="osdChNextBtn" onclick="Main.zapRelative(1);"><span id="osdChNextLabel">CH+</span><svg class="ic"><use xlink:href="#i-next"></use></svg></span>
                         <span class="mc-po-icon" id="osdStopBtn" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-stop"></use></svg></span>
                     </div>
                     <div class="mc-po-cright">
+                        <span class="mc-po-vol" id="osdVolBox">
+                            <span class="mc-po-icon" id="osdMuteBtn" title="Mudo" onclick="Main.toggleMute();"><svg class="ic"><use id="osdMuteIcon" xlink:href="#i-volume"></use></svg></span>
+                            <input type="range" id="osdVolumeSlider" class="mc-po-volslider" min="0" max="100" step="1" value="100" title="Volume" onkeydown="event.stopPropagation();" oninput="Main.onVolumeSliderInput(this.value);" onchange="Main.onVolumeSliderChange(this.value);" onmousedown="Main.onVolumeSliderDown();" onmouseup="Main.onVolumeSliderUp();" ontouchstart="Main.onVolumeSliderDown();" ontouchend="Main.onVolumeSliderUp();" />
+                        </span>
                         <span class="mc-po-ctl" id="osdEpgBtn" onclick="Main.openEpgGuide();"><svg class="ic"><use xlink:href="#i-guide"></use></svg><span>Guia EPG</span></span>
                         <span class="mc-po-icon" id="osdFavBtn" onclick="Main.toggleChannelFavorite();"><svg class="ic"><use xlink:href="#i-star"></use></svg></span>
                     </div>
@@ -349,6 +365,52 @@
             <div id="kbGrid" class="tv-kb-grid"></div>
             <div class="tv-kb-foot">AMARELO: Apagar | VERDE / PLAY: Buscar | VERMELHO: Limpar</div>
         </div>
+    </div>
+
+    <!-- ================= CÓDIGO DE ACESSO ================= -->
+    <div id="accessView" class="mc-view mc-access" style="display:none;">
+        <div class="mc-settings-glow"></div>
+        <div class="mc-topbar">
+            <div class="mc-top-left">
+                <span class="mc-badge-live">MEUTV</span>
+                <span class="mc-access-server" id="accessServerLabel">Conectando...</span>
+            </div>
+            <div class="mc-top-right">
+                <span class="mc-clock" id="accessClock">--:--</span>
+            </div>
+        </div>
+
+        <div class="mc-access-body">
+            <div class="mc-access-left">
+                <h1 class="mc-title">Digite seu Código de Acesso</h1>
+                <p class="mc-access-sub">Entre com o código da sua conta para liberar a TV e sincronizar seus favoritos e onde parou.</p>
+
+                <div id="accessCodeBox" class="mc-access-codebox" onclick="UI.focusAccessInput();">
+                    <span id="accessCodeText" class="mc-access-codetext placeholder">ABCD-EFGH</span>
+                </div>
+
+                <div id="accessError" class="mc-access-error" style="display:none;"></div>
+
+                <div class="mc-access-btns">
+                    <span id="accessSubmitBtn" class="mc-btn-primary" onclick="UI.submitAccessCode();">
+                        <svg class="ic"><use xlink:href="#i-check"></use></svg><span>Entrar</span>
+                    </span>
+                    <span id="accessClearBtn" class="mc-tb-btn mc-tb-ghost" onclick="UI.clearAccessCode();">Limpar</span>
+                    <span id="accessRetryBtn" class="mc-tb-btn mc-tb-ghost" onclick="UI.retryAccessProxy();">Reconectar</span>
+                </div>
+
+                <div class="mc-access-hint">
+                    Use as <b>setas + OK</b> no teclado ao lado, os <b>números do controle</b> ou digite no <b>teclado físico</b>.
+                </div>
+            </div>
+
+            <div class="mc-access-right">
+                <div class="mc-access-kbtitle">TECLADO DE ACESSO</div>
+                <div id="accessKeyboard" class="mc-access-kb"></div>
+            </div>
+        </div>
+
+        <input id="accessInput" type="text" class="mc-search-hidden-input" maxlength="64" autocomplete="off" />
     </div>
 
     <div id="volToast" class="vol-toast" style="display:none;">Volume: 15</div>

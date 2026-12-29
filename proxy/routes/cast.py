@@ -19,11 +19,30 @@ import os
 import subprocess
 from flask import Blueprint, Response, jsonify, request
 
-from core.cast_manager import cast_manager
+from core.cast_manager import get_cast_manager, list_cast_managers
+from core.device_scope import DEFAULT_DEVICE_ID, device_from_request, resolve_device_id
 from core.channel_health import health_registry, stream_tracker
+from core import remote_control
 from core.process import get_ffmpeg_binary, kill_process
 
 cast_bp = Blueprint('cast', __name__)
+
+
+def _cast_manager_for_request(req, stream_fallback: bool = False):
+    """Resolve the per-device cast manager from header/query/JSON physical device id."""
+    dev_id = resolve_device_id(req)
+    mgr = get_cast_manager(dev_id)
+    if stream_fallback and dev_id == DEFAULT_DEVICE_ID and mgr.status == 'idle':
+        # Backward compatibility for cached clients whose <video src="/cast_stream.ts">
+        # does not append ?device= yet: when exactly one other device is casting,
+        # serve that stream. New clients always send the device id explicitly.
+        active = [
+            m for key, m in list_cast_managers().items()
+            if key != DEFAULT_DEVICE_ID and m.status != 'idle'
+        ]
+        if len(active) == 1:
+            return active[0]
+    return mgr
 
 
 @cast_bp.route('/cast', methods=['POST'])
@@ -57,27 +76,34 @@ def cast():
     play_now = payload.get('play_now', mode != 'queue')
     replace_queue = bool(payload.get('replace_queue', False))
 
-    item = cast_manager.add_to_queue(
+    dev_id = resolve_device_id(request)
+    profile_id = device_from_request(request)
+    mgr = get_cast_manager(dev_id)
+    item = mgr.add_to_queue(
         url,
         play_now=bool(play_now),
         title=title,
         media_type=media_type,
         replace_queue=replace_queue,
+        device_id=dev_id,
+        profile_id=profile_id,
     )
     msg = "Extraction started" if play_now else "Added to queue"
     return jsonify({
         "message": msg,
         "type": media_type,
+        "device_id": dev_id,
         "item": item.to_dict(),
-        "queue_index": cast_manager.queue_index,
-        "queue_count": len(cast_manager.queue),
+        "queue_index": mgr.queue_index,
+        "queue_count": len(mgr.queue),
     }), 202
 
 
 @cast_bp.route('/queue', methods=['GET'])
 def get_queue():
-    """Return the entire playlist queue with items and current index."""
-    return jsonify(cast_manager.get_queue_info()), 200
+    """Return the entire playlist queue with items and current index for this device."""
+    mgr = _cast_manager_for_request(request)
+    return jsonify(mgr.get_queue_info()), 200
 
 
 @cast_bp.route('/queue', methods=['POST'])
@@ -99,35 +125,43 @@ def add_queue():
     title = payload.get('title')
     play_now = bool(payload.get('play_now', False))
 
-    item = cast_manager.add_to_queue(
+    dev_id = resolve_device_id(request)
+    profile_id = device_from_request(request)
+    mgr = get_cast_manager(dev_id)
+    item = mgr.add_to_queue(
         url,
         play_now=play_now,
         title=title,
-        media_type=media_type
+        media_type=media_type,
+        device_id=dev_id,
+        profile_id=profile_id,
     )
     return jsonify({
         "message": "Added to queue",
         "type": media_type,
+        "device_id": dev_id,
         "item": item.to_dict(),
-        "queue_count": len(cast_manager.queue),
+        "queue_count": len(mgr.queue),
     }), 201
 
 
 @cast_bp.route('/queue/clear', methods=['POST', 'GET'])
 @cast_bp.route('/queue', methods=['DELETE'])
 def clear_queue():
-    """Clear all items from the playlist queue and stop playback."""
-    cast_manager.clear_queue()
-    return jsonify({"message": "Queue cleared", "status": "idle"}), 200
+    """Clear all items from the playlist queue and stop playback for this device."""
+    mgr = _cast_manager_for_request(request)
+    mgr.clear_queue()
+    return jsonify({"message": "Queue cleared", "status": "idle", "device_id": mgr.device_id}), 200
 
 
 @cast_bp.route('/queue/<int:item_id>', methods=['DELETE', 'POST'])
 def remove_queue_item(item_id: int):
-    """Remove a specific item from the playlist queue by ID."""
-    removed = cast_manager.remove_queue_item(item_id)
+    """Remove a specific item from the playlist queue by ID for this device."""
+    mgr = _cast_manager_for_request(request)
+    removed = mgr.remove_queue_item(item_id)
     if not removed:
         return jsonify({"error": f"Item #{item_id} not found in queue"}), 404
-    return jsonify({"message": f"Item #{item_id} removed from queue", "queue_count": len(cast_manager.queue)}), 200
+    return jsonify({"message": f"Item #{item_id} removed from queue", "queue_count": len(mgr.queue)}), 200
 
 
 @cast_bp.route('/queue/play', methods=['POST'])
@@ -138,72 +172,84 @@ def play_queue_index():
         idx = int(payload.get('index', -1))
     except (TypeError, ValueError):
         return jsonify({"error": "Invalid 'index'"}), 400
-    ok, item = cast_manager.play_index(idx)
+    mgr = _cast_manager_for_request(request)
+    ok, item = mgr.play_index(idx)
     if not ok or not item:
         return jsonify({"error": "Queue index out of range"}), 404
     return jsonify({
         "message": f"Playing queue index {idx}",
-        "status": cast_manager.status,
+        "status": mgr.status,
+        "device_id": mgr.device_id,
         "item": item.to_dict(),
-        "queue_index": cast_manager.queue_index,
+        "queue_index": mgr.queue_index,
     }), 200
 
 
 @cast_bp.route('/next', methods=['POST', 'GET'])
 def next_item():
     """Advance to the next track in the playlist queue."""
-    has_next, next_item = cast_manager.next_track()
+    mgr = _cast_manager_for_request(request)
+    has_next, next_item = mgr.next_track()
     if has_next and next_item:
         return jsonify({
             "message": "Switched to next track",
-            "status": cast_manager.status,
+            "status": mgr.status,
+            "device_id": mgr.device_id,
             "item": next_item.to_dict(),
-            "queue_index": cast_manager.queue_index,
+            "queue_index": mgr.queue_index,
         }), 200
     return jsonify({
         "message": "End of queue reached",
         "status": "idle",
-        "queue_index": cast_manager.queue_index,
+        "device_id": mgr.device_id,
+        "queue_index": mgr.queue_index,
     }), 200
 
 
 @cast_bp.route('/previous', methods=['POST', 'GET'])
 def previous_item():
     """Go back to the previous track or restart current track."""
-    has_prev, prev_item = cast_manager.previous_track()
+    mgr = _cast_manager_for_request(request)
+    has_prev, prev_item = mgr.previous_track()
     if has_prev and prev_item:
         return jsonify({
             "message": "Switched to previous track",
-            "status": cast_manager.status,
+            "status": mgr.status,
+            "device_id": mgr.device_id,
             "item": prev_item.to_dict(),
-            "queue_index": cast_manager.queue_index,
+            "queue_index": mgr.queue_index,
         }), 200
     return jsonify({
         "message": "Already at the start of queue",
-        "status": cast_manager.status,
-        "queue_index": cast_manager.queue_index,
+        "status": mgr.status,
+        "device_id": mgr.device_id,
+        "queue_index": mgr.queue_index,
     }), 200
 
 
 @cast_bp.route('/play', methods=['POST', 'GET'])
 def play():
     """Resume playback."""
-    cast_manager.play()
+    mgr = _cast_manager_for_request(request)
+    mgr.play()
     return jsonify({
         "message": "Playback set to play",
         "playback_state": "playing",
-        "status": cast_manager.status,
+        "status": mgr.status,
+        "device_id": mgr.device_id,
     }), 200
 
 
 @cast_bp.route('/pause', methods=['POST', 'GET'])
 def pause():
     """Pause playback."""
-    cast_manager.pause()
+    mgr = _cast_manager_for_request(request)
+    mgr.pause()
     return jsonify({
         "message": "Playback paused",
         "playback_state": "paused",
-        "status": cast_manager.status,
+        "status": mgr.status,
+        "device_id": mgr.device_id,
     }), 200
 
 
@@ -211,32 +257,44 @@ def pause():
 @cast_bp.route('/toggle', methods=['POST', 'GET'])
 def toggle_playpause():
     """Toggle between play and pause."""
-    new_state = cast_manager.toggle_play_pause()
+    mgr = _cast_manager_for_request(request)
+    new_state = mgr.toggle_play_pause()
     return jsonify({
         "message": f"Playback toggled to {new_state}",
         "playback_state": new_state,
-        "status": cast_manager.status,
+        "status": mgr.status,
+        "device_id": mgr.device_id,
     }), 200
 
 
 @cast_bp.route('/status', methods=['GET'])
 def status():
-    """Return the current casting state, live stream throughput, and IPTV update version."""
-    state = cast_manager.get_status()
-    state["stream_stats"] = stream_tracker.get_active_stats()
+    """Return the current casting state, live stream throughput, IPTV updates, and pending remote commands."""
+    dev_id = resolve_device_id(request)
+    mgr = get_cast_manager(dev_id)
+    state = mgr.get_status()
+    state["stream_stats"] = stream_tracker.get_active_stats(device_id=dev_id)
     state.update(health_registry.get_event_info())
     try:
         from routes.stream import active_viewer_count
         state["real_viewers"] = active_viewer_count()
     except Exception:
         state["real_viewers"] = 0
+    try:
+        ack_seq = int(request.args.get("cmd_ack") or 0)
+    except (TypeError, ValueError):
+        ack_seq = 0
+    cmds, latest_seq = remote_control.poll_commands(dev_id, ack_seq=ack_seq)
+    state["remote_commands"] = cmds
+    state["remote_cmd_seq"] = latest_seq
     return jsonify(state), 200
 
 
 @cast_bp.route('/stop', methods=['GET', 'POST'])
 def stop():
     """Stop current streaming playback without clearing the queue."""
-    cast_manager.stop_cast()
+    mgr = _cast_manager_for_request(request)
+    mgr.stop_cast()
     try:
         from routes.stream import stop_all_relays, stop_idle_relays
         payload = request.get_json(silent=True) or {}
@@ -246,7 +304,7 @@ def stop():
             stop_idle_relays()
     except Exception:
         pass
-    return jsonify({"message": "Cast stopped", "status": "idle"}), 200
+    return jsonify({"message": "Cast stopped", "status": "idle", "device_id": mgr.device_id}), 200
 
 
 @cast_bp.route('/cast_stream.ts', methods=['GET'])
@@ -255,20 +313,21 @@ def cast_stream():
     """Remux extracted stream(s) into MPEG-TS (TV) or fragmented MP4 (Web preview), with optional ?start= seek."""
     import time
 
-    curr = cast_manager.current_item()
-    if not curr or cast_manager.status == 'idle':
+    mgr = _cast_manager_for_request(request, stream_fallback=True)
+    curr = mgr.current_item()
+    if not curr or mgr.status == 'idle':
         return "Cast stopped", 409
 
     for _ in range(50):
-        if cast_manager.status == 'extracting' or (curr and curr.status == 'extracting'):
+        if mgr.status == 'extracting' or (curr and curr.status == 'extracting'):
             time.sleep(0.2)
         else:
             break
 
-    if cast_manager.status == 'idle':
+    if mgr.status == 'idle':
         return "Cast stopped", 409
 
-    inputs = cast_manager.get_stream_inputs()
+    inputs = mgr.get_stream_inputs()
     if not inputs:
         if curr and curr.error:
             return f"Extraction failed: {curr.error}", 500
@@ -282,7 +341,7 @@ def cast_stream():
     except (TypeError, ValueError):
         start_sec = 0.0
 
-    media_type = cast_manager.get_media_type()
+    media_type = mgr.get_media_type()
     has_video = getattr(curr, 'has_video', True)
     video_codec = str(getattr(curr, 'video_codec', '') or '').lower()
     is_h264 = (not video_codec) or ('avc1' in video_codec) or ('h264' in video_codec)
@@ -381,7 +440,7 @@ def cast_stream():
         popen_kwargs['start_new_session'] = True
 
     proc = subprocess.Popen(ffmpeg_cmd, **popen_kwargs)
-    if not cast_manager.set_active_process(proc):
+    if not mgr.set_active_process(proc):
         kill_process(proc)
         return "Cast stopped", 409
     sid = stream_tracker.begin_stream(
@@ -396,7 +455,7 @@ def cast_stream():
         if cleaned_up[0]:
             return
         cleaned_up[0] = True
-        cast_manager.stop_active_stream(proc)
+        mgr.stop_active_stream(proc)
         stream_tracker.end_stream(sid)
 
     def generate():

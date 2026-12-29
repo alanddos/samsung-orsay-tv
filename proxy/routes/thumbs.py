@@ -52,11 +52,28 @@ def _build_channel_map(limit: int) -> Dict[str, Dict[str, str]]:
     Uses the profile only (fast, no playlist re-collection) so it can run inside
     the worker process without competing with the health scheduler.
     """
+    from core.device_scope import known_device_ids
     from core.iptv_profile import get_favorites_summary
 
     result: Dict[str, Dict[str, str]] = {}
     _log("build map: fetching favorites")
-    favs = get_favorites_summary(limit=limit)
+    favs = []
+    seen = set()
+    for dev in known_device_ids(include_default=True):
+        try:
+            dev_favs = get_favorites_summary(limit=limit, device_id=dev)
+        except Exception:
+            continue
+        for f in dev_favs:
+            cid = (f.get("cid") or "").strip()
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            favs.append(f)
+            if len(favs) >= limit:
+                break
+        if len(favs) >= limit:
+            break
     _log(f"build map: got {len(favs)} favorites")
     for f in favs:
         cid = (f.get("cid") or "").strip()

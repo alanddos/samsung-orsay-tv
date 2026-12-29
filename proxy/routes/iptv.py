@@ -7,20 +7,24 @@ import re
 import ssl
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from flask import Blueprint, Response, jsonify, request
 
+from core.config import background_disabled
 from core.channel_health import (
     channel_id_for_url,
     health_registry,
     normalize_category,
     parse_quality_from_name,
+    stream_tracker,
     viewers_active,
 )
 from core import catalog_db
+from core.device_scope import device_from_request, resolve_device_id
 from core.sanitize import clean_public_url, clean_text
 from core.epg import (
     ensure_epg_loaded,
@@ -34,13 +38,19 @@ from core.iptv_profile import (
     add_favorite_channel,
     backfill_favorite_urls,
     clear_favorites,
+    clear_resumes,
+    delete_resume,
     fmt_watch_time,
     get_category_scores,
     get_favorites_summary,
+    get_hidden_cids,
+    get_resumes,
     get_watch_map,
+    hide_channel,
     is_favorite_channel,
     record_category_access,
     remove_favorite_channel,
+    save_resume,
     update_channel_meta,
 )
 from core.playlist_sync import (
@@ -147,12 +157,19 @@ def _parse_m3u(text: str, source_name: str, max_items: int = 6000, priority: int
             cname = pending_name or "Canal"
             rec = health_registry.get_record(stream_url)
             probed_h = int(rec.get("height") or 0)
-            qual_label, height = parse_quality_from_name(cname, probed_h)
+            qual_label, height = parse_quality_from_name(cname, probed_h, raw_group=pending_group)
             category = normalize_category(pending_group)
             health_status = rec.get("status") or "unknown"
+            meta = catalog_db.extract_entry_metadata(cname, pending_group, stream_url)
             channels.append({
                 "id": channel_id_for_url(stream_url),
                 "name": cname,
+                "kind": meta["kind"],
+                "mediaType": meta["mediaType"],
+                "audio": meta["audio"],
+                "codec": meta["codec"],
+                "year": meta["year"],
+                "genre": meta["genre"],
                 "group": category,
                 "rawGroup": pending_group or "Geral",
                 "quality": qual_label,
@@ -363,20 +380,217 @@ def _attach_epg_fields(ch: Dict[str, Any]) -> None:
     ch["epgProgress"] = int(now_epg.get("progress_pct") or 0) if now_epg else 0
 
 
+def _is_family_request() -> bool:
+    try:
+        from flask import g, has_request_context
+        return bool(has_request_context() and getattr(g, "access_role", "") == "family")
+    except Exception:
+        return False
+
+
+_VOD_CAT_WORDS = (
+    "filme", "filmes", "série", "serie", "séries", "series", "vod", "on demand",
+    "netflix", "amazon", "disney", "premiere", "crunchy", "paramount", "apple",
+    "globoplay", "hbo", "max", "star plus", "turcas", "coreanas", "indianas",
+    "novelas", "novela", "coletanea", "coletânea", "coletaneas", "coletâneas",
+    "colecao", "coleção", "lancamento", "lançamento", "lancamentos", "lançamentos",
+    "especial", "dorama", "malhacao", "malhação", "desenho", "saga",
+)
+_FOREIGN_CAT_WORDS = (
+    "usa ", "mexico", "méxico", "colombia", "colômbia", "argentina", "latinos",
+    "equador", "chile", "peru", "italia", "itália", "portugal",
+    "estados unidos", "canada", "canadá",
+)
+_TOPIC_SYNONYMS = {
+    "adulto": "adultos",
+    "adultos": "adultos",
+    "infantis": "infantil",
+    "infantil": "infantil",
+    "documentario": "documentarios",
+    "documentarios": "documentarios",
+    "radio": "radios",
+    "radios": "radios",
+    "radios fm": "radios",
+    "esporte": "esportes",
+    "esportes": "esportes",
+    "noticia": "noticias",
+    "noticias": "noticias",
+    "disney plus": "disney",
+    "discovery plus": "discovery",
+    "apple tv plus": "apple",
+    "apple plus": "apple",
+    "star plus": "star",
+    "paramount plus": "paramount",
+}
+
+
+def _category_topic_key(name: str) -> Tuple[str, str]:
+    """Normalize a category name into (scope, topic) so renamed lists match watch history."""
+    norm = unicodedata.normalize("NFKD", str(name or ""))
+    plain = "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+    words = [w for w in re.sub(r"[^a-z0-9]+", " ", plain).split() if w]
+    if not words:
+        return ("live", "")
+    scope = "live"
+    if words[0] in ("series", "serie", "novela", "novelas"):
+        scope = "series"
+        words = words[1:]
+    elif words[0] in ("filmes", "filme", "coletanea", "coletaneas", "lancamento", "lancamentos"):
+        scope = "filmes"
+        words = words[1:]
+    else:
+        while words and words[0] in ("z", "canais", "canal"):
+            words = words[1:]
+    while words and words[-1] in ("24h", "fm") and len(words) > 1:
+        words = words[:-1]
+    topic = " ".join(words).strip()
+    if topic.endswith(" plus") and len(topic) > 5:
+        topic = topic[:-5].strip()
+    topic = _TOPIC_SYNONYMS.get(topic, topic)
+    return (scope, topic)
+
+
+def _build_ranked_categories(
+    cat_counts: Dict[str, int],
+    cat_watch: Dict[str, int],
+    cat_scores: Dict[str, float],
+    fav_count: int = 0,
+    category_meta: Optional[Dict[str, Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Sort categories by inherited watch usage first, then live BR -> foreign -> VOD -> radios."""
+    cmeta = category_meta or {}
+    topic_watch: Dict[Tuple[str, str], int] = {}
+    for gname, wsec in cat_watch.items():
+        tk = _category_topic_key(gname)
+        if tk[1]:
+            topic_watch[tk] = max(topic_watch.get(tk, 0), int(wsec or 0))
+    topic_scores: Dict[Tuple[str, str], float] = {}
+    for gname, sc in cat_scores.items():
+        tk = _category_topic_key(gname)
+        if tk[1]:
+            topic_scores[tk] = max(topic_scores.get(tk, 0.0), float(sc or 0.0))
+
+    active_topics = {
+        _category_topic_key(str(k))
+        for k, v in cat_counts.items()
+        if int(v or 0) > 0 and _category_topic_key(str(k))[1]
+    }
+    filtered = [
+        (str(k), int(v or 0))
+        for k, v in cat_counts.items()
+        if int(v or 0) > 0 or _category_topic_key(str(k)) not in active_topics
+    ]
+
+    def _infer_media_type(cname: str) -> str:
+        info = cmeta.get(cname) or {}
+        mt = str(info.get("mediaType") or "").strip().lower()
+        if mt in ("live", "movie", "series", "radio"):
+            return mt
+        low = cname.strip().lower()
+        if "radios" in low or "rádios" in low:
+            return "radio"
+        if low.startswith(("série", "serie", "novela", "dorama")):
+            return "series"
+        if low.startswith(("filme", "colet", "lanç", "lanc", "especial")):
+            return "movie"
+        return "live"
+
+    def _sort_key(kv: Tuple[str, int]) -> Tuple[int, int, float, int, int, str]:
+        cname, ccount = kv
+        low = cname.strip().lower()
+        tk = _category_topic_key(cname)
+        exact_u = float(cat_watch.get(low, 0)) + float(cat_scores.get(low, 0.0))
+        topic_u = float(topic_watch.get(tk, 0)) + float(topic_scores.get(tk, 0.0))
+        usage = max(exact_u, topic_u)
+        mt = _infer_media_type(cname)
+        is_channel_group = low.startswith("canais")
+        is_vod = (
+            mt in ("movie", "series")
+            or low.startswith(("filme", "série", "serie", "colet", "lanç", "lanc", "especial", "malha", "on demand"))
+            or ((not is_channel_group) and mt != "live" and any(w in low for w in _VOD_CAT_WORDS))
+        )
+        is_premiere = (not is_channel_group) and ("premiere" in low)
+        is_foreign = any(w in f" {low} " for w in _FOREIGN_CAT_WORDS)
+        has_usage = 1 if usage > 0 else 0
+        if mt == "radio" or "radios" in low or "rádios" in low:
+            tier = 3
+        elif is_vod:
+            tier = 2
+        elif is_foreign or is_premiere or low in ("filmes", "series", "séries"):
+            tier = 1
+        else:
+            tier = 0
+        has_items = 1 if ccount > 0 else 0
+        eff_usage = usage + (0.5 if ("premiere" in low and usage > 0) else 0.0)
+        return (-has_items, -has_usage, -eff_usage, tier, -ccount, low)
+
+    out: List[Dict[str, Any]] = []
+    if fav_count > 0:
+        out.append({"name": "Favoritos", "count": fav_count, "mediaType": "all", "genre": "Favoritos"})
+    for k, v in sorted(filtered, key=_sort_key):
+        info = cmeta.get(k) or {}
+        out.append({
+            "name": k,
+            "count": v,
+            "mediaType": _infer_media_type(k),
+            "genre": str(info.get("genre") or ""),
+        })
+    return out
+
+
+def _sanitize_sources_for_client(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip raw playlist URLs (which may contain provider credentials) for family sessions."""
+    if not _is_family_request():
+        return sources
+    return [{k: v for k, v in s.items() if k != "url"} for s in sources if isinstance(s, dict)]
+
+
+def _parse_channel_filter_args(args: Any) -> Dict[str, Any]:
+    """Parse common quality and structured metadata filter query arguments."""
+    media_type = (args.get("type") or args.get("media_type") or "").strip().lower()
+    if media_type == "all":
+        media_type = ""
+    audio_filter = (args.get("audio") or "").strip().lower()
+    if audio_filter == "all":
+        audio_filter = ""
+    codec_filter = (args.get("codec") or "").strip().lower()
+    if not codec_filter and args.get("no_hevc") == "1":
+        codec_filter = "no_hevc"
+    return {
+        "hide_bad": args.get("hide_bad", "1") != "0",
+        "hide_unstable": args.get("hide_unstable", "0") == "1",
+        "quality": (args.get("qual") or "").strip().lower(),
+        "media_type": media_type,
+        "audio": audio_filter,
+        "codec": codec_filter,
+        "genre": (args.get("genre") or "").strip(),
+        "year": (args.get("year") or "").strip(),
+        "has_epg": args.get("epg") == "1",
+    }
+
+
 def _catalog_list_channels():
     """SQL-backed /channels implementation (same response contract as legacy)."""
+    device_id = device_from_request(request)
     ensure_epg_loaded()
-    watch_map = get_watch_map()
+    watch_map = get_watch_map(device_id)
     favorite_cids = [
         cid for cid, _ in sorted(watch_map.items(), key=lambda kv: -kv[1]["watch_sec"])
     ]
 
-    hide_bad = request.args.get("hide_bad", "0") != "0"
-    hide_unstable = request.args.get("hide_unstable", "0") == "1"
+    fargs = _parse_channel_filter_args(request.args)
+    hide_bad = fargs["hide_bad"]
+    hide_unstable = fargs["hide_unstable"]
     category_filter = (request.args.get("cat") or "").strip()
-    quality_filter = (request.args.get("qual") or "").strip().lower()
+    quality_filter = fargs["quality"]
     health_filter = (request.args.get("health") or "").strip().lower()
     query = (request.args.get("q") or "").strip()
+    media_type = fargs["media_type"]
+    audio_filter = fargs["audio"]
+    codec_filter = fargs["codec"]
+    genre_filter = fargs["genre"]
+    year_filter = fargs["year"]
+    has_epg = fargs["has_epg"]
     allowed_health = (
         {s.strip() for s in health_filter.split(",") if s.strip()}
         if health_filter else set()
@@ -408,6 +622,12 @@ def _catalog_list_channels():
         offset=offset,
         fast_order=fast_path,
         skip_total=fast_path,
+        media_type=media_type,
+        audio=audio_filter,
+        codec=codec_filter,
+        genre=genre_filter,
+        year=year_filter,
+        has_epg=has_epg,
     )
 
     is_fav_filter = category_filter.lower() == "favoritos"
@@ -444,38 +664,13 @@ def _catalog_list_channels():
             group = (ch or {}).get("group") or entry.get("group") or ""
             if group:
                 cat_watch[group.strip().lower()] = cat_watch.get(group.strip().lower(), 0) + int(entry.get("watch_sec") or 0)
-    cat_scores = get_category_scores()
-
-    def _cat_sort_key(kv: Tuple[str, int]) -> Tuple[int, float, int, int, str]:
-        cname, ccount = kv
-        low = cname.strip().lower()
-        usage = float(cat_watch.get(cname.strip().lower(), 0)) + cat_scores.get(low, 0.0)
-        is_premiere = 1 if "premiere" in low else 0
-        has_usage = 1 if usage > 0 else 0
-        if "radios" in low or "rádios" in low:
-            base_tier = 3
-        elif low in ("filmes", "series", "séries"):
-            base_tier = 2
-        elif is_premiere:
-            base_tier = 0
-        elif any(k in low for k in (
-            "globo", "abertos", "sportv", "espn", "brasileir", "esportes",
-            "discovery", "telecine", "hbo", "record", "sbt", "band", "notic",
-            "disney", "ufc", "nba", "champions", "prime",
-        )):
-            base_tier = 1
-        else:
-            base_tier = 2
-        pinned = 1 if has_usage else 0
-        eff_usage = usage + (0.5 if (is_premiere and usage > 0) else 0.0)
-        return (-pinned, -eff_usage, base_tier, -ccount, low)
-
-    categories_list: List[Dict[str, Any]] = []
-    if fav_count > 0:
-        categories_list.append({"name": "Favoritos", "count": fav_count})
-    categories_list.extend(
-        {"name": k, "count": v}
-        for k, v in sorted(cat_counts.items(), key=_cat_sort_key)
+    cat_scores = get_category_scores(device_id)
+    categories_list = _build_ranked_categories(
+        cat_counts,
+        cat_watch,
+        cat_scores,
+        fav_count=fav_count,
+        category_meta=facets.get("category_meta"),
     )
     qual_order = ["4K", "1080p", "720p", "480p", "SD", "Auto"]
     qualities_list = [
@@ -519,11 +714,17 @@ def _catalog_list_channels():
         ]
 
     response_total = page["total"]
-    if not query and quality_filter in ("", "todas"):
+    has_extra_meta = any((media_type, audio_filter, codec_filter, genre_filter, year_filter, has_epg))
+    if not query and quality_filter in ("", "todas") and not has_extra_meta:
         if category_filter and category_filter in cat_counts:
             response_total = int(cat_counts[category_filter])
         elif not category_filter or category_filter.lower() == "todas":
             response_total = sum(int(v) for v in cat_counts.values())
+
+    if _is_family_request():
+        hidden_cids = get_hidden_cids(device_id)
+        if hidden_cids and page.get("channels"):
+            page["channels"] = [c for c in page["channels"] if (c.get("id") or "") not in hidden_cids]
 
     return jsonify({
         "channels": page["channels"],
@@ -533,6 +734,13 @@ def _catalog_list_channels():
         "favorites_count": fav_count,
         "categories": categories_list,
         "qualities": qualities_list,
+        "filters": {
+            "media_types": facets.get("media_types") or {},
+            "audio": facets.get("audio") or {},
+            "codecs": facets.get("codecs") or {},
+            "genres": facets.get("genres") or {},
+            "years": facets.get("years") or {},
+        },
         "epg": get_epg_status(),
         "stats": {
             "raw_total": db_stats["raw_total"],
@@ -545,7 +753,7 @@ def _catalog_list_channels():
             "iptv_version": summary["iptv_version"],
             "cleanup": summary["cleanup"],
         },
-        "sources": sources,
+        "sources": _sanitize_sources_for_client(sources),
         "errors": errors,
     }), 200
 
@@ -553,6 +761,27 @@ def _catalog_list_channels():
 @iptv_bp.route("/categories", methods=["GET"])
 def iptv_categories():
     """Lightweight category list for the TV home screen (uses cached facets)."""
+    fargs = _parse_channel_filter_args(request.args)
+    hide_bad = fargs["hide_bad"]
+    hide_unstable = fargs["hide_unstable"]
+    req_type = fargs["media_type"]
+    qual_f = fargs["quality"]
+    audio_f = fargs["audio"]
+    codec_f = fargs["codec"]
+    genre_f = fargs["genre"]
+    year_f = fargs["year"]
+    has_epg = fargs["has_epg"]
+    hide_empty = request.args.get("hide_empty", "0") == "1"
+    has_meta_filter = any((
+        qual_f and qual_f != "todas",
+        audio_f,
+        codec_f,
+        genre_f,
+        year_f,
+        has_epg,
+    ))
+
+    category_meta: Dict[str, Dict[str, str]] = {}
     if not _catalog_enabled():
         ensure_epg_loaded()
         all_channels, _ = _collect_all_channels()
@@ -562,52 +791,89 @@ def iptv_categories():
             counts[g] = counts.get(g, 0) + 1
         cats = [{"name": k, "count": v} for k, v in counts.items()]
     else:
-        hide_bad = request.args.get("hide_bad", "0") != "0"
-        hide_unstable = request.args.get("hide_unstable", "0") == "1"
         facets = catalog_db.facets(hide_bad=hide_bad, hide_unstable=hide_unstable)
-        cats = [
-            {"name": str(k), "count": int(v)}
-            for k, v in (facets.get("categories") or {}).items()
-        ]
-    watch_map = get_watch_map()
+        category_meta = facets.get("category_meta") or {}
+        if has_meta_filter:
+            cat_counts_map = catalog_db.filtered_category_counts(
+                hide_bad=hide_bad,
+                hide_unstable=hide_unstable,
+                quality=qual_f,
+                audio=audio_f,
+                codec=codec_f,
+                genre=genre_f,
+                year=year_f,
+                has_epg=has_epg,
+            )
+            cats = [
+                {"name": str(k), "count": int(v)}
+                for k, v in cat_counts_map.items()
+                if int(v) > 0
+            ]
+        else:
+            cats = [
+                {"name": str(k), "count": int(v)}
+                for k, v in (facets.get("categories") or {}).items()
+            ]
+    device_id = device_from_request(request)
+    watch_map = get_watch_map(device_id)
     cat_watch: Dict[str, int] = {}
     for entry in watch_map.values():
         g = entry.get("group") or ""
         if g:
             gkey = g.strip().lower()
             cat_watch[gkey] = cat_watch.get(gkey, 0) + int(entry.get("watch_sec") or 0)
-    cat_scores = get_category_scores()
-    vod_words = (
-        "filme", "série", "serie", "vod", "on demand", "netflix", "amazon",
-        "disney", "premiere", "crunchy", "paramount", "apple", "globoplay",
-        "hbo", "max", "star plus", "turcas", "coreanas", "indianas", "novelas",
-    )
-
-    def _sort_key(c: Dict[str, Any]):
-        name = str(c.get("name") or "")
-        low = name.lower()
-        usage = float(cat_watch.get(name.strip().lower(), 0)) + float(cat_scores.get(low, 0.0))
-        is_vod = any(w in low for w in vod_words)
-        is_premiere = "premiere" in low
-        has_usage = 1 if usage > 0 else 0
-        if "radios" in low or "rádios" in low:
-            tier = 3
-        elif is_vod:
-            tier = 2
-        elif (not is_premiere) and (low not in ("filmes", "series", "séries")):
-            tier = 0
-        else:
-            tier = 1
-        # Usage always wins: the categories the user actually watches/opens
-        # come first, regardless of being live or VOD. Tier only breaks ties
-        # for categories with no usage yet (live before VOD), then volume.
-        return (-has_usage, -usage, tier, -int(c.get("count") or 0), low)
-
-    cats.sort(key=_sort_key)
+    cat_scores = get_category_scores(device_id)
+    cat_map = {str(c.get("name") or ""): int(c.get("count") or 0) for c in cats if c.get("name")}
     fav_count = len(watch_map)
-    if fav_count:
-        cats.insert(0, {"name": "Favoritos", "count": fav_count})
-    return jsonify({"categories": cats}), 200
+    if fav_count > 0 and _catalog_enabled() and (has_meta_filter or req_type in ("live", "movie", "series", "radio")):
+        fav_count = int(
+            catalog_db.list_channels(
+                category="Favoritos",
+                favorite_cids=list(watch_map.keys()),
+                limit=1,
+                hide_bad=hide_bad,
+                hide_unstable=hide_unstable,
+                quality=qual_f,
+                media_type=req_type if req_type in ("live", "movie", "series", "radio") else "",
+                audio=audio_f,
+                codec=codec_f,
+                genre=genre_f,
+                year=year_f,
+                has_epg=has_epg,
+                include_fallbacks=False,
+            ).get("total")
+            or 0
+        )
+    ranked = _build_ranked_categories(
+        cat_map,
+        cat_watch,
+        cat_scores,
+        fav_count=fav_count,
+        category_meta=category_meta,
+    )
+    if req_type in ("live", "movie", "series", "radio"):
+        ranked = [c for c in ranked if c.get("mediaType") in (req_type, "all")]
+    if hide_empty or has_meta_filter:
+        ranked = [c for c in ranked if int(c.get("count") or 0) > 0]
+    return jsonify({"categories": ranked}), 200
+
+
+@iptv_bp.route("/filters", methods=["GET"])
+def iptv_filters():
+    """Return available structured metadata facet counts (type, quality, audio, genre, year)."""
+    if not _catalog_enabled():
+        return jsonify({"media_types": {}, "qualities": {}, "audio": {}, "codecs": {}, "genres": {}, "years": {}}), 200
+    hide_bad = request.args.get("hide_bad", "1") != "0"
+    hide_unstable = request.args.get("hide_unstable", "0") == "1"
+    facets = catalog_db.facets(hide_bad=hide_bad, hide_unstable=hide_unstable)
+    return jsonify({
+        "media_types": facets.get("media_types") or {},
+        "qualities": facets.get("qualities") or {},
+        "audio": facets.get("audio") or {},
+        "codecs": facets.get("codecs") or {},
+        "genres": facets.get("genres") or {},
+        "years": facets.get("years") or {},
+    }), 200
 
 
 @iptv_bp.route("/channels", methods=["GET"])
@@ -615,11 +881,12 @@ def list_channels():
     """Return channels filtered by category, quality, search query, and health qualification."""
     if _catalog_enabled():
         return _catalog_list_channels()
+    device_id = device_from_request(request)
     ensure_epg_loaded()
     all_channels, errors = _collect_all_channels()
-    watch_map = get_watch_map()
+    watch_map = get_watch_map(device_id)
 
-    hide_bad = request.args.get("hide_bad", "0") != "0"
+    hide_bad = request.args.get("hide_bad", "1") != "0"
     hide_unstable = request.args.get("hide_unstable", "0") == "1"
     category_filter = (request.args.get("cat") or "").strip()
     quality_filter = (request.args.get("qual") or "").strip().lower()
@@ -729,9 +996,9 @@ def list_channels():
         filtered.sort(key=lambda c: (-c.get("watchSec", 0), c["priority"], health_rank.get(c["health"], 1)))
 
     if category_filter and not is_fav_filter and category_filter.lower() != "todas" and not query:
-        record_category_access(category_filter, 1.0)
+        record_category_access(category_filter, 1.0, device_id=device_id)
 
-    cat_scores = get_category_scores()
+    cat_scores = get_category_scores(device_id)
     # Most-watched categories first; Premiere/live TV act as the fallback ordering
     # until enough watch time is recorded.
     def _cat_sort_key(kv: Tuple[str, int]) -> Tuple[int, float, int, int, str]:
@@ -752,8 +1019,9 @@ def list_channels():
             base_tier = 2
         # Order: categories with watch time first (highest first), then fallback tier, count desc
         pinned = 1 if has_usage else 0
+        has_items = 1 if int(ccount or 0) > 0 else 0
         eff_usage = usage + (0.5 if (is_premiere and usage > 0) else 0.0)
-        return (-pinned, -eff_usage, base_tier, -ccount, low)
+        return (-has_items, -pinned, -eff_usage, base_tier, -ccount, low)
 
     try:
         limit = min(500, max(1, int(request.args.get("limit", "300") or 300)))
@@ -779,6 +1047,10 @@ def list_channels():
     summary = health_registry.get_summary()
     epg_stat = get_epg_status()
     page_items = filtered[offset : offset + limit]
+    if _is_family_request():
+        hidden_cids = get_hidden_cids(device_id)
+        if hidden_cids:
+            page_items = [ch for ch in page_items if (ch.get("id") or "") not in hidden_cids]
     for ch in page_items:
         _attach_epg(ch)
     return jsonify({
@@ -799,7 +1071,7 @@ def list_channels():
             "iptv_version": summary["iptv_version"],
             "cleanup": summary["cleanup"],
         },
-        "sources": _load_sources(),
+        "sources": _sanitize_sources_for_client(_load_sources()),
         "errors": errors,
     }), 200
 
@@ -815,10 +1087,13 @@ def list_series_shows():
     except (TypeError, ValueError):
         limit = 0
     if _catalog_enabled():
-        result = catalog_db.list_series(category_filter, limit=limit)
+        qual = (request.args.get("qual") or "").strip().lower()
+        audio = (request.args.get("audio") or "").strip().lower()
+        codec = "no_hevc" if request.args.get("no_hevc") == "1" else (request.args.get("codec") or "").strip().lower()
+        result = catalog_db.list_series(category_filter, limit=limit, quality=qual, audio=audio, codec=codec)
         return jsonify(result), 200
     all_channels, _errors = _collect_all_channels()
-    hide_bad = request.args.get("hide_bad", "0") != "0"
+    hide_bad = request.args.get("hide_bad", "1") != "0"
     cf = category_filter.lower()
     shows_map: Dict[str, Dict[str, Any]] = {}
     for ch in all_channels:
@@ -974,12 +1249,28 @@ def clear_playlists():
 @iptv_bp.route("/feedback", methods=["POST"])
 def channel_feedback():
     """Record live TV playback or reviewer qualification event."""
+    device_id = device_from_request(request)
+    raw_dev = resolve_device_id(request)
     payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    evt = (payload.get("event") or "ok").strip().lower()
+    raw_url = (payload.get("url") or "").strip()
+    raw_cid = (payload.get("id") or "").strip()
+    raw_name = (payload.get("name") or "").strip()
+    if evt in ("stop", "ended"):
+        stream_tracker.clear_viewer(device_id=raw_dev)
+        return jsonify({"ok": True}), 200
+    if _is_family_request() and evt in ("bad", "mark_bad", "error"):
+        cid = raw_cid or (channel_id_for_url(raw_url) if raw_url else "")
+        if not cid:
+            return jsonify({"error": "Informe 'id' ou 'url' do canal"}), 400
+        if evt == "mark_bad":
+            hide_channel(cid, name=raw_name, device_id=device_id)
+        return jsonify({"ok": True, "local_only": True}), 200
     rec = health_registry.record_feedback(
-        url=(payload.get("url") or "").strip(),
-        cid=(payload.get("id") or "").strip(),
-        name=(payload.get("name") or "").strip(),
-        event=(payload.get("event") or "ok").strip(),
+        url=raw_url,
+        cid=raw_cid,
+        name=raw_name,
+        event=evt,
         kbps=float(payload.get("kbps") or 0),
         ttfb_ms=int(payload.get("ttfb_ms") or 0),
         height=int(payload.get("height") or 0),
@@ -991,6 +1282,7 @@ def channel_feedback():
         url=(payload.get("url") or rec.get("url") or "").strip(),
         name=(payload.get("name") or rec.get("name") or "").strip(),
         group=(payload.get("group") or rec.get("group") or "").strip(),
+        device_id=device_id,
     )
     return jsonify({"ok": True, "record": rec, **health_registry.get_event_info()}), 200
 
@@ -1008,6 +1300,7 @@ def _resolve_b64_url(raw_url: str, raw_b64: str) -> str:
 @iptv_bp.route("/favorites", methods=["GET", "POST", "DELETE"])
 def iptv_favorites():
     """List, add/toggle, or remove favorite IPTV channels."""
+    device_id = device_from_request(request)
     if request.method == "POST":
         payload: Dict[str, Any] = request.get_json(silent=True) or {}
         url = _resolve_b64_url(payload.get("url") or "", payload.get("b64") or "")
@@ -1017,8 +1310,8 @@ def iptv_favorites():
         if not cid:
             return jsonify({"error": "Informe 'cid', 'url' ou 'b64' do canal"}), 400
         action = (payload.get("action") or "add").strip().lower()
-        if action == "toggle" and is_favorite_channel(cid=cid, url=url):
-            remove_favorite_channel(cid)
+        if action == "toggle" and is_favorite_channel(cid=cid, url=url, device_id=device_id):
+            remove_favorite_channel(cid, device_id=device_id)
             return jsonify({"ok": True, "is_favorite": False, "cid": cid}), 200
         entry = add_favorite_channel(
             url=url,
@@ -1026,6 +1319,7 @@ def iptv_favorites():
             name=(payload.get("name") or "").strip(),
             group=(payload.get("group") or "").strip(),
             logo=(payload.get("logo") or "").strip(),
+            device_id=device_id,
         )
         if not entry:
             return jsonify({"error": "Nao foi possivel favoritar o canal"}), 400
@@ -1033,7 +1327,7 @@ def iptv_favorites():
 
     if request.method == "DELETE":
         if request.args.get("clear") == "1":
-            clear_favorites()
+            clear_favorites(device_id=device_id)
             return jsonify({"ok": True, "favorites": [], "is_favorite": False}), 200
         payload = request.get_json(silent=True) or {}
         url = _resolve_b64_url(
@@ -1043,14 +1337,15 @@ def iptv_favorites():
         cid = (request.args.get("cid") or payload.get("cid") or "").strip()
         if not cid and url:
             cid = channel_id_for_url(url)
-        removed = remove_favorite_channel(cid)
-        return jsonify({"ok": True, "removed": removed, "is_favorite": False, "cid": cid, "favorites": get_favorites_summary()}), 200
+        removed = remove_favorite_channel(cid, device_id=device_id)
+        return jsonify({"ok": True, "removed": removed, "is_favorite": False, "cid": cid, "favorites": get_favorites_summary(device_id=device_id)}), 200
 
     limit = min(50, max(1, int(request.args.get("limit", "25") or 25)))
-    favs = get_favorites_summary(limit=limit)
-    # Enrich missing display names / live EPG from active playlists cleanly
+    favs = get_favorites_summary(limit=limit, device_id=device_id)
+    # Enrich missing display names / live EPG and swap dead-host URLs to healthy mirrors
     if favs:
         ensure_epg_loaded()
+        dead_hosts = set(catalog_db.get_dead_hosts()) if _catalog_enabled() else set()
         if _catalog_enabled():
             by_cid = {
                 ch["id"]: ch
@@ -1060,14 +1355,63 @@ def iptv_favorites():
             all_channels, _ = _collect_all_channels()
             by_cid = {c["id"]: c for c in all_channels}
         url_backfill: Dict[str, str] = {}
+        mirror_names: List[str] = []
         for fav in favs:
+            rt = (fav.get("resume_title") or "").strip()
+            ch_cur = by_cid.get(fav["cid"])
+            cur_host = (urllib.parse.urlsplit(fav.get("url") or "").hostname or "").lower()
+            cur_dead = bool(cur_host and cur_host in dead_hosts)
+            ch_host = (urllib.parse.urlsplit((ch_cur or {}).get("url") or "").hostname or "").lower()
+            if rt or cur_dead or not ch_cur or (ch_host and ch_host in dead_hosts):
+                cand_name = rt or (ch_cur.get("name") if ch_cur else "") or (fav.get("name") or "")
+                if cand_name:
+                    mirror_names.append(cand_name)
+        mirrors_by_norm: Dict[str, Dict[str, Any]] = {}
+        if mirror_names:
+            if _catalog_enabled():
+                mirrors_by_norm = catalog_db.find_mirrors_by_names(mirror_names)
+            else:
+                want_norms = {catalog_db.norm_text(n) for n in mirror_names if n}
+                all_channels, _ = _collect_all_channels()
+                for cc in all_channels:
+                    nn = catalog_db.norm_text(cc.get("name") or "")
+                    if nn in want_norms and nn not in mirrors_by_norm:
+                        mirrors_by_norm[nn] = cc
+        active_favs: List[Dict[str, Any]] = []
+        for fav in favs:
+            resume_t = (fav.pop("resume_title", "") or "").strip()
             ch = by_cid.get(fav["cid"])
+            cur_host = (urllib.parse.urlsplit(fav.get("url") or "").hostname or "").lower()
+            cur_dead = bool(cur_host and cur_host in dead_hosts)
+            ch_host = (urllib.parse.urlsplit((ch or {}).get("url") or "").hostname or "").lower()
+            if ch and ch_host and ch_host in dead_hosts:
+                alt = None
+                for fb in (ch.get("fallbacks") or []):
+                    fb_h = (urllib.parse.urlsplit(fb.get("url") or "").hostname or "").lower()
+                    if fb_h and fb_h not in dead_hosts:
+                        alt = fb
+                        break
+                ch = alt
+            if resume_t or not ch:
+                lookup_title = resume_t or (fav.get("name") or "")
+                rnorm = catalog_db.norm_text(lookup_title)
+                mirrored = mirrors_by_norm.get(rnorm) if rnorm else None
+                if mirrored:
+                    ch = mirrored
+                    fav["cid"] = ch.get("id") or fav["cid"]
+            if cur_dead and not ch:
+                # Host is confirmed down and no healthy mirror exists; keep in profile
+                # JSON, just omit the broken dead button from the live Home shelf.
+                continue
             if ch:
                 if ch.get("name"):
                     fav["name"] = ch["name"]
                 if ch.get("group"):
                     fav["group"] = ch["group"]
                 fav["tvgId"] = ch.get("tvgId") or ""
+                fav["kind"] = ch.get("kind") or ""
+                fav["groupKey"] = ch.get("groupKey") or ""
+                fav["fallbacks"] = ch.get("fallbacks") or []
                 fav["streamPath"] = ch.get("streamPath") or ""
                 sp = ch.get("streamPath") or ""
                 b64 = sp.split("b64=", 1)[1] if "b64=" in sp else ""
@@ -1086,8 +1430,58 @@ def iptv_favorites():
                 if next_epg and next_epg.get("title") else ""
             )
             fav["epgProgress"] = int(now_epg.get("progress_pct") or 0) if now_epg else 0
-        backfill_favorite_urls(url_backfill)
+            active_favs.append(fav)
+        favs = active_favs
+        backfill_favorite_urls(url_backfill, device_id=device_id)
     return jsonify({"favorites": favs, "total": len(favs)}), 200
+
+
+@iptv_bp.route("/resume", methods=["GET", "POST", "DELETE"])
+def iptv_resume():
+    """Get, save, or delete VOD resume positions for the active device/account."""
+    device_id = device_from_request(request)
+    if request.method == "GET":
+        return jsonify({"ok": True, "resumes": get_resumes(device_id)}), 200
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    keys = payload.get("keys")
+    if not isinstance(keys, list):
+        single = str(payload.get("key") or request.args.get("key") or "").strip()
+        keys = [single] if single else []
+    action = str(payload.get("action") or "").strip().lower()
+    if (request.method == "DELETE" and request.args.get("clear") == "1") or action == "clear":
+        cleared = clear_resumes(device_id=device_id)
+        return jsonify({"ok": True, "cleared": cleared}), 200
+    if request.method == "DELETE" or action == "delete":
+        removed = delete_resume(keys, device_id=device_id)
+        return jsonify({"ok": True, "removed": removed}), 200
+    entry = save_resume(
+        keys,
+        pos=payload.get("pos") or 0,
+        duration=payload.get("duration") or 0,
+        title=str(payload.get("title") or ""),
+        device_id=device_id,
+    )
+    if entry:
+        try:
+            from flask import g
+            tok = getattr(g, "access_token", None)
+            raw_dev = resolve_device_id(request)
+            if isinstance(tok, dict) or raw_dev != "default":
+                stream_tracker.touch_viewer(
+                    raw_dev or device_id,
+                    account_id=str(tok.get("id") or "") if isinstance(tok, dict) else "",
+                    account_name=str(tok.get("name") or "") if isinstance(tok, dict) else "",
+                    device_id=raw_dev,
+                    client="tv" if raw_dev.startswith("tv-") else ("web" if raw_dev.startswith("web-") else ""),
+                    title=str(entry.get("t") or payload.get("title") or "VOD"),
+                    kind="vod",
+                    state="playing",
+                    pos_sec=int(entry.get("p") or 0),
+                    dur_sec=int(round(float(entry.get("d") or 0))),
+                )
+        except Exception:
+            pass
+    return jsonify({"ok": bool(entry), "entry": entry}), 200
 
 
 @iptv_bp.route("/epg", methods=["GET"])
@@ -1099,8 +1493,9 @@ def iptv_epg_lookup():
         cid = channel_id_for_url(url)
     tvg_id = (request.args.get("tvg_id") or "").strip()
     name = (request.args.get("name") or "").strip()
+    device_id = device_from_request(request)
     res = get_epg_for_channel(url=url, tvg_id=tvg_id, name=name)
-    res["is_favorite"] = is_favorite_channel(cid=cid, url=url)
+    res["is_favorite"] = is_favorite_channel(cid=cid, url=url, device_id=device_id)
     res["cid"] = cid
     return jsonify({**res, "status": get_epg_status()}), 200
 
@@ -1166,9 +1561,12 @@ def review_slow_connections():
 
 @iptv_bp.route("/cleanup", methods=["GET", "POST"])
 def cleanup_channels():
-    """Inspect health summary or launch background dead-channel/resolution cleanup."""
+    """Inspect health summary or launch fast host-level + channel cleanup."""
     if request.method == "GET":
-        return jsonify(health_registry.get_summary()), 200
+        out = health_registry.get_summary()
+        if _catalog_enabled():
+            out["host_health"] = catalog_db.get_host_health_summary()
+        return jsonify(out), 200
 
     payload: Dict[str, Any] = request.get_json(silent=True) or {}
     mode = (payload.get("mode") or "scan").strip().lower()
@@ -1181,11 +1579,14 @@ def cleanup_channels():
         }), 200
     if mode == "reset":
         health_registry.reset_qualifications()
-        return jsonify({"ok": True, **health_registry.get_summary()}), 200
+        out = {"ok": True, **health_registry.get_summary()}
+        if _catalog_enabled():
+            out["host_health"] = catalog_db.get_host_health_summary()
+        return jsonify(out), 200
 
     if _catalog_enabled():
-        # Resumable maintenance: check the least-recently verified live
-        # channels in a bounded batch; the SQLite cursor continues next time.
+        # Probe every distinct host first (~5-10s) so dead servers (404/timeout)
+        # vanish across all 900k+ channels immediately, then scan live channels.
         try:
             batch = min(2000, max(50, int(payload.get("batch") or 600)))
         except (TypeError, ValueError):
@@ -1198,9 +1599,42 @@ def cleanup_channels():
             for row in rows
         ]
         pending = catalog_db.count_pending_check(kinds=("live",), recheck_after=0)
-    else:
-        all_channels, _ = _collect_all_channels()
-        pending = len(all_channels)
+
+        def _host_then_channels():
+            try:
+                with health_registry._lock:
+                    health_registry.cleanup_state["running"] = True
+                    health_registry.cleanup_state["last_summary"] = "Verificando servidores IPTV..."
+                hres = catalog_db.probe_all_hosts()
+                summary = (
+                    f"Servidores testados ({hres.get('hosts_checked', 0)}): "
+                    f"{hres.get('hosts_ok', 0)} online, {hres.get('hosts_bad', 0)} fora do ar ocultados."
+                )
+                with health_registry._lock:
+                    health_registry.cleanup_state["last_summary"] = summary
+                    health_registry.iptv_version += 1
+                    health_registry.iptv_event = summary
+                    health_registry._event_cond.notify_all()
+            except Exception:
+                pass
+            health_registry.start_background_cleanup(
+                all_channels,
+                probe_resolution=(mode == "scan_res"),
+                queue_if_busy=True,
+            )
+
+        threading.Thread(target=_host_then_channels, daemon=True).start()
+        return jsonify({
+            "ok": True,
+            "started": True,
+            "batch": len(all_channels),
+            "pending": pending,
+            "host_health": catalog_db.get_host_health_summary(),
+            **health_registry.get_summary(),
+        }), 200
+
+    all_channels, _ = _collect_all_channels()
+    pending = len(all_channels)
     started = health_registry.start_background_cleanup(
         all_channels,
         probe_resolution=(mode == "scan_res"),
@@ -1263,10 +1697,6 @@ def iptv_git_sync():
     return jsonify({"ok": True, **st}), 200
 
 
-health_registry.start_auto_scheduler(_collect_all_channels)
-start_sync_scheduler()
-
-
 def _warm_catalog_cache() -> None:
     """Precompute category facets so the TV's first request is not slow."""
     for _ in range(24):
@@ -1280,4 +1710,7 @@ def _warm_catalog_cache() -> None:
         time.sleep(5)
 
 
-threading.Thread(target=_warm_catalog_cache, daemon=True).start()
+if not background_disabled():
+    health_registry.start_auto_scheduler(_collect_all_channels)
+    start_sync_scheduler()
+    threading.Thread(target=_warm_catalog_cache, daemon=True).start()

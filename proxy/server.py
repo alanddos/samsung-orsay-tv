@@ -73,7 +73,7 @@ def create_app() -> Flask:
     def add_cors_headers(response):
         response.headers['Access-Control-Allow-Origin'] = '*'
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
-        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept, Range'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Access-Token, X-Requested-With, Accept, Range, X-Device-Id'
         return response
 
     @app.route('/', defaults={'path': ''}, methods=['OPTIONS'])
@@ -82,7 +82,7 @@ def create_app() -> Flask:
         response = app.make_response(('', 200))
         response.headers['Access-Control-Allow-Origin'] = '*'
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
-        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept, Range'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Access-Token, X-Requested-With, Accept, Range, X-Device-Id'
         return response
 
     # Register modular route blueprints

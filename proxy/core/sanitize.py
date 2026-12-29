@@ -56,7 +56,7 @@ def clean_epg_title(raw: object, max_len: int = 90) -> str:
 
 def clean_url(
     raw: object,
-    max_len: int = 2000,
+    max_len: int = 8192,
     schemes: tuple = ("http", "https", "rtsp"),
 ) -> str:
     """Return a playable URL or an empty string when the value is unsafe."""
@@ -146,7 +146,7 @@ def _literal_host_is_private(host: str) -> bool:
 
 def clean_public_url(
     raw: object,
-    max_len: int = 2000,
+    max_len: int = 8192,
     schemes: tuple = ("http", "https", "rtsp"),
 ) -> str:
     """Clean a URL and reject obvious local/private literal hosts immediately.

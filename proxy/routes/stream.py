@@ -1,5 +1,6 @@
 import base64
 from collections import deque
+import json
 import os
 import queue
 import re
@@ -7,12 +8,15 @@ import ssl
 import subprocess
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
+import urllib.error
 import urllib.parse
 import urllib.request
 from flask import Blueprint, Response, jsonify, request
 
+from core import catalog_db
 from core.channel_health import health_registry, stream_tracker
+from core.device_scope import DEFAULT_DEVICE_ID, device_from_request, normalize_device_id, resolve_device_id
 from core.iptv_profile import MIN_WATCH_SESSION_SEC, record_iptv_watch
 from core.sanitize import is_safe_remote_url, safe_urlopen
 from core.process import (
@@ -27,13 +31,351 @@ stream_bp = Blueprint('stream', __name__)
 _relays_lock = threading.Lock()
 _active_relays: Dict[str, "StreamRelay"] = {}
 
-# Total media duration per VOD URL. Cached because probing an MP4 can take a
-# couple of seconds and the TV asks again on every seek/reconnect.
+_active_vod_lock = threading.Lock()
+_active_vod_hosts: Dict[str, int] = {}
+
+_balanced_vod_lock = threading.Lock()
+_balanced_vod_cache: Dict[str, Tuple[str, float]] = {}
+_BALANCED_VOD_TTL = 600.0
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _track_vod_host_enter(url: str) -> str:
+    host = _host_of(url)
+    if not host:
+        return ""
+    with _active_vod_lock:
+        _active_vod_hosts[host] = _active_vod_hosts.get(host, 0) + 1
+    return host
+
+
+def _track_vod_host_exit(host: str) -> None:
+    if not host:
+        return
+    with _active_vod_lock:
+        cur = _active_vod_hosts.get(host, 0)
+        if cur <= 1:
+            _active_vod_hosts.pop(host, None)
+        else:
+            _active_vod_hosts[host] = cur - 1
+
+
+def _active_host_loads() -> Dict[str, int]:
+    """Count active upstream slots per hostname across shared relays and VOD streams."""
+    loads: Dict[str, int] = {}
+    with _relays_lock:
+        relay_urls = {
+            getattr(r, "url", "")
+            for r in _active_relays.values()
+            if r is not None and not getattr(r, "done", False) and getattr(r, "url", "")
+        }
+    for ru in relay_urls:
+        h = _host_of(ru)
+        if h:
+            loads[h] = loads.get(h, 0) + 1
+    with _active_vod_lock:
+        for h, cnt in _active_vod_hosts.items():
+            if h and cnt > 0:
+                loads[h] = loads.get(h, 0) + int(cnt)
+    return loads
+
+
+def _has_active_relay_for(url: str, start_sec: float = 0.0) -> bool:
+    key = url if start_sec <= 0 else f"{url}|seek:{int(start_sec)}"
+    with _relays_lock:
+        relay = _active_relays.get(key)
+        return bool(relay is not None and not relay.done)
+
+
+def _get_balanced_vod_url(url: str, dead_hosts: Set[str]) -> str:
+    now = time.time()
+    with _balanced_vod_lock:
+        entry = _balanced_vod_cache.get(url)
+        if not entry:
+            return ""
+        chosen, ts = entry
+        if (now - ts) > _BALANCED_VOD_TTL or _host_of(chosen) in dead_hosts:
+            _balanced_vod_cache.pop(url, None)
+            return ""
+        return chosen
+
+
+def _remember_balanced_vod_url(url: str, chosen: str) -> None:
+    if not url or not chosen:
+        return
+    now = time.time()
+    with _balanced_vod_lock:
+        if len(_balanced_vod_cache) > 512:
+            _balanced_vod_cache.clear()
+        _balanced_vod_cache[url] = (chosen, now)
+
+
+def _collect_mirror_candidates(url: str, name: str) -> Tuple[str, str, List[Dict[str, str]]]:
+    """Return (primary_quality, primary_health, candidate_dicts) from catalog_db."""
+    primary_qual = ""
+    primary_health = "unknown"
+    raw_cands: List[Dict[str, str]] = []
+    seen_urls: Set[str] = {url}
+
+    for ch_row in catalog_db.get_channels_by_urls([url]):
+        primary_qual = str(ch_row.get("quality") or "").strip()
+        primary_health = str(ch_row.get("health") or "unknown").strip().lower()
+        for fb in (ch_row.get("fallbacks") or []):
+            fb_u = str(fb.get("url") or "").strip()
+            if fb_u and fb_u not in seen_urls:
+                seen_urls.add(fb_u)
+                raw_cands.append({
+                    "url": fb_u,
+                    "quality": str(fb.get("quality") or "").strip(),
+                    "health": str(fb.get("health") or "unknown").strip().lower(),
+                })
+
+    if name:
+        mirrors = catalog_db.find_mirrors_by_names([name])
+        mir = mirrors.get(catalog_db.norm_text(name))
+        if isinstance(mir, dict):
+            mir_u = str(mir.get("url") or "").strip()
+            if mir_u and mir_u not in seen_urls:
+                seen_urls.add(mir_u)
+                raw_cands.append({
+                    "url": mir_u,
+                    "quality": str(mir.get("quality") or "").strip(),
+                    "health": str(mir.get("health") or "unknown").strip().lower(),
+                })
+            for fb in (mir.get("fallbacks") or []):
+                fb_u = str(fb.get("url") or "").strip()
+                if fb_u and fb_u not in seen_urls:
+                    seen_urls.add(fb_u)
+                    raw_cands.append({
+                        "url": fb_u,
+                        "quality": str(fb.get("quality") or "").strip(),
+                        "health": str(fb.get("health") or "unknown").strip().lower(),
+                    })
+
+    return primary_qual, primary_health, raw_cands
+
+
+def _select_upstream_url(
+    url: str,
+    name: str = "",
+    start_sec: float = 0.0,
+    is_head: bool = False,
+    range_hdr: str = "",
+) -> Tuple[Optional[str], str]:
+    """Select an upstream URL: rescue dead hosts or balance new streams onto less-loaded mirrors."""
+    req_host = _host_of(url)
+    if not req_host:
+        return url, ""
+
+    dead_hosts = set(catalog_db.get_dead_hosts())
+    req_dead = req_host in dead_hosts
+    is_vod = _is_vod_url(url)
+
+    if not req_dead:
+        if is_head or start_sec > 0:
+            return url, ""
+        if not is_vod and _has_active_relay_for(url, start_sec=0.0):
+            return url, ""
+        if is_vod:
+            pinned = _get_balanced_vod_url(url, dead_hosts)
+            if pinned:
+                return pinned, ""
+            if range_hdr:
+                parsed = _parse_byte_range_header(range_hdr)
+                if parsed and (parsed[0] == "suffix" or (parsed[1] is not None and parsed[1] > 0)):
+                    return url, ""
+        loads = _active_host_loads()
+        req_load = loads.get(req_host, 0)
+        if req_load <= 0 or not catalog_db.db_exists():
+            return url, ""
+    else:
+        loads = _active_host_loads()
+        req_load = loads.get(req_host, 0)
+
+    primary_qual, primary_health, raw_cands = _collect_mirror_candidates(url, name)
+    health_rank_map = {"ok": 0, "unknown": 1, "unstable": 2}
+    scored: List[Tuple[int, int, int, str]] = []
+
+    for idx, c in enumerate(raw_cands):
+        safe_u = is_safe_remote_url(c["url"], schemes=("http", "https", "rtsp"))
+        if not safe_u:
+            continue
+        ch = _host_of(safe_u)
+        if not ch or ch in dead_hosts:
+            continue
+        h_stat = c.get("health") or "unknown"
+        if h_stat == "bad":
+            continue
+        if not req_dead:
+            if h_stat == "unstable" and primary_health != "unstable":
+                continue
+            c_qual = c.get("quality") or ""
+            if primary_qual and primary_qual != "Auto" and c_qual and c_qual != "Auto" and c_qual != primary_qual:
+                continue
+        c_load = loads.get(ch, 0)
+        if not req_dead and c_load >= req_load:
+            continue
+        hr = health_rank_map.get(h_stat, 1)
+        scored.append((c_load, hr, idx, safe_u))
+
+    if not scored:
+        if req_dead:
+            return None, "dead_host"
+        return url, ""
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    best_load, _, _, best_url = scored[0]
+    if is_vod and not req_dead:
+        _remember_balanced_vod_url(url, best_url)
+    return best_url, ("dead_host" if req_dead else "balanced")
+
+# Total media duration & codec metadata per VOD URL.
 _duration_lock = threading.Lock()
 _duration_cache: Dict[str, Tuple[float, float]] = {}
+_codec_cache: Dict[str, Tuple[str, str, float]] = {}
+
+_vod_status_lock = threading.Lock()
+_dead_vod_cache: Dict[str, Tuple[float, int]] = {}
+_ok_vod_cache: Dict[str, float] = {}
+
+_resolved_vod_lock = threading.Lock()
+_resolved_vod_cache: Dict[str, Tuple[str, float]] = {}
+_RESOLVED_VOD_TTL = 1800.0
+
+
+def _get_cached_vod_final_url(url: str) -> str:
+    if not url:
+        return ""
+    now = time.time()
+    with _resolved_vod_lock:
+        entry = _resolved_vod_cache.get(url)
+        if not entry:
+            return ""
+        final_url, ts = entry
+        if (now - ts) > _RESOLVED_VOD_TTL:
+            _resolved_vod_cache.pop(url, None)
+            return ""
+        return final_url
+
+
+def _remember_vod_final_url(url: str, final_url: str) -> None:
+    if not url or not final_url or final_url == url:
+        return
+    if not final_url.lower().startswith(("http://", "https://")):
+        return
+    now = time.time()
+    with _resolved_vod_lock:
+        if len(_resolved_vod_cache) > 512:
+            _resolved_vod_cache.clear()
+        _resolved_vod_cache[url] = (final_url, now)
+
+
+def _forget_vod_final_url(url: str, final_url: str = "") -> None:
+    if not url:
+        return
+    with _resolved_vod_lock:
+        cur = _resolved_vod_cache.get(url)
+        if not cur:
+            return
+        if not final_url or cur[0] == final_url:
+            _resolved_vod_cache.pop(url, None)
+
+
+def _record_vod_status(url: str, status_code: int = 0, ok: bool = False) -> None:
+    if not url:
+        return
+    now = time.time()
+    with _vod_status_lock:
+        if ok:
+            _dead_vod_cache.pop(url, None)
+            if len(_ok_vod_cache) > 512:
+                _ok_vod_cache.clear()
+            _ok_vod_cache[url] = now
+        elif int(status_code or 0) in (404, 410):
+            _ok_vod_cache.pop(url, None)
+            if len(_dead_vod_cache) > 512:
+                _dead_vod_cache.clear()
+            _dead_vod_cache[url] = (now, int(status_code))
+
+
+def _get_cached_dead_vod(url: str) -> Optional[int]:
+    if not url:
+        return None
+    now = time.time()
+    with _vod_status_lock:
+        entry = _dead_vod_cache.get(url)
+        if not entry:
+            return None
+        if (now - entry[0]) > 90.0:
+            _dead_vod_cache.pop(url, None)
+            return None
+        return entry[1]
+
+
+def _ensure_vod_fmp4_reachable(url: str) -> Optional[int]:
+    """Fail fast with real HTTP 404/410 before sending chunked 200 headers on dead VODs."""
+    dead_code = _get_cached_dead_vod(url)
+    if dead_code:
+        return dead_code
+    now = time.time()
+    with _vod_status_lock:
+        ok_ts = _ok_vod_cache.get(url)
+        if ok_ts and (now - ok_ts) < 600.0:
+            return None
+    hdrs = {
+        'User-Agent': _VOD_BROWSER_UA,
+        'Range': 'bytes=0-63',
+        'Connection': 'close',
+    }
+    last_code = 0
+    for cand in _candidate_upstream_urls(url):
+        try:
+            req = urllib.request.Request(cand, headers=hdrs, method='GET')
+            with urllib.request.urlopen(req, timeout=5.0, context=_SSL_CTX) as resp:
+                st = int(getattr(resp, 'status', 200) or 200)
+                if st in (200, 206):
+                    cl = str((resp.headers.get('Content-Length') if resp.headers else '') or '').strip()
+                    if cl == '0':
+                        # HTTP 200 placeholder with an empty body is a dead file; try next mirror.
+                        last_code = 502
+                        continue
+                    _record_vod_status(url, ok=True)
+                    return None
+        except urllib.error.HTTPError as he:
+            code = int(getattr(he, 'code', 0) or 0)
+            try:
+                he.close()
+            except Exception:
+                pass
+            if code in (200, 206, 416, 429):
+                _record_vod_status(url, ok=True)
+                return None
+            last_code = code
+            if code not in (404, 410):
+                break
+        except Exception:
+            break
+    if last_code in (404, 410):
+        _record_vod_status(url, status_code=last_code, ok=False)
+        catalog_db.note_host_probe(url, ok=False, status_code=last_code)
+        health_registry.record_feedback(url=url, event="error")
+        return last_code
+    if last_code == 502:
+        catalog_db.note_host_probe(url, ok=False, status_code=502)
+        return 502
+    return None
 
 
 _XTREAM_TS_RE = re.compile(r"^(https?://[^/]+)/([^/]+)/([^/]+)/(\d+)\.ts(?:\?.*)?$", re.I)
+_VOD_EXT_RE = re.compile(r"\.(?:mp4|m4v|mkv|avi|mov|flv|webm)(?:\?.*)?$", re.I)
+_BROWSER_VOD_EXT_RE = re.compile(r"\.(?:mp4|m4v|webm|mov)(?:\?.*)?$", re.I)
+_VOD_BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 _SSL_CTX = ssl.create_default_context()
 _SSL_CTX.check_hostname = False
@@ -43,6 +385,71 @@ _SSL_CTX.verify_mode = ssl.CERT_NONE
 def _is_hls_url(url: str) -> bool:
     lower = (url or "").lower()
     return ".m3u8" in lower or "/hls/" in lower or "playlist.m3u" in lower
+
+
+def _is_vod_url(url: str) -> bool:
+    lower = (url or "").lower()
+    if _is_hls_url(lower):
+        return False
+    if _VOD_EXT_RE.search(lower):
+        return True
+    path = urllib.parse.urlsplit(lower).path
+    return ("/movie/" in path or "/series/" in path) and not path.endswith(".ts")
+
+
+def _is_direct_browser_vod_url(url: str) -> bool:
+    lower = (url or "").lower()
+    if _is_hls_url(lower):
+        return False
+    return bool(_BROWSER_VOD_EXT_RE.search(lower))
+
+
+def _probe_vod_codecs(url: str, timeout: float = 5.0) -> Tuple[str, str]:
+    """Return cached (video_codec, audio_codec) for a VOD URL via ffprobe."""
+    now = time.time()
+    with _duration_lock:
+        cached = _codec_cache.get(url)
+    if cached and (now - cached[2]) < 6 * 3600:
+        return cached[0], cached[1]
+    v_codec, a_codec = "", ""
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error",
+                "-user_agent", _VOD_BROWSER_UA,
+                "-rw_timeout", "5000000",
+                "-show_entries", "format=duration:stream=codec_type,codec_name",
+                "-of", "json",
+                url,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        ).decode("utf-8", errors="ignore")
+        data = json.loads(out or "{}") or {}
+        for s in data.get("streams") or []:
+            ctype = (s.get("codec_type") or "").lower()
+            cname = (s.get("codec_name") or "").lower()
+            if ctype == "video" and not v_codec:
+                v_codec = cname
+            elif ctype == "audio" and not a_codec:
+                a_codec = cname
+        try:
+            dur = float((data.get("format") or {}).get("duration") or 0.0)
+            if 0 < dur < 24 * 3600:
+                with _duration_lock:
+                    _duration_cache[url] = (round(dur, 1), now)
+        except (TypeError, ValueError):
+            pass
+    except Exception:
+        return "", ""
+    if v_codec or a_codec:
+        with _duration_lock:
+            _codec_cache[url] = (v_codec, a_codec, now)
+            if len(_codec_cache) > 500:
+                oldest = sorted(_codec_cache.items(), key=lambda kv: kv[1][2])[:100]
+                for key, _ in oldest:
+                    _codec_cache.pop(key, None)
+    return v_codec, a_codec
 
 
 def _candidate_upstream_urls(url: str) -> List[str]:
@@ -113,12 +520,171 @@ def _parse_media_playlist(text: str, base_url: str) -> Tuple[bool, bool, Optiona
     return False, ended, None, target_dur, segments
 
 
-class StreamRelay:
-    """Single-upstream FFmpeg relay shared across dual TV WebKit/native-player connections."""
+_TS_PACKET_SIZE = 188
+_TS_VIDEO_STREAM_TYPES = {0x01, 0x02, 0x10, 0x1B, 0x24}
 
-    def __init__(self, url: str, name: str = "", group: str = "", logo: str = "", start_offset: float = 0.0) -> None:
+
+def _sync_ts_offset(buf: bytes) -> int:
+    """Return byte index of first valid 188-byte MPEG-TS sync byte (0x47)."""
+    n = len(buf)
+    i = 0
+    while i < n:
+        pos = buf.find(0x47, i)
+        if pos < 0:
+            return n
+        if pos + _TS_PACKET_SIZE >= n:
+            return pos
+        if buf[pos + _TS_PACKET_SIZE] == 0x47:
+            return pos
+        i = pos + 1
+    return n
+
+
+def _ts_payload_offset(pkt: bytes) -> int:
+    """Compute payload start offset inside a 188-byte TS packet, or 188 if absent."""
+    afc = (pkt[3] >> 4) & 0x3
+    if not (afc & 1):
+        return _TS_PACKET_SIZE
+    off = 4
+    if afc & 2:
+        off = 5 + pkt[4]
+    return off if off < _TS_PACKET_SIZE else _TS_PACKET_SIZE
+
+
+def _extract_pmt_pid(pkt: bytes) -> Optional[int]:
+    """Parse PMT PID from a 188-byte PAT packet."""
+    off = _ts_payload_offset(pkt)
+    if off >= _TS_PACKET_SIZE:
+        return None
+    off += 1 + pkt[off]  # skip pointer_field
+    if off + 8 >= _TS_PACKET_SIZE or pkt[off] != 0x00:
+        return None
+    sec_len = ((pkt[off + 1] & 0x0F) << 8) | pkt[off + 2]
+    end = min(184, off + 3 + sec_len - 4)
+    p = off + 8
+    while p + 4 <= end:
+        prog_num = (pkt[p] << 8) | pkt[p + 1]
+        pid = ((pkt[p + 2] & 0x1F) << 8) | pkt[p + 3]
+        if prog_num != 0:
+            return pid
+        p += 4
+    return None
+
+
+def _extract_video_pid(pkt: bytes) -> Optional[int]:
+    """Parse primary video PID from a 188-byte PMT packet."""
+    off = _ts_payload_offset(pkt)
+    if off >= _TS_PACKET_SIZE:
+        return None
+    off += 1 + pkt[off]  # skip pointer_field
+    if off + 12 > _TS_PACKET_SIZE or pkt[off] != 0x02:
+        return None
+    sec_len = ((pkt[off + 1] & 0x0F) << 8) | pkt[off + 2]
+    prog_info_len = ((pkt[off + 10] & 0x0F) << 8) | pkt[off + 11]
+    end = min(184, off + 3 + sec_len - 4)
+    p = off + 12 + prog_info_len
+    while p + 5 <= end:
+        stype = pkt[p]
+        epid = ((pkt[p + 1] & 0x1F) << 8) | pkt[p + 2]
+        es_len = ((pkt[p + 3] & 0x0F) << 8) | pkt[p + 4]
+        if stype in _TS_VIDEO_STREAM_TYPES:
+            return epid
+        p += 5 + es_len
+    return None
+
+
+class _TsKeyframeChunker:
+    """Align MPEG-TS output to 188-byte boundaries and split cleanly at video keyframes."""
+
+    def __init__(self) -> None:
+        self._tail = bytearray()
+        self.pat_pkt: Optional[bytes] = None
+        self.pmt_pkt: Optional[bytes] = None
+        self.pmt_pid: Optional[int] = None
+        self.video_pid: Optional[int] = None
+
+    def feed(self, data: bytes) -> List[Tuple[bytes, Optional[bytes]]]:
+        if not data:
+            return []
+        self._tail.extend(data)
+        sync = _sync_ts_offset(self._tail)
+        if sync > 0:
+            del self._tail[:sync]
+        avail = (len(self._tail) // _TS_PACKET_SIZE) * _TS_PACKET_SIZE
+        if avail <= 0:
+            return []
+
+        raw = bytes(self._tail[:avail])
+        del self._tail[:avail]
+
+        out: List[Tuple[bytes, Optional[bytes]]] = []
+        cur = bytearray()
+        pending_hdr: Optional[bytes] = None
+
+        for pos in range(0, len(raw), _TS_PACKET_SIZE):
+            pkt = raw[pos:pos + _TS_PACKET_SIZE]
+            if pkt[0] != 0x47:
+                continue
+            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+            pusi = bool(pkt[1] & 0x40)
+            afc = (pkt[3] >> 4) & 0x3
+
+            if pid == 0 and pusi and (afc & 1):
+                self.pat_pkt = pkt
+                pmt = _extract_pmt_pid(pkt)
+                if pmt is not None:
+                    self.pmt_pid = pmt
+            elif self.pmt_pid is not None and pid == self.pmt_pid and pusi and (afc & 1):
+                self.pmt_pkt = pkt
+                vpid = _extract_video_pid(pkt)
+                if vpid is not None:
+                    self.video_pid = vpid
+
+            is_rai = (
+                bool(afc & 2)
+                and pkt[4] > 0
+                and bool(pkt[5] & 0x40)
+                and (self.video_pid is None or pid == self.video_pid)
+            )
+            if is_rai and self.pat_pkt and self.pmt_pkt:
+                if cur:
+                    out.append((bytes(cur), pending_hdr))
+                    cur = bytearray()
+                pending_hdr = self.pat_pkt + self.pmt_pkt
+
+            cur.extend(pkt)
+            if len(cur) >= 32768:
+                out.append((bytes(cur), pending_hdr))
+                cur = bytearray()
+                pending_hdr = None
+
+        if cur:
+            out.append((bytes(cur), pending_hdr))
+        return out
+
+
+class StreamRelay:
+    """Single-upstream FFmpeg relay shared across dual TV WebKit/native-player connections.
+
+    A relay is keyed by stream URL, not by device. Watch time from the shared
+    upstream is credited to every device that currently has a real subscriber
+    on this relay (plus the relay creator as fallback). Two devices watching
+    the same channel at the same time therefore both receive the duration;
+    a device joining midway can inherit at most one reporting interval.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        name: str = "",
+        group: str = "",
+        logo: str = "",
+        start_offset: float = 0.0,
+        device_id: str = DEFAULT_DEVICE_ID,
+    ) -> None:
         self.url = url
         self.key = url
+        self.device_id = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
         self.start_offset = max(0.0, float(start_offset or 0.0))
         self.name = (name or "").strip()
         self.group = (group or "").strip()
@@ -126,7 +692,9 @@ class StreamRelay:
         self.candidate_urls = _candidate_upstream_urls(url)
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
-        self.chunks: deque = deque(maxlen=512)  # ~16MB sliding buffer avoids dropping frames on TV Wi-Fi
+        self.chunks: deque = deque(maxlen=1024)  # ~32MB sliding TS-aligned buffer for live TV & VOD
+        self._gop_points: deque = deque(maxlen=48)
+        self._gop_headers: Dict[int, bytes] = {}
         self.seq = 0
         self.subscribers = 0
         self.real_subscribers = 0
@@ -140,8 +708,11 @@ class StreamRelay:
         self._clean_stop = False
         self._offline_timeout = False
         self._start_wall = time.time()
+        self._upstream_alive_ts = self._start_wall
         self._reported_watch_sec: float = 0.0
-        self._watch_session_counted: bool = False
+        self._watch_session_devices: Set[str] = set()
+        self._device_subs: Dict[str, int] = {}
+        self._seen_devices: Set[str] = set()
         self._start_process()
 
     def _build_ffmpeg_cmd(self, target_url: str, stdin_pipe: bool = False) -> List[str]:
@@ -157,12 +728,19 @@ class StreamRelay:
             '-loglevel', 'warning',
         ]
         if self.start_offset > 0:
-            ffmpeg_cmd.extend(['-ss', str(int(self.start_offset))])
+            ffmpeg_cmd.extend(['-noaccurate_seek', '-ss', str(int(self.start_offset))])
         if stdin_pipe:
+            # Live HLS segments fed by _feed_hls_loop already follow origin cadence;
+            # forcing -readrate on pipe:0 creates artificial 10s stalls on jitter.
+            if self.start_offset > 0:
+                ffmpeg_cmd.extend([
+                    '-readrate', '1.0',
+                    '-readrate_initial_burst', '8',
+                ])
             ffmpeg_cmd.extend([
-                '-readrate', '1.0',
-                '-readrate_initial_burst', '8',
                 '-fflags', '+discardcorrupt',
+                '-probesize', '250000',
+                '-analyzeduration', '600000',
                 '-f', 'mpegts',
                 '-i', 'pipe:0',
             ])
@@ -177,6 +755,13 @@ class StreamRelay:
             if is_hls:
                 ffmpeg_cmd.extend([
                     '-reconnect', '1',
+                    '-reconnect_delay_max', '3',
+                    '-reconnect_on_http_error', '5xx',
+                ])
+            elif _is_vod_url(target_url):
+                ffmpeg_cmd.extend([
+                    '-reconnect', '1',
+                    '-reconnect_streamed', '1',
                     '-reconnect_delay_max', '3',
                     '-reconnect_on_http_error', '5xx',
                 ])
@@ -224,14 +809,92 @@ class StreamRelay:
         return proc
 
     def _feed_hls_loop(self, hls_url: str, proc: subprocess.Popen, init_base: str, init_text: str) -> None:
-        """Progressively fetch HLS segments chunk-by-chunk (low TTFB) and feed FFmpeg via bounded queue."""
+        """Progressively fetch HLS segments chunk-by-chunk (188B-aligned, monotonic seq) into FFmpeg."""
         seen_order: deque = deque(maxlen=150)
         seen_set = set()
+        highest_seq: Optional[int] = None
         variant_url: Optional[str] = None
         first_poll = True
         err_streak = 0
         cur_base, cur_text = init_base, init_text
         chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=512)
+
+        def _parse_seq_num(key: str) -> Optional[int]:
+            if key.startswith("seq:"):
+                try:
+                    return int(key[4:])
+                except ValueError:
+                    return None
+            return None
+
+        def _mark_seen(key: str, snum: Optional[int]) -> None:
+            nonlocal highest_seq
+            if key not in seen_set:
+                if len(seen_order) == seen_order.maxlen:
+                    seen_set.discard(seen_order[0])
+                seen_order.append(key)
+                seen_set.add(key)
+            if snum is not None:
+                highest_seq = snum if highest_seq is None else max(highest_seq, snum)
+
+        def _download_segment(seg_url: str) -> Tuple[bool, bool]:
+            """Stream TS-aligned chunks to chunk_q. Returns (ok, sent_any_bytes)."""
+            safe_seg = is_safe_remote_url(seg_url)
+            if not safe_seg:
+                return False, False
+            req = urllib.request.Request(safe_seg, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
+            sent_any = False
+            ts_rem = bytearray()
+            synced = False
+            try:
+                with safe_urlopen(req, timeout=8.0, context=_SSL_CTX) as sresp:
+                    if sresp.status != 200:
+                        return False, False
+                    while not self._stop_flag and proc.poll() is None:
+                        chunk = sresp.read(32768)
+                        if not chunk:
+                            break
+                        ts_rem.extend(chunk)
+                        if not synced:
+                            if len(ts_rem) <= _TS_PACKET_SIZE:
+                                continue
+                            off = _sync_ts_offset(ts_rem)
+                            if off > 0:
+                                del ts_rem[:off]
+                            if len(ts_rem) > _TS_PACKET_SIZE and ts_rem[0] == 0x47 and ts_rem[_TS_PACKET_SIZE] == 0x47:
+                                synced = True
+                            else:
+                                continue
+                        avail = (len(ts_rem) // _TS_PACKET_SIZE) * _TS_PACKET_SIZE
+                        if avail <= 0:
+                            continue
+                        aligned = bytes(ts_rem[:avail])
+                        del ts_rem[:avail]
+                        sent_any = True
+                        self._upstream_alive_ts = time.time()
+                        while not self._stop_flag and proc.poll() is None:
+                            try:
+                                chunk_q.put(aligned, timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
+                if not synced and len(ts_rem) >= _TS_PACKET_SIZE:
+                    off = _sync_ts_offset(ts_rem)
+                    if off > 0:
+                        del ts_rem[:off]
+                    avail = (len(ts_rem) // _TS_PACKET_SIZE) * _TS_PACKET_SIZE
+                    if avail > 0 and ts_rem[0] == 0x47:
+                        aligned = bytes(ts_rem[:avail])
+                        sent_any = True
+                        while not self._stop_flag and proc.poll() is None:
+                            try:
+                                chunk_q.put(aligned, timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
+                return sent_any, sent_any
+            except Exception:
+                return False, sent_any
 
         def _stdin_writer() -> None:
             try:
@@ -282,52 +945,46 @@ class StreamRelay:
                     variant_url = sub_variant
                     continue
 
-                if first_poll and len(segments) > 4:
-                    # Keep 4 ready segments (~24-32s margin) so heavy/jittery HLS streams do not stall
-                    segments = segments[-4:]
-                    segments = segments[-3:]
+                if highest_seq is not None and segments:
+                    seq_nums = [s for s in (_parse_seq_num(k) for k, _ in segments) if s is not None]
+                    if seq_nums and max(seq_nums) + 20 < highest_seq:
+                        # Origin encoder restarted sequence numbering from zero.
+                        seen_order.clear()
+                        seen_set.clear()
+                        highest_seq = None
+
+                if first_poll:
+                    init_keep = 3 if target_dur <= 5.0 else 2
+                    if len(segments) > init_keep:
+                        segments = segments[-init_keep:]
                 first_poll = False
 
                 fetched_any = False
-                for seg_key, seg_url in segments:
+                for idx_s, (seg_key, seg_url) in enumerate(segments):
                     if self._stop_flag or proc.poll() is not None:
                         break
-                    if seg_key in seen_set:
+                    snum = _parse_seq_num(seg_key)
+                    if seg_key in seen_set or (snum is not None and highest_seq is not None and snum <= highest_seq):
                         continue
-                    try:
-                        safe_seg = is_safe_remote_url(seg_url)
-                        if not safe_seg:
-                            continue
-                        req = urllib.request.Request(safe_seg, headers={"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"})
-                        with safe_urlopen(req, timeout=8.0, context=_SSL_CTX) as sresp:
-                            if sresp.status != 200:
-                                continue
-                            got_data = False
-                            while not self._stop_flag and proc.poll() is None:
-                                chunk = sresp.read(32768)
-                                if not chunk:
-                                    break
-                                got_data = True
-                                while not self._stop_flag and proc.poll() is None:
-                                    try:
-                                        chunk_q.put(chunk, timeout=0.5)
-                                        break
-                                    except queue.Full:
-                                        continue
-                        if not got_data:
-                            continue
-                        if len(seen_order) == seen_order.maxlen:
-                            old_k = seen_order[0]
-                            seen_set.discard(old_k)
-                        seen_order.append(seg_key)
-                        seen_set.add(seg_key)
+
+                    ok, sent_any = _download_segment(seg_url)
+
+                    has_newer = idx_s < len(segments) - 1
+                    if not ok and not sent_any and not self._stop_flag and proc.poll() is None:
+                        self._sleep_interruptible(0.4)
+                        ok, sent_any = _download_segment(seg_url)
+
+                    if ok:
+                        _mark_seen(seg_key, snum)
                         fetched_any = True
-                    except Exception:
-                        continue
+                    elif sent_any or has_newer:
+                        # Never go backward in time later if we already emitted partial data
+                        # or are advancing to a newer segment in the playlist.
+                        _mark_seen(seg_key, snum)
 
                 if ended:
                     break
-                wait_s = max(1.0, min(3.0, target_dur * 0.3)) if fetched_any else 1.5
+                wait_s = max(1.0, min(3.0, target_dur * 0.3)) if fetched_any else 1.2
                 self._sleep_interruptible(wait_s)
         finally:
             try:
@@ -348,6 +1005,22 @@ class StreamRelay:
         threading.Thread(target=self._read_loop, daemon=True).start()
         threading.Thread(target=self._reap_loop, daemon=True).start()
 
+    def _record_watch_for(self, devices: Set[str], delta: float) -> None:
+        for dev in devices:
+            try:
+                record_iptv_watch(
+                    self.url,
+                    delta,
+                    name=self.name,
+                    group=self.group,
+                    logo=self.logo,
+                    new_session=dev not in self._watch_session_devices,
+                    device_id=dev,
+                )
+                self._watch_session_devices.add(dev)
+            except Exception:
+                pass
+
     def _drain_stderr(self, proc: Optional[subprocess.Popen] = None) -> None:
         proc = proc or self.proc
         if not proc or not proc.stderr:
@@ -362,76 +1035,102 @@ class StreamRelay:
 
     def _read_loop(self) -> None:
         try:
-            for idx, target_url in enumerate(self.candidate_urls):
-                if self._stop_flag:
-                    break
-                proc = None
-                if _is_hls_url(target_url):
-                    try:
-                        init_base, init_text = _fetch_text_follow_redirect(target_url, timeout=4.0)
-                        use_native, _, sub_variant, _, segs = _parse_media_playlist(init_text, init_base)
-                        if not use_native and (sub_variant or segs):
-                            proc = self._launch_ffmpeg(target_url, stdin_pipe=True)
-                            threading.Thread(
-                                target=self._feed_hls_loop,
-                                args=(target_url, proc, init_base, init_text),
-                                daemon=True,
-                            ).start()
-                    except Exception:
-                        proc = None
-
-                if proc is None and not self._stop_flag:
-                    # Wait briefly if primary HLS failed before falling back to raw .ts
-                    if _is_hls_url(target_url) and idx < len(self.candidate_urls) - 1:
-                        print(f"[IPTV Relay] HLS manifest unreachable -> falling back to raw URL for {self.url[:60]}")
-                        continue
-                    proc = self._launch_ffmpeg(target_url, stdin_pipe=False)
-
-                if not proc or not proc.stdout:
-                    continue
-                read_chunk = getattr(proc.stdout, 'read1', proc.stdout.read)
+            for attempt in range(2):
                 bytes_from_target = 0
-                first_byte_ts: Optional[float] = None
-                try:
-                    while not self._stop_flag:
-                        data = read_chunk(32768)
-                        if not data:
-                            break
-                        bytes_from_target += len(data)
-                        if first_byte_ts is None:
-                            first_byte_ts = time.time()
-                        else:
-                            watched_now = time.time() - first_byte_ts
-                            if self.real_subscribers > 0 and watched_now >= MIN_WATCH_SESSION_SEC and (watched_now - self._reported_watch_sec) >= 15.0:
-                                delta = watched_now - self._reported_watch_sec
-                                self._reported_watch_sec = watched_now
+                for idx, target_url in enumerate(self.candidate_urls):
+                    if self._stop_flag:
+                        break
+                    proc = None
+                    if _is_hls_url(target_url):
+                        try:
+                            init_base, init_text = _fetch_text_follow_redirect(target_url, timeout=4.0)
+                            use_native, _, sub_variant, _, segs = _parse_media_playlist(init_text, init_base)
+                            if not use_native and sub_variant:
                                 try:
-                                    record_iptv_watch(
-                                        self.url,
-                                        delta,
-                                        name=self.name,
-                                        group=self.group,
-                                        logo=self.logo,
-                                        new_session=not self._watch_session_counted,
-                                    )
-                                    self._watch_session_counted = True
+                                    v_base, v_text = _fetch_text_follow_redirect(sub_variant, timeout=4.0)
+                                    v_native, _, _, _, v_segs = _parse_media_playlist(v_text, v_base)
+                                    if v_native:
+                                        use_native = True
+                                    elif v_segs:
+                                        init_base, init_text, segs = v_base, v_text, v_segs
                                 except Exception:
                                     pass
-                        stream_tracker.record_chunk(self.sid, len(data))
-                        with self.cond:
-                            self.chunks.append((self.seq, data))
-                            self.seq += 1
-                            self.cond.notify_all()
-                except Exception:
-                    pass
-                # Stop/cleanup this attempt before finishing or falling back to next candidate URL
-                unregister_stream(proc)
-                kill_process(proc)
-                if self.proc is proc:
-                    self.proc = None
-                if bytes_from_target > 0 or self._stop_flag or idx >= len(self.candidate_urls) - 1:
+                            if not use_native and (sub_variant or segs):
+                                self._upstream_alive_ts = time.time()
+                                proc = self._launch_ffmpeg(target_url, stdin_pipe=True)
+                                threading.Thread(
+                                    target=self._feed_hls_loop,
+                                    args=(target_url, proc, init_base, init_text),
+                                    daemon=True,
+                                ).start()
+                        except Exception:
+                            proc = None
+
+                    if proc is None and not self._stop_flag:
+                        # Wait briefly if primary HLS failed before falling back to raw .ts
+                        if _is_hls_url(target_url) and idx < len(self.candidate_urls) - 1:
+                            print(f"[IPTV Relay] HLS manifest unreachable -> falling back to raw URL for {self.url[:60]}")
+                            continue
+                        self._upstream_alive_ts = time.time()
+                        proc = self._launch_ffmpeg(target_url, stdin_pipe=False)
+
+                    if not proc or not proc.stdout:
+                        continue
+                    read_chunk = getattr(proc.stdout, 'read1', proc.stdout.read)
+                    bytes_from_target = 0
+                    first_byte_ts: Optional[float] = None
+                    chunker = _TsKeyframeChunker()
+                    try:
+                        while not self._stop_flag:
+                            data = read_chunk(32768)
+                            if not data:
+                                break
+                            bytes_from_target += len(data)
+                            if first_byte_ts is None:
+                                first_byte_ts = time.time()
+                            else:
+                                watched_now = time.time() - first_byte_ts
+                                if self.real_subscribers > 0 and watched_now >= MIN_WATCH_SESSION_SEC and (watched_now - self._reported_watch_sec) >= 15.0:
+                                    delta = watched_now - self._reported_watch_sec
+                                    self._reported_watch_sec = watched_now
+                                    with self.lock:
+                                        active_devs = {d for d, c in self._device_subs.items() if c > 0}
+                                    self._record_watch_for(active_devs or {self.device_id}, delta)
+                            stream_tracker.record_chunk(self.sid, len(data))
+                            pieces = chunker.feed(data)
+                            if pieces:
+                                with self.cond:
+                                    for piece_bytes, gop_hdr in pieces:
+                                        cseq = self.seq
+                                        self.chunks.append((cseq, piece_bytes))
+                                        if gop_hdr is not None:
+                                            self._gop_points.append((cseq, gop_hdr))
+                                            self._gop_headers[cseq] = gop_hdr
+                                        self.seq += 1
+                                    if self.chunks:
+                                        oldest = self.chunks[0][0]
+                                        while self._gop_points and self._gop_points[0][0] < oldest:
+                                            old_gseq, _ = self._gop_points.popleft()
+                                            self._gop_headers.pop(old_gseq, None)
+                                    self.cond.notify_all()
+                    except Exception:
+                        pass
+                    # Stop/cleanup this attempt before finishing or falling back to next candidate URL
+                    unregister_stream(proc)
+                    kill_process(proc)
+                    if self.proc is proc:
+                        self.proc = None
+                    if bytes_from_target > 0 or self._stop_flag:
+                        break
+                    if idx < len(self.candidate_urls) - 1:
+                        print(f"[IPTV Relay] Fallback after 0B on primary URL -> trying raw fallback for {self.url[:60]}")
+                if bytes_from_target > 0 or self._stop_flag or attempt >= 1:
                     break
-                print(f"[IPTV Relay] Fallback after 0B on primary URL -> trying raw fallback for {self.url[:60]}")
+                # Single-slot IPTV providers frequently return transient 502 while closing
+                # a freshly dropped connection; pause briefly and retry once before failing.
+                print(f"[IPTV Relay] 0B across candidates -> retrying once after 1.5s for {self.url[:60]}")
+                self._upstream_alive_ts = time.time()
+                self._sleep_interruptible(1.5)
         finally:
             self._finish()
 
@@ -440,11 +1139,18 @@ class StreamRelay:
             time.sleep(0.5)
             should_stop = False
             with self.lock:
+                now = time.time()
+                alive_ts = getattr(self, "_upstream_alive_ts", self._start_wall)
                 if self.subscribers <= 0 and self.empty_since is not None:
-                    if (time.time() - self.empty_since) >= 2.5:
+                    if (now - self.empty_since) >= 2.5:
+                        self._clean_stop = True
                         should_stop = True
-                elif self.seq == 0 and (time.time() - self._start_wall) >= 10.0:
-                    # Hard 10s first-byte watchdog so dead IPTV servers fail fast cleanly
+                elif self.seq == 0 and (
+                    (now - self._start_wall) >= 24.0
+                    or ((now - self._start_wall) >= 12.0 and (now - alive_ts) >= 10.0)
+                ):
+                    # Fail fast when upstream stays silent, while allowing encrypted HLS
+                    # streams (e.g. Pluto AES-128) enough time to fetch key + first GOP.
                     self._offline_timeout = True
                     should_stop = True
             if should_stop:
@@ -480,19 +1186,11 @@ class StreamRelay:
             if self._saw_real_subscriber and bytes_sent > 0 and elapsed >= MIN_WATCH_SESSION_SEC:
                 rem_watch = float(elapsed) - self._reported_watch_sec
                 if rem_watch >= 1.0:
-                    try:
-                        record_iptv_watch(
-                            self.url,
-                            rem_watch,
-                            name=self.name,
-                            group=self.group,
-                            logo=self.logo,
-                            new_session=not self._watch_session_counted,
-                        )
-                        self._watch_session_counted = True
-                        self._reported_watch_sec = float(elapsed)
-                    except Exception:
-                        pass
+                    with self.lock:
+                        active_devs = {d for d, c in self._device_subs.items() if c > 0}
+                    target_devs = active_devs or self._seen_devices or {self.device_id}
+                    self._record_watch_for(target_devs, rem_watch)
+                    self._reported_watch_sec = float(elapsed)
 
             # Only let a REAL viewer's stream affect channel health. Background
             # previews (preview=1) share the phone and can fail from local CPU
@@ -503,10 +1201,13 @@ class StreamRelay:
             if bytes_sent == 0 and not self._clean_stop:
                 if self.err_lines:
                     print(f"[IPTV Stream Error] {self.url[:80]} -> {' | '.join(self.err_lines)}")
-                reason = "Canal nao respondeu em 10s (offline)" if self._offline_timeout else "Canal offline ou fora do ar"
-                stream_tracker.mark_offline(cid=stats.get("cid") or "", url=self.url, reason=reason)
-                health_registry.record_feedback(url=self.url, event="error")
+                if self.start_offset <= 0:
+                    reason = "Canal nao respondeu em 10s (offline)" if self._offline_timeout else "Canal offline ou fora do ar"
+                    stream_tracker.mark_offline(cid=stats.get("cid") or "", url=self.url, reason=reason)
+                    health_registry.record_feedback(url=self.url, event="error")
+                    catalog_db.note_host_probe(self.url, ok=False)
             elif not self._stop_flag and (stalls >= 2 or ttfb_ms > 4500 or (elapsed >= 6.0 and avg_kbps < 450.0)):
+                catalog_db.note_host_probe(self.url, ok=True)
                 health_registry.record_feedback(
                     url=self.url,
                     event="stall",
@@ -514,6 +1215,7 @@ class StreamRelay:
                     ttfb_ms=ttfb_ms,
                 )
             elif not self._stop_flag and elapsed >= 10.0 and stalls == 0 and avg_kbps >= 450.0:
+                catalog_db.note_host_probe(self.url, ok=True)
                 health_registry.record_feedback(
                     url=self.url,
                     event="ok",
@@ -530,45 +1232,105 @@ class StreamRelay:
             if logo and not self.logo:
                 self.logo = logo.strip()
 
-    def subscribe(self, preview: bool = False) -> int:
+    def subscribe(
+        self,
+        preview: bool = False,
+        device_id: str = DEFAULT_DEVICE_ID,
+        viewer_meta: Optional[Dict[str, str]] = None,
+    ) -> int:
         with self.lock:
             self.subscribers += 1
             if not preview:
                 self.real_subscribers += 1
                 self._saw_real_subscriber = True
+                self._upstream_alive_ts = time.time()
+                dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+                self._device_subs[dev] = int(self._device_subs.get(dev) or 0) + 1
+                self._seen_devices.add(dev)
+                if viewer_meta:
+                    raw_dev = viewer_meta.get("device_id") or dev
+                    stream_tracker.touch_viewer(
+                        raw_dev,
+                        account_id=viewer_meta.get("account_id") or "",
+                        account_name=viewer_meta.get("account_name") or "",
+                        device_id=raw_dev,
+                        client=viewer_meta.get("client") or "",
+                        title=self.name or "IPTV",
+                        kind="iptv",
+                        group=self.group or "",
+                        url=self.url,
+                        state="streaming",
+                    )
             self.empty_since = None
             if not self.chunks:
                 return 0
-            # Join just behind the live edge; replaying a fresh relay from seq 0
-            # made the TV show 6-10s of old video before jumping back.
+            # Prefer a recent video keyframe boundary (PAT+PMT+IDR) inside the ring buffer
+            # so connecting or reconnecting never starts mid-GOP with corrupt macroblocks.
             first_seq = self.chunks[0][0]
+            gops = getattr(self, "_gop_points", None)
+            if gops:
+                valid_gops = [gseq for gseq, _ in gops if gseq >= first_seq]
+                if valid_gops:
+                    target_edge = max(first_seq, self.seq - 2)
+                    behind_edge = [g for g in valid_gops if g <= target_edge]
+                    if behind_edge:
+                        return behind_edge[-1]
+                    return valid_gops[-1]
             return max(first_seq, self.seq - 2)
 
-    def unsubscribe(self, preview: bool = False) -> None:
+    def unsubscribe(
+        self,
+        preview: bool = False,
+        device_id: str = DEFAULT_DEVICE_ID,
+        viewer_device_id: str = "",
+    ) -> None:
         with self.lock:
             self.subscribers = max(0, self.subscribers - 1)
             if not preview:
                 self.real_subscribers = max(0, self.real_subscribers - 1)
+                dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+                cur = int(self._device_subs.get(dev) or 0) - 1
+                if cur > 0:
+                    self._device_subs[dev] = cur
+                else:
+                    self._device_subs.pop(dev, None)
+                if viewer_device_id:
+                    stream_tracker.clear_viewer(device_id=viewer_device_id)
             if self.subscribers == 0:
                 self.empty_since = time.time()
 
     def force_stop(self) -> None:
         self._stop_flag = True
         self._clean_stop = True
-        if self.proc:
-            unregister_stream(self.proc)
+        proc = self.proc
+        if proc:
+            unregister_stream(proc)
+            kill_process(proc)
 
-    def iter_chunks(self, start_seq: int, on_close=None, preview: bool = False):
+    def iter_chunks(self, start_seq: int, on_close=None, preview: bool = False, device_id: str = DEFAULT_DEVICE_ID):
         next_seq = start_seq
+        sent_gop_hdr = False
         try:
             while True:
                 batch = []
+                init_hdr = None
                 with self.cond:
                     while True:
                         if self.chunks:
                             oldest_seq = self.chunks[0][0]
                             if next_seq < oldest_seq:
                                 next_seq = oldest_seq
+                                gops = getattr(self, "_gop_points", None)
+                                if gops:
+                                    for gseq, _ in gops:
+                                        if gseq >= oldest_seq:
+                                            next_seq = gseq
+                                            break
+                            if not sent_gop_hdr:
+                                sent_gop_hdr = True
+                                hdrs = getattr(self, "_gop_headers", None)
+                                if hdrs:
+                                    init_hdr = hdrs.get(next_seq)
                             for cseq, cdata in self.chunks:
                                 if cseq >= next_seq:
                                     batch.append((cseq, cdata))
@@ -577,6 +1339,8 @@ class StreamRelay:
                         self.cond.wait(timeout=1.0)
                     if not batch and self.done:
                         break
+                if init_hdr:
+                    yield init_hdr
                 for cseq, cdata in batch:
                     next_seq = cseq + 1
                     yield cdata
@@ -586,7 +1350,7 @@ class StreamRelay:
             if on_close:
                 on_close()
             else:
-                self.unsubscribe(preview)
+                self.unsubscribe(preview, device_id=device_id)
 
 
 def active_viewer_count() -> int:
@@ -624,19 +1388,49 @@ def stop_idle_relays() -> int:
 
 
 def _get_or_create_relay(
-    url: str, name: str = "", group: str = "", logo: str = "", start_offset: float = 0.0
+    url: str,
+    name: str = "",
+    group: str = "",
+    logo: str = "",
+    start_offset: float = 0.0,
+    device_id: str = DEFAULT_DEVICE_ID,
 ) -> StreamRelay:
+    norm_dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+    stale_relays: List[StreamRelay] = []
     with _relays_lock:
         key = url if start_offset <= 0 else f"{url}|seek:{int(start_offset)}"
         relay = _active_relays.get(key)
         if relay is not None and not relay.done:
             relay.set_meta(name, group, logo)
             return relay
+        # When the same device jumps to a new seek offset on the same VOD URL,
+        # retire any previous seek relays for that URL that no other device uses
+        # so rapid scrubbing does not exhaust the IPTV provider's connection limit.
+        if start_offset > 0:
+            for r_key, r_obj in list(_active_relays.items()):
+                if r_key == key or getattr(r_obj, "url", None) != url:
+                    continue
+                with r_obj.lock:
+                    dev_subs = getattr(r_obj, "_device_subs", {}) or {}
+                    other_active = any(c > 0 and d != norm_dev for d, c in dev_subs.items())
+                    only_this_dev = (getattr(r_obj, "device_id", norm_dev) == norm_dev) or not dev_subs
+                if not other_active and (only_this_dev or int(dev_subs.get(norm_dev, 0)) > 0):
+                    _active_relays.pop(r_key, None)
+                    stale_relays.append(r_obj)
         print(f"Splicing and proxying (shared relay): {url} seek={int(start_offset)}")
-        relay = StreamRelay(url, name=name, group=group, logo=logo, start_offset=start_offset)
+        relay = StreamRelay(
+            url,
+            name=name,
+            group=group,
+            logo=logo,
+            start_offset=start_offset,
+            device_id=device_id,
+        )
         relay.key = key
         _active_relays[key] = relay
-        return relay
+    for stale in stale_relays:
+        stale.force_stop()
+    return relay
 
 
 @stream_bp.route('/api/iptv/duration', methods=['GET'])
@@ -659,7 +1453,7 @@ def media_duration():
         out = subprocess.check_output(
             [
                 "ffprobe", "-v", "error",
-                "-user_agent", "VLC/3.0.18 LibVLC/3.0.18",
+                "-user_agent", _VOD_BROWSER_UA,
                 "-rw_timeout", "6000000",
                 "-show_entries", "format=duration",
                 "-of", "default=nw=1:nk=1",
@@ -683,8 +1477,886 @@ def media_duration():
     return jsonify({"duration": duration}), 200
 
 
-@stream_bp.route('/stream.ts')
-@stream_bp.route('/stream.mp4')
+def _build_direct_vod_fmp4_cmd(
+    target_url: str,
+    start_offset: float = 0.0,
+    v_codec: str = "",
+    a_codec: str = "",
+) -> List[str]:
+    """Single-stage direct VOD -> fragmented MP4 remux (no MPEG-TS or +genpts drift)."""
+    cmd = [
+        get_ffmpeg_binary(),
+        '-hide_banner',
+        '-loglevel', 'warning',
+        '-reconnect', '1',
+        '-reconnect_streamed', '1',
+        '-reconnect_delay_max', '3',
+        '-reconnect_on_http_error', '5xx',
+        '-timeout', '8000000',
+        '-rw_timeout', '8000000',
+    ]
+    if start_offset > 0:
+        cmd.extend(['-ss', str(int(start_offset))])
+    cmd.extend([
+        '-probesize', '800000',
+        '-analyzeduration', '1200000',
+        '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        '-i', target_url,
+        '-map', '0:v:0?',
+        '-map', '0:a:0?',
+    ])
+    if v_codec and v_codec not in ('h264', 'vp8', 'vp9', 'av1'):
+        cmd.extend(['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p'])
+    else:
+        cmd.extend(['-c:v', 'copy'])
+    if a_codec and a_codec not in ('aac', 'mp3', 'opus'):
+        cmd.extend(['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-af', 'aresample=async=1:first_pts=0'])
+    else:
+        cmd.extend(['-c:a', 'copy'])
+    cmd.extend([
+        '-avoid_negative_ts', 'make_zero',
+        '-max_muxing_queue_size', '1024',
+        '-f', 'mp4',
+        '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        'pipe:1',
+    ])
+    return cmd
+
+
+def _current_viewer_meta() -> Dict[str, str]:
+    """Capture account and physical device info from current Flask request context."""
+    dev = resolve_device_id(request)
+    acct_id = ""
+    acct_name = ""
+    try:
+        from flask import g, has_request_context
+        if has_request_context():
+            tok = getattr(g, "access_token", None)
+            if isinstance(tok, dict):
+                acct_id = str(tok.get("id") or "").strip()
+                acct_name = str(tok.get("name") or "").strip()
+    except Exception:
+        pass
+    client = "tv" if dev.startswith("tv-") else ("web" if dev.startswith("web-") else "")
+    return {
+        "device_id": dev,
+        "account_id": acct_id,
+        "account_name": acct_name,
+        "client": client,
+    }
+
+
+def _parse_byte_range_header(value: str):
+    """Parse a single HTTP byte-range header into (kind, start, end/length) or None."""
+    raw = (value or "").strip()
+    if not raw or not raw.lower().startswith("bytes="):
+        return None
+    spec = raw[6:].strip()
+    if not spec or "," in spec or "-" not in spec:
+        return None
+    left, right = spec.split("-", 1)
+    left = left.strip()
+    right = right.strip()
+    try:
+        if left == "":
+            if not right:
+                return None
+            suffix_len = int(right)
+            if suffix_len <= 0:
+                return None
+            return ("suffix", None, suffix_len)
+        start = int(left)
+        if start < 0:
+            return None
+        if right == "":
+            return ("open", start, None)
+        end = int(right)
+        if end < start:
+            return None
+        return ("closed", start, end)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_content_range_header(value: str):
+    """Parse 'bytes START-END/TOTAL' into (start, end, total_or_None) or None."""
+    m = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", value or "", re.I)
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = None if m.group(3) == "*" else int(m.group(3))
+    if end < start:
+        return None
+    if total is not None and total > 0 and end >= total:
+        end = total - 1
+    return start, end, total
+
+
+_VOD_STITCH_WORKERS = 4
+_VOD_STITCH_WINDOW = 1024 * 1024
+_VOD_STITCH_PREFETCH = 8 * 1024 * 1024
+_VOD_STITCH_CHUNK = 32768
+
+
+def _vod_stitch_window_allowed(idx: int, next_read_pos: int, body_start: int, window_size: int, prefetch_bytes: int) -> bool:
+    """Slow start for the parallel prefetch: only the first two windows fetch
+    before the first window was delivered to the client.
+
+    Launching all 4 workers right away splits a constrained uplink (weak Wi-Fi
+    or Cloudflare tunnel) across 4 MiB while the browser is still waiting for
+    the ~1.3 MiB moov atom, multiplying time-to-loadedmetadata/seek by 2-4x.
+    """
+    win_start = body_start + idx * window_size
+    if win_start > next_read_pos + prefetch_bytes - 1:
+        return False
+    if idx >= 2 and next_read_pos < body_start + window_size:
+        return False
+    return True
+
+
+def _stream_vod_passthrough(
+    url: str,
+    device_id: str,
+    name: str,
+    group: str,
+    logo: str,
+    preview: bool,
+    viewer_meta: Optional[Dict[str, str]] = None,
+) -> Optional[Response]:
+    """Direct HTTP Range-capable MP4/WebM proxy with 429 retry, Range stitching
+    and parallel read-ahead prefetch.
+
+    Some CDN edges close long responses after ~1-2 MB even with Accept-Ranges.
+    Forwarding that truncation to the browser forces a new HTTP request and a
+    visible rebuffer every few seconds; this proxy stitches sequential upstream
+    Range requests transparently and prefetches windows in parallel so playback
+    keeps enough headroom above the real-time bitrate.
+    """
+    range_hdr = (request.headers.get('Range') or '').strip()
+    client_range = _parse_byte_range_header(range_hdr) if range_hdr else None
+    is_head = (request.method == 'HEAD')
+    hdrs = {
+        'User-Agent': _VOD_BROWSER_UA,
+        'Accept-Encoding': 'identity',
+        'Connection': 'keep-alive',
+    }
+    if is_head:
+        if range_hdr:
+            hdrs['Range'] = range_hdr
+    else:
+        hdrs['Range'] = range_hdr if range_hdr else 'bytes=0-'
+
+    upstream_resp = None
+    last_err = None
+    retry_delays = (0.0, 0.55, 1.25, 2.0)
+    method = 'HEAD' if is_head else 'GET'
+    cached_final = _get_cached_vod_final_url(url)
+    if cached_final:
+        try:
+            req = urllib.request.Request(cached_final, headers=hdrs, method=method)
+            resp = urllib.request.urlopen(req, timeout=14, context=_SSL_CTX)
+            resp_cl = str((resp.headers.get('Content-Length') if resp.headers else '') or '').strip()
+            if resp.status in (200, 206) and not (resp_cl == '0' and resp.status == 200):
+                upstream_resp = resp
+                try:
+                    final_now = resp.geturl() or cached_final
+                    _remember_vod_final_url(url, final_now)
+                except Exception:
+                    pass
+            else:
+                resp.close()
+                if resp_cl == '0':
+                    _forget_vod_final_url(url, cached_final)
+        except urllib.error.HTTPError as he:
+            if he.code == 416:
+                hdr_out = {'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*'}
+                cr = he.headers.get('Content-Range') if he.headers else None
+                if cr:
+                    hdr_out['Content-Range'] = cr
+                he.close()
+                return Response(b'', status=416, headers=hdr_out)
+            last_err = he
+            try:
+                he.close()
+            except Exception:
+                pass
+            _forget_vod_final_url(url, cached_final)
+        except Exception as exc:
+            last_err = exc
+            _forget_vod_final_url(url, cached_final)
+
+    if upstream_resp is None:
+        for cand in _candidate_upstream_urls(url):
+            for attempt_idx, delay_s in enumerate(retry_delays):
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                try:
+                    req = urllib.request.Request(cand, headers=hdrs, method=method)
+                    resp = urllib.request.urlopen(req, timeout=14, context=_SSL_CTX)
+                    resp_cl = str((resp.headers.get('Content-Length') if resp.headers else '') or '').strip()
+                    if resp.status in (200, 206) and not (resp_cl == '0' and resp.status == 200):
+                        upstream_resp = resp
+                        try:
+                            final_now = resp.geturl() or cand
+                            _remember_vod_final_url(url, final_now)
+                        except Exception:
+                            pass
+                        break
+                    resp.close()
+                    if resp_cl == '0' and resp.status == 200:
+                        last_err = RuntimeError("empty VOD body (Content-Length: 0)")
+                        if attempt_idx < len(retry_delays) - 1:
+                            continue
+                        break
+                except urllib.error.HTTPError as he:
+                    if he.code == 416:
+                        hdr_out = {'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*'}
+                        cr = he.headers.get('Content-Range') if he.headers else None
+                        if cr:
+                            hdr_out['Content-Range'] = cr
+                        he.close()
+                        return Response(b'', status=416, headers=hdr_out)
+                    last_err = he
+                    try:
+                        he.close()
+                    except Exception:
+                        pass
+                    if he.code in (429, 503) and attempt_idx < len(retry_delays) - 1:
+                        continue
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if attempt_idx < len(retry_delays) - 1:
+                        continue
+                    break
+            if upstream_resp is not None:
+                break
+
+    if upstream_resp is None:
+        if last_err:
+            print(f"[IPTV Direct VOD] passthrough failed ({last_err}) for {url[:70]}")
+        err_code = int(getattr(last_err, "code", 0) or 0) if isinstance(last_err, urllib.error.HTTPError) else 0
+        if err_code in (404, 410):
+            _record_vod_status(url, status_code=err_code, ok=False)
+            catalog_db.note_host_probe(url, ok=False, status_code=err_code)
+            health_registry.record_feedback(url=url, event="error")
+            return Response(b"", status=err_code, headers={"Access-Control-Allow-Origin": "*"})
+        return None
+
+    _record_vod_status(url, ok=True)
+    status_code = int(getattr(upstream_resp, 'status', 200) or 200)
+    up_ct = (upstream_resp.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+    path_low = urllib.parse.urlsplit(url).path.lower()
+    if not up_ct or 'octet-stream' in up_ct or 'text/' in up_ct:
+        ctype = 'video/webm' if path_low.endswith('.webm') else 'video/mp4'
+    else:
+        ctype = up_ct
+
+    out_headers = {
+        'Content-Type': ctype,
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'X-Accel-Buffering': 'no',
+        'Access-Control-Allow-Origin': '*',
+        'Content-Disposition': 'inline; filename="stream.mp4"',
+    }
+
+    stitch = None
+    response_status = status_code
+    response_cr = ''
+    if (not is_head) and status_code == 206 and ((not range_hdr) or (client_range is not None)):
+        up_cr = _parse_content_range_header(upstream_resp.headers.get('Content-Range') or '')
+        if up_cr:
+            up_start, up_end, total = up_cr
+            if total and total > 0:
+                if not range_hdr:
+                    body_start = up_start
+                    body_end = total - 1
+                    response_status = 200
+                else:
+                    kind, req_start, req_end = client_range
+                    if kind == 'suffix':
+                        body_start = up_start
+                        body_end = up_end
+                    else:
+                        body_start = req_start
+                        body_end = (total - 1) if kind == 'open' else min(req_end, total - 1)
+                    response_status = 206
+                    response_cr = f"bytes {body_start}-{body_end}/{total}"
+                if body_start == up_start and total > body_start and body_end >= body_start:
+                    stitch = (body_start, body_end)
+
+    if stitch is not None:
+        body_start, body_end = stitch
+        out_headers['Accept-Ranges'] = 'bytes'
+        out_headers['Content-Length'] = str(body_end - body_start + 1)
+        if response_status == 206:
+            out_headers['Content-Range'] = response_cr
+        else:
+            out_headers.pop('Content-Range', None)
+    else:
+        if upstream_resp.headers.get('Accept-Ranges'):
+            out_headers['Accept-Ranges'] = upstream_resp.headers.get('Accept-Ranges')
+        elif status_code == 206 or upstream_resp.headers.get('Content-Length'):
+            out_headers['Accept-Ranges'] = 'bytes'
+        else:
+            out_headers['Accept-Ranges'] = 'none'
+        if upstream_resp.headers.get('Content-Length'):
+            out_headers['Content-Length'] = upstream_resp.headers.get('Content-Length')
+        if upstream_resp.headers.get('Content-Range'):
+            out_headers['Content-Range'] = upstream_resp.headers.get('Content-Range')
+
+    if is_head:
+        try:
+            upstream_resp.close()
+        except Exception:
+            pass
+        head_resp = Response(b'', status=status_code, headers=out_headers, mimetype=ctype)
+        # Werkzeug recomputes Content-Length=0 for an empty body; preserve the
+        # upstream length for HEAD probes.
+        if out_headers.get('Content-Length'):
+            head_resp.headers['Content-Length'] = out_headers['Content-Length']
+        return head_resp
+
+    vod_host = _track_vod_host_enter(url)
+    vod_released = [False]
+
+    def release_vod_host():
+        if not vod_released[0]:
+            vod_released[0] = True
+            _track_vod_host_exit(vod_host)
+
+    start_wall = time.time()
+    bytes_sent = [0]
+    reported_watch_sec = [0.0]
+    if (not preview) and viewer_meta and (name or group):
+        v_key = viewer_meta.get("device_id") or device_id
+        stream_tracker.touch_viewer(
+            v_key,
+            account_id=viewer_meta.get("account_id") or "",
+            account_name=viewer_meta.get("account_name") or "",
+            device_id=viewer_meta.get("device_id") or device_id,
+            client=viewer_meta.get("client") or "",
+            title=name or "VOD",
+            kind="vod",
+            group=group or "",
+            url=url,
+            state="playing",
+        )
+
+    def flush_watch(force_final: bool = False):
+        if preview or bytes_sent[0] < 524288:
+            return
+        catalog_db.note_host_probe(url, ok=True)
+        elapsed = time.time() - start_wall
+        if elapsed < MIN_WATCH_SESSION_SEC:
+            return
+        delta = elapsed - reported_watch_sec[0]
+        if (force_final and delta >= 1.0) or ((not force_final) and delta >= 15.0):
+            first_tick = (reported_watch_sec[0] <= 0.0)
+            reported_watch_sec[0] = elapsed
+            try:
+                record_iptv_watch(
+                    url,
+                    delta,
+                    name=name,
+                    group=group,
+                    logo=logo,
+                    new_session=(first_tick and (not range_hdr or range_hdr.startswith('bytes=0-'))),
+                    device_id=device_id,
+                )
+            except Exception:
+                pass
+
+    if stitch is None:
+        closed_flag = [False]
+        read_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=96)
+
+        def close_upstream():
+            if closed_flag[0]:
+                return
+            closed_flag[0] = True
+            try:
+                upstream_resp.close()
+            except Exception:
+                pass
+            # Unblock reader thread immediately so single-slot provider TCP sockets free cleanly.
+            while not read_q.empty():
+                try:
+                    read_q.get_nowait()
+                except Exception:
+                    break
+            try:
+                read_q.put_nowait(None)
+            except Exception:
+                pass
+            flush_watch(force_final=True)
+            release_vod_host()
+
+        def reader_loop():
+            try:
+                while not closed_flag[0]:
+                    chunk = upstream_resp.read(131072)
+                    if not chunk:
+                        break
+                    while not closed_flag[0]:
+                        try:
+                            read_q.put(chunk, timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
+            except Exception:
+                pass
+            finally:
+                while not closed_flag[0]:
+                    try:
+                        read_q.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+
+        threading.Thread(target=reader_loop, daemon=True).start()
+
+        def gen_direct():
+            try:
+                while not closed_flag[0]:
+                    chunk = read_q.get()
+                    if chunk is None:
+                        break
+                    bytes_sent[0] += len(chunk)
+                    flush_watch(force_final=False)
+                    yield chunk
+            except (GeneratorExit, Exception):
+                pass
+            finally:
+                close_upstream()
+
+        resp_obj = Response(gen_direct(), status=status_code, headers=out_headers, mimetype=ctype)
+        resp_obj.call_on_close(close_upstream)
+        return resp_obj
+
+    # Stitched Range mode: sequential bytes for the browser, parallel upstream windows.
+    body_start, body_end = stitch
+    total_len = body_end - body_start + 1
+    window_size = _VOD_STITCH_WINDOW
+    prefetch_bytes = _VOD_STITCH_PREFETCH
+    num_windows = (total_len + window_size - 1) // window_size
+    workers_count = min(_VOD_STITCH_WORKERS, num_windows)
+    candidates = _candidate_upstream_urls(url)
+
+    cond = threading.Condition()
+    closed_flag = [False]
+    fatal_error = [False]
+    buffered: Dict[int, bytes] = {}
+    next_read = [body_start]
+    next_window = [0]
+    preopened = {0: upstream_resp}
+    active_resps = {upstream_resp}
+    active_workers = [workers_count]
+
+    def _close_resp(resp_obj):
+        if resp_obj is None:
+            return
+        with cond:
+            active_resps.discard(resp_obj)
+        try:
+            resp_obj.close()
+        except Exception:
+            pass
+
+    def _register_resp(resp_obj):
+        with cond:
+            if closed_flag[0] or fatal_error[0]:
+                try:
+                    resp_obj.close()
+                except Exception:
+                    pass
+                return False
+            active_resps.add(resp_obj)
+            return True
+
+    def _mark_fatal(reason: str = ""):
+        with cond:
+            if not fatal_error[0]:
+                fatal_error[0] = True
+                if reason:
+                    print(f"[IPTV Direct VOD] upstream range stall ({reason}) for {url[:70]}")
+            resps = list(active_resps)
+            cond.notify_all()
+        for r in resps:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    def open_range_range(f: int, win_end: int):
+        deadline = time.time() + 25.0
+        max_attempts = 16
+        attempt = 0
+        delay = 0.15
+        while attempt < max_attempts and time.time() < deadline:
+            attempt += 1
+            with cond:
+                if closed_flag[0] or fatal_error[0]:
+                    return None
+            req_hdrs = {
+                'User-Agent': _VOD_BROWSER_UA,
+                'Accept-Encoding': 'identity',
+                'Connection': 'keep-alive',
+                'Range': f"bytes={f}-{win_end}",
+            }
+            stop_trying = False
+            # Prefer the redirect-resolved final URL: redirect chains add 1-4s
+            # per request and throttle hard when several ranges fetch in parallel.
+            hint = _get_cached_vod_final_url(url)
+            if hint:
+                resp_obj = None
+                try:
+                    req = urllib.request.Request(hint, headers=req_hdrs, method='GET')
+                    resp_obj = urllib.request.urlopen(req, timeout=10, context=_SSL_CTX)
+                    st = int(getattr(resp_obj, 'status', 200) or 200)
+                    resp_cl = str((resp_obj.headers.get('Content-Length') if getattr(resp_obj, 'headers', None) else '') or '').strip()
+                    if st in (200, 206) and not (st == 200 and f > 0) and not (st == 200 and resp_cl == '0'):
+                        try:
+                            final_now = resp_obj.geturl() or hint
+                            _remember_vod_final_url(url, final_now)
+                        except Exception:
+                            pass
+                        if _register_resp(resp_obj):
+                            return resp_obj
+                        return None
+                    _close_resp(resp_obj)
+                    resp_obj = None
+                    if st == 200 and resp_cl == '0':
+                        _forget_vod_final_url(url, hint)
+                    elif st in (200, 401, 403, 404, 410) or (st == 200 and f > 0):
+                        _forget_vod_final_url(url, hint)
+                except urllib.error.HTTPError as he:
+                    code = int(getattr(he, 'code', 0) or 0)
+                    try:
+                        he.close()
+                    except Exception:
+                        pass
+                    _forget_vod_final_url(url, hint)
+                    if code == 416:
+                        stop_trying = True
+                except Exception:
+                    _forget_vod_final_url(url, hint)
+            if stop_trying:
+                return None
+            try:
+                req = urllib.request.Request(candidates[0], headers=req_hdrs, method='GET')
+                resp_obj = urllib.request.urlopen(req, timeout=10, context=_SSL_CTX)
+                st = int(getattr(resp_obj, 'status', 200) or 200)
+                resp_cl = str((resp_obj.headers.get('Content-Length') if getattr(resp_obj, 'headers', None) else '') or '').strip()
+                if st in (200, 206):
+                    if (st == 200 and f > 0) or (st == 200 and resp_cl == '0'):
+                        _close_resp(resp_obj)
+                    else:
+                        try:
+                            final_now = resp_obj.geturl() or candidates[0]
+                            _remember_vod_final_url(url, final_now)
+                        except Exception:
+                            pass
+                        if _register_resp(resp_obj):
+                            return resp_obj
+                        return None
+                else:
+                    _close_resp(resp_obj)
+            except urllib.error.HTTPError as he:
+                code = int(getattr(he, 'code', 0) or 0)
+                try:
+                    he.close()
+                except Exception:
+                    pass
+                if code in (404, 410, 416):
+                    stop_trying = True
+            except Exception:
+                pass
+            if stop_trying:
+                return None
+            sleep_s = min(delay, max(0.0, deadline - time.time()))
+            if sleep_s <= 0:
+                break
+            sleep_until = time.time() + sleep_s
+            while time.time() < sleep_until:
+                with cond:
+                    if closed_flag[0] or fatal_error[0]:
+                        return None
+                time.sleep(0.05)
+            delay = min(1.5, delay * 1.5)
+        return None
+
+    def fetch_window(win_start: int, preopened_resp):
+        win_end = min(win_start + window_size - 1, body_end)
+        f = win_start
+        resp_obj = preopened_resp
+        last_progress = time.time()
+        no_progress_reads = 0
+        try:
+            while f <= win_end:
+                with cond:
+                    stop_now = closed_flag[0] or fatal_error[0]
+                if stop_now:
+                    _close_resp(resp_obj)
+                    return
+                if resp_obj is None:
+                    resp_obj = open_range_range(f, win_end)
+                    if resp_obj is None:
+                        with cond:
+                            was_closed = closed_flag[0]
+                        if not was_closed:
+                            _mark_fatal(f"range {f}-{win_end} rejected")
+                        return
+                try:
+                    n = min(_VOD_STITCH_CHUNK, win_end - f + 1)
+                    chunk = resp_obj.read(n)
+                except Exception:
+                    _close_resp(resp_obj)
+                    resp_obj = None
+                    no_progress_reads += 1
+                    time.sleep(min(0.5, 0.05 * no_progress_reads))
+                    continue
+                if not chunk:
+                    _close_resp(resp_obj)
+                    resp_obj = None
+                    no_progress_reads += 1
+                    if (time.time() - last_progress) > 15.0:
+                        _mark_fatal(f"no progress at {f}")
+                        return
+                    time.sleep(min(0.5, 0.05 * no_progress_reads))
+                    continue
+                no_progress_reads = 0
+                stop_after = False
+                with cond:
+                    if closed_flag[0]:
+                        stop_after = True
+                    else:
+                        if f not in buffered:
+                            buffered[f] = chunk
+                        f += len(chunk)
+                        last_progress = time.time()
+                        cond.notify_all()
+                        stop_after = fatal_error[0]
+                if stop_after:
+                    _close_resp(resp_obj)
+                    return
+        finally:
+            _close_resp(resp_obj)
+
+    def worker_loop():
+        try:
+            while True:
+                with cond:
+                    while True:
+                        if closed_flag[0] or fatal_error[0]:
+                            return
+                        if next_window[0] >= num_windows:
+                            return
+                        idx = next_window[0]
+                        if not _vod_stitch_window_allowed(
+                            idx, next_read[0], body_start, window_size, prefetch_bytes
+                        ):
+                            cond.wait(0.5)
+                            continue
+                        win_start = body_start + idx * window_size
+                        next_window[0] += 1
+                        pre = preopened.pop(idx, None)
+                        break
+                fetch_window(win_start, pre)
+        finally:
+            with cond:
+                active_workers[0] -= 1
+                cond.notify_all()
+
+    def close_stitch():
+        with cond:
+            if closed_flag[0]:
+                return
+            closed_flag[0] = True
+            resps = list(active_resps)
+            active_resps.clear()
+            buffered.clear()
+            cond.notify_all()
+        for r in resps:
+            try:
+                r.close()
+            except Exception:
+                pass
+        flush_watch(force_final=True)
+        release_vod_host()
+
+    def gen_stitched():
+        try:
+            while True:
+                with cond:
+                    while True:
+                        if closed_flag[0]:
+                            return
+                        chunk = buffered.pop(next_read[0], None)
+                        if chunk is not None:
+                            next_read[0] += len(chunk)
+                            cond.notify_all()
+                            break
+                        if active_workers[0] <= 0 or fatal_error[0]:
+                            return
+                        cond.wait(0.5)
+                bytes_sent[0] += len(chunk)
+                flush_watch(force_final=False)
+                yield chunk
+        except (GeneratorExit, Exception):
+            pass
+        finally:
+            close_stitch()
+
+    for _ in range(workers_count):
+        threading.Thread(target=worker_loop, daemon=True).start()
+
+    resp_obj = Response(gen_stitched(), status=response_status, headers=out_headers, mimetype=ctype)
+    resp_obj.call_on_close(close_stitch)
+    return resp_obj
+
+def _stream_vod_fmp4(
+    url: str,
+    device_id: str,
+    name: str,
+    group: str,
+    logo: str,
+    preview: bool,
+    start_sec: float = 0.0,
+    force_probe: bool = False,
+    viewer_meta: Optional[Dict[str, str]] = None,
+) -> Response:
+    """Single-stage direct VOD -> fragmented MP4 remux (for seek/MKV/codec fallback)."""
+    v_codec, a_codec = ("", "")
+    path_low = urllib.parse.urlsplit(url).path.lower()
+    if force_probe or (not path_low.endswith(('.mp4', '.m4v'))):
+        v_codec, a_codec = _probe_vod_codecs(url)
+    else:
+        with _duration_lock:
+            cached = _codec_cache.get(url)
+        if cached:
+            v_codec, a_codec = cached[0], cached[1]
+
+    cmd = _build_direct_vod_fmp4_cmd(url, start_offset=start_sec, v_codec=v_codec, a_codec=a_codec)
+    popen_kwargs = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
+    if os.name != 'nt':
+        popen_kwargs['start_new_session'] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    register_stream(proc)
+    vod_host = _track_vod_host_enter(url)
+    vod_released = [False]
+    err_lines: deque = deque(maxlen=6)
+
+    def drain_stderr():
+        try:
+            if proc.stderr:
+                for raw in proc.stderr:
+                    ln = raw.decode('utf-8', errors='ignore').strip()
+                    if ln:
+                        err_lines.append(ln)
+        except Exception:
+            pass
+
+    threading.Thread(target=drain_stderr, daemon=True).start()
+
+    vod_host = _track_vod_host_enter(url)
+    vod_released = [False]
+
+    def release_vod_host():
+        if not vod_released[0]:
+            vod_released[0] = True
+            _track_vod_host_exit(vod_host)
+
+    start_wall = time.time()
+    bytes_sent = [0]
+    reported_watch_sec = [0.0]
+    cleaned = [False]
+    if (not preview) and viewer_meta and (name or group):
+        v_key = viewer_meta.get("device_id") or device_id
+        stream_tracker.touch_viewer(
+            v_key,
+            account_id=viewer_meta.get("account_id") or "",
+            account_name=viewer_meta.get("account_name") or "",
+            device_id=viewer_meta.get("device_id") or device_id,
+            client=viewer_meta.get("client") or "",
+            title=name or "VOD",
+            kind="vod",
+            group=group or "",
+            url=url,
+            state="playing",
+        )
+
+    def flush_fmp4_watch(force_final: bool = False):
+        if preview or bytes_sent[0] < 524288:
+            return
+        catalog_db.note_host_probe(url, ok=True)
+        elapsed = time.time() - start_wall
+        if elapsed < MIN_WATCH_SESSION_SEC:
+            return
+        delta = elapsed - reported_watch_sec[0]
+        if (force_final and delta >= 1.0) or ((not force_final) and delta >= 15.0):
+            first_tick = (reported_watch_sec[0] <= 0.0)
+            reported_watch_sec[0] = elapsed
+            try:
+                record_iptv_watch(
+                    url,
+                    delta,
+                    name=name,
+                    group=group,
+                    logo=logo,
+                    new_session=(first_tick and start_sec <= 0),
+                    device_id=device_id,
+                )
+            except Exception:
+                pass
+
+    def cleanup_proc():
+        if cleaned[0]:
+            return
+        cleaned[0] = True
+        unregister_stream(proc)
+        kill_process(proc)
+        if not vod_released[0]:
+            vod_released[0] = True
+            _track_vod_host_exit(vod_host)
+        if bytes_sent[0] == 0:
+            if err_lines:
+                print(f"[IPTV Direct fMP4 Error] {url[:80]} -> {' | '.join(err_lines)}")
+            catalog_db.note_host_probe(url, ok=False)
+            if not preview:
+                health_registry.record_feedback(url=url, event="error")
+        flush_fmp4_watch(force_final=True)
+
+    def gen_fmp4():
+        read_chunk = getattr(proc.stdout, 'read1', proc.stdout.read)
+        try:
+            while True:
+                data = read_chunk(32768)
+                if not data:
+                    break
+                bytes_sent[0] += len(data)
+                flush_fmp4_watch(force_final=False)
+                yield data
+        except GeneratorExit:
+            pass
+        finally:
+            cleanup_proc()
+
+    response = Response(gen_fmp4(), mimetype='video/mp4')
+    response.call_on_close(cleanup_proc)
+    response.headers['Content-Disposition'] = 'inline; filename="stream.mp4"'
+    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    response.headers['X-Accel-Buffering'] = 'no'
+    response.headers['Accept-Ranges'] = 'none'
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    return response
+
+
+@stream_bp.route('/stream.ts', methods=['GET', 'HEAD'])
+@stream_bp.route('/stream.mp4', methods=['GET', 'HEAD'])
 def stream():
     b64_url = request.args.get('b64')
     if not b64_url:
@@ -703,6 +2375,7 @@ def stream():
 
     fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
     preview = (request.args.get('preview') == '1')
+    remux = (request.args.get('remux') == '1')
     name = (request.args.get('name') or '').strip()
     group = (request.args.get('group') or '').strip()
     logo = (request.args.get('logo') or '').strip()
@@ -710,26 +2383,93 @@ def stream():
         start_sec = max(0.0, float(request.args.get('start') or 0))
     except (TypeError, ValueError):
         start_sec = 0.0
-    relay = _get_or_create_relay(url, name=name, group=group, logo=logo, start_offset=start_sec)
-    start_seq = relay.subscribe(preview)
+    device_id = device_from_request(request)
+    viewer_meta = _current_viewer_meta()
+
+    chosen_url, swap_reason = _select_upstream_url(
+        url,
+        name=name,
+        start_sec=start_sec,
+        is_head=(request.method == 'HEAD'),
+        range_hdr=(request.headers.get('Range') or '').strip(),
+    )
+    if chosen_url is None:
+        if not preview and not _is_vod_url(url):
+            stream_tracker.mark_offline(url=url, reason="Servidor fora do ar (404)")
+        return Response(b"", status=404, headers={"Access-Control-Allow-Origin": "*"})
+    if chosen_url != url:
+        req_host = _host_of(url)
+        dst_host = _host_of(chosen_url)
+        if swap_reason == "dead_host":
+            print(f"[IPTV Mirror Swap] {req_host} -> {dst_host} ({name or url[:40]})")
+        else:
+            print(f"[IPTV Load Balancer] {req_host} -> {dst_host} ({name or url[:40]})")
+        url = chosen_url
+
+    if fmt == 'mp4' and _is_vod_url(url):
+        cached_dead = _get_cached_dead_vod(url)
+        if cached_dead:
+            return Response(b'', status=cached_dead, headers={'Access-Control-Allow-Origin': '*'})
+        if start_sec <= 0 and not remux and _is_direct_browser_vod_url(url):
+            direct_resp = _stream_vod_passthrough(
+                url,
+                device_id=device_id,
+                name=name,
+                group=group,
+                logo=logo,
+                preview=preview,
+                viewer_meta=viewer_meta,
+            )
+            if direct_resp is not None:
+                return direct_resp
+        if request.method == 'HEAD':
+            return Response(b'', status=200, headers={'Accept-Ranges': 'none', 'Access-Control-Allow-Origin': '*'}, mimetype='video/mp4')
+        pre_err = _ensure_vod_fmp4_reachable(url)
+        if pre_err:
+            return Response(b'', status=pre_err, headers={'Access-Control-Allow-Origin': '*'})
+        return _stream_vod_fmp4(
+            url,
+            device_id=device_id,
+            name=name,
+            group=group,
+            logo=logo,
+            preview=preview,
+            start_sec=start_sec,
+            force_probe=remux,
+            viewer_meta=viewer_meta,
+        )
+
+    relay = _get_or_create_relay(
+        url,
+        name=name,
+        group=group,
+        logo=logo,
+        start_offset=start_sec,
+        device_id=device_id,
+    )
+    start_seq = relay.subscribe(preview, device_id=device_id, viewer_meta=viewer_meta)
     unsub_done = [False]
+    v_dev_id = viewer_meta.get("device_id") or device_id
 
     def unsub_once():
         if not unsub_done[0]:
             unsub_done[0] = True
-            relay.unsubscribe(preview)
+            relay.unsubscribe(preview, device_id=device_id, viewer_device_id=v_dev_id)
 
     if fmt == 'mp4':
-        # Zero-CPU remux from shared MPEG-TS relay to fragmented MP4 for desktop Chrome /tv simulator
+        # Zero-CPU remux from shared MPEG-TS relay to fragmented MP4 for live TV / non-VOD web streams.
+        # Omit +genpts here: FFmpeg #1 already writes MPEG-TS timestamps and +genpts on B-frame
+        # MPEG-TS inputs can shift video PTS/DTS away from audio after stalls.
         cmd = [
             get_ffmpeg_binary(),
             '-hide_banner',
             '-loglevel', 'error',
-            '-fflags', '+genpts',
+            '-fflags', '+discardcorrupt',
             '-f', 'mpegts',
             '-i', 'pipe:0',
             '-c', 'copy',
             '-bsf:a', 'aac_adtstoasc',
+            '-avoid_negative_ts', 'make_zero',
             '-f', 'mp4',
             '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
             'pipe:1',
@@ -744,11 +2484,12 @@ def stream():
         def cleanup_mp4():
             stop_feed[0] = True
             unregister_stream(mp4_proc)
+            kill_process(mp4_proc)
             unsub_once()
 
         def feed_ts():
             try:
-                for chunk in relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview):
+                for chunk in relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview, device_id=device_id):
                     if stop_feed[0] or not mp4_proc.stdin:
                         break
                     mp4_proc.stdin.write(chunk)
@@ -781,7 +2522,7 @@ def stream():
         response.call_on_close(cleanup_mp4)
         response.headers['Content-Disposition'] = 'inline; filename="stream.mp4"'
     else:
-        response = Response(relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview), mimetype='video/MP2T')
+        response = Response(relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview, device_id=device_id), mimetype='video/MP2T')
         response.call_on_close(unsub_once)
         response.headers['Content-Disposition'] = 'inline; filename="stream.ts"'
 

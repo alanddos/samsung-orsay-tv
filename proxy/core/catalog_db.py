@@ -15,13 +15,16 @@ Schema summary:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -34,8 +37,10 @@ from core.channel_health import (
 )
 from core.sanitize import clean_public_url, clean_text, safe_urlopen
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
+_SCHEMA_LOCK = threading.RLock()
+_METADATA_VERSION = "v2"
 
 _CHANNEL_KINDS = ("live", "vod", "radio")
 
@@ -103,147 +108,202 @@ def ensure_schema(path: Optional[Path] = None) -> None:
     target = str(Path(path) if path else db_path())
     if target in _SCHEMA_READY:
         return
-    with _connect(path) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL DEFAULT ''
-            );
+    with _SCHEMA_LOCK:
+        if target in _SCHEMA_READY:
+            return
+        with _connect(path) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                );
 
-            CREATE TABLE IF NOT EXISTS sources (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_key TEXT NOT NULL UNIQUE,
-                label TEXT NOT NULL DEFAULT '',
-                url TEXT NOT NULL DEFAULT '',
-                kind_hint TEXT NOT NULL DEFAULT 'mixed',
-                priority INTEGER NOT NULL DEFAULT 0,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                raw_count INTEGER NOT NULL DEFAULT 0,
-                imported_count INTEGER NOT NULL DEFAULT 0,
-                duplicates_removed INTEGER NOT NULL DEFAULT 0,
-                last_import_at INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT ''
-            );
+                CREATE TABLE IF NOT EXISTS sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    kind_hint TEXT NOT NULL DEFAULT 'mixed',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    raw_count INTEGER NOT NULL DEFAULT 0,
+                    imported_count INTEGER NOT NULL DEFAULT 0,
+                    duplicates_removed INTEGER NOT NULL DEFAULT 0,
+                    last_import_at INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT ''
+                );
 
-            CREATE TABLE IF NOT EXISTS channels (
-                id TEXT PRIMARY KEY,
-                url TEXT NOT NULL UNIQUE,
-                name TEXT NOT NULL DEFAULT 'Canal',
-                name_norm TEXT NOT NULL DEFAULT '',
-                group_key TEXT NOT NULL DEFAULT '',
-                group_name TEXT NOT NULL DEFAULT 'Outros',
-                raw_group TEXT NOT NULL DEFAULT '',
-                quality TEXT NOT NULL DEFAULT 'Auto',
-                height INTEGER NOT NULL DEFAULT 0,
-                logo TEXT NOT NULL DEFAULT '',
-                tvg_id TEXT NOT NULL DEFAULT '',
-                source_key TEXT NOT NULL DEFAULT '',
-                source_name TEXT NOT NULL DEFAULT '',
-                kind TEXT NOT NULL DEFAULT 'live',
-                priority INTEGER NOT NULL DEFAULT 0,
-                host TEXT NOT NULL DEFAULT '',
-                port INTEGER NOT NULL DEFAULT 0,
-                active INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL DEFAULT 0
-            );
+                CREATE TABLE IF NOT EXISTS channels (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL DEFAULT 'Canal',
+                    name_norm TEXT NOT NULL DEFAULT '',
+                    group_key TEXT NOT NULL DEFAULT '',
+                    group_name TEXT NOT NULL DEFAULT 'Outros',
+                    raw_group TEXT NOT NULL DEFAULT '',
+                    quality TEXT NOT NULL DEFAULT 'Auto',
+                    height INTEGER NOT NULL DEFAULT 0,
+                    logo TEXT NOT NULL DEFAULT '',
+                    tvg_id TEXT NOT NULL DEFAULT '',
+                    source_key TEXT NOT NULL DEFAULT '',
+                    source_name TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'live',
+                    media_type TEXT NOT NULL DEFAULT 'live',
+                    audio TEXT NOT NULL DEFAULT '',
+                    codec TEXT NOT NULL DEFAULT '',
+                    year INTEGER NOT NULL DEFAULT 0,
+                    genre TEXT NOT NULL DEFAULT '',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    host TEXT NOT NULL DEFAULT '',
+                    port INTEGER NOT NULL DEFAULT 0,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
 
-            CREATE INDEX IF NOT EXISTS idx_channels_group
-                ON channels(active, group_name, name);
-            CREATE INDEX IF NOT EXISTS idx_channels_group_order
-                ON channels(active, group_name COLLATE NOCASE, priority,
-                            name COLLATE NOCASE);
-            CREATE INDEX IF NOT EXISTS idx_channels_kind
-                ON channels(active, kind);
-            CREATE INDEX IF NOT EXISTS idx_channels_quality
-                ON channels(active, quality);
-            CREATE INDEX IF NOT EXISTS idx_channels_source
-                ON channels(source_key);
-            CREATE INDEX IF NOT EXISTS idx_channels_host
-                ON channels(host, port);
-            CREATE INDEX IF NOT EXISTS idx_channels_name
-                ON channels(name);
-            CREATE INDEX IF NOT EXISTS idx_channels_priority_name
-                ON channels(active, priority, name);
+                CREATE INDEX IF NOT EXISTS idx_channels_group
+                    ON channels(active, group_name, name);
+                CREATE INDEX IF NOT EXISTS idx_channels_group_order
+                    ON channels(active, group_name COLLATE NOCASE, priority,
+                                name COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_channels_kind
+                    ON channels(active, kind);
+                CREATE INDEX IF NOT EXISTS idx_channels_quality
+                    ON channels(active, quality);
+                CREATE INDEX IF NOT EXISTS idx_channels_source
+                    ON channels(source_key);
+                CREATE INDEX IF NOT EXISTS idx_channels_host
+                    ON channels(host, port);
+                CREATE INDEX IF NOT EXISTS idx_channels_name
+                    ON channels(name);
+                CREATE INDEX IF NOT EXISTS idx_channels_priority_name
+                    ON channels(active, priority, name);
 
-            CREATE TABLE IF NOT EXISTS channel_health (
-                channel_id TEXT PRIMARY KEY,
-                url TEXT NOT NULL DEFAULT '',
-                name TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'unknown',
-                ok_plays INTEGER NOT NULL DEFAULT 0,
-                stalls INTEGER NOT NULL DEFAULT 0,
-                errors INTEGER NOT NULL DEFAULT 0,
-                avg_kbps REAL NOT NULL DEFAULT 0,
-                ttfb_ms INTEGER NOT NULL DEFAULT 0,
-                height INTEGER NOT NULL DEFAULT 0,
-                fail_streak INTEGER NOT NULL DEFAULT 0,
-                checked_at INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL DEFAULT 0
-            );
+                CREATE TABLE IF NOT EXISTS channel_health (
+                    channel_id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    ok_plays INTEGER NOT NULL DEFAULT 0,
+                    stalls INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    avg_kbps REAL NOT NULL DEFAULT 0,
+                    ttfb_ms INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    fail_streak INTEGER NOT NULL DEFAULT 0,
+                    checked_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
 
-            CREATE INDEX IF NOT EXISTS idx_health_checked
-                ON channel_health(checked_at);
-            CREATE INDEX IF NOT EXISTS idx_health_status
-                ON channel_health(status);
+                CREATE INDEX IF NOT EXISTS idx_health_checked
+                    ON channel_health(checked_at);
+                CREATE INDEX IF NOT EXISTS idx_health_status
+                    ON channel_health(status);
 
-            CREATE TABLE IF NOT EXISTS hosts (
-                host TEXT NOT NULL,
-                port INTEGER NOT NULL,
-                status TEXT NOT NULL DEFAULT 'unknown',
-                fail_count INTEGER NOT NULL DEFAULT 0,
-                last_ok INTEGER NOT NULL DEFAULT 0,
-                last_check INTEGER NOT NULL DEFAULT 0,
-                next_check INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(host, port)
-            );
-            """
-        )
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (str(SCHEMA_VERSION),),
-        )
-        # Tiny in-place migrations for DBs created by earlier builds.
-        cols = {
-            str(r[1]) for r in conn.execute("PRAGMA table_info(sources)").fetchall()
-        }
-        if "duplicates_removed" not in cols:
-            conn.execute(
-                "ALTER TABLE sources ADD COLUMN duplicates_removed "
-                "INTEGER NOT NULL DEFAULT 0"
+                CREATE TABLE IF NOT EXISTS hosts (
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    last_ok INTEGER NOT NULL DEFAULT 0,
+                    last_check INTEGER NOT NULL DEFAULT 0,
+                    next_check INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(host, port)
+                );
+
+                CREATE TABLE IF NOT EXISTS host_health (
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 80,
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    last_ok INTEGER NOT NULL DEFAULT 0,
+                    last_check INTEGER NOT NULL DEFAULT 0,
+                    next_check INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(host, port)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_host_health_bad
+                    ON host_health(status, next_check);
+                """
             )
-        ccols = {
-            str(r[1]) for r in conn.execute("PRAGMA table_info(channels)").fetchall()
-        }
-        if "name_norm" not in ccols:
             conn.execute(
-                "ALTER TABLE channels ADD COLUMN name_norm TEXT NOT NULL DEFAULT ''"
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(SCHEMA_VERSION),),
             )
-        if "group_key" not in ccols:
-            conn.execute(
-                "ALTER TABLE channels ADD COLUMN group_key TEXT NOT NULL DEFAULT ''"
-            )
+            # Tiny in-place migrations for DBs created by earlier builds.
+            cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(sources)").fetchall()
+            }
+            if "duplicates_removed" not in cols:
+                conn.execute(
+                    "ALTER TABLE sources ADD COLUMN duplicates_removed "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+            ccols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(channels)").fetchall()
+            }
+            if "name_norm" not in ccols:
+                conn.execute(
+                    "ALTER TABLE channels ADD COLUMN name_norm TEXT NOT NULL DEFAULT ''"
+                )
+            if "group_key" not in ccols:
+                conn.execute(
+                    "ALTER TABLE channels ADD COLUMN group_key TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_channels_group_key "
                 "ON channels(active, group_key, priority)"
             )
-        hcols = {
-            str(r[1])
-            for r in conn.execute("PRAGMA table_info(channel_health)").fetchall()
-        }
-        if "fail_streak" not in hcols:
+            for col_name, col_def in (
+                ("media_type", "TEXT NOT NULL DEFAULT 'live'"),
+                ("audio", "TEXT NOT NULL DEFAULT ''"),
+                ("codec", "TEXT NOT NULL DEFAULT ''"),
+                ("year", "INTEGER NOT NULL DEFAULT 0"),
+                ("genre", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in ccols:
+                    conn.execute(f"ALTER TABLE channels ADD COLUMN {col_name} {col_def}")
+            hcols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(channel_health)").fetchall()
+            }
+            if "fail_streak" not in hcols:
+                conn.execute(
+                    "ALTER TABLE channel_health ADD COLUMN fail_streak "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute(
-                "ALTER TABLE channel_health ADD COLUMN fail_streak "
-                "INTEGER NOT NULL DEFAULT 0"
+                "CREATE INDEX IF NOT EXISTS idx_channels_name_norm ON channels(name_norm)"
             )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_channels_name_norm ON channels(name_norm)"
-        )
-        conn.commit()
-    _SCHEMA_READY.add(target)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_active_name_norm ON channels(active, name_norm)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_host_active ON channels(host, active)"
+            )
+            # Run one-time backfill before creating metadata indexes so SQLite
+            # builds the new indexes in one sorted pass instead of per-row updates.
+            _backfill_metadata_if_needed(conn)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_media_type ON channels(active, media_type)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_audio ON channels(active, audio)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_codec ON channels(active, codec)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_genre ON channels(active, genre)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_year ON channels(active, year)"
+            )
+            conn.commit()
+        _SCHEMA_READY.add(target)
 
 
 def db_exists(path: Optional[Path] = None) -> bool:
@@ -318,6 +378,230 @@ def _host_port(url: str) -> Tuple[str, int]:
         return ("", 0)
 
 
+_SERIES_HINT_GROUP_RE = re.compile(
+    r"\b(?:s[eé]ries?|novelas?|doramas?|turcas?|crunch\w*|animes?|malha[cç][aã]o|mexicanas?)\b",
+    re.I,
+)
+_AUDIO_DUAL_RE = re.compile(r"\b(?:dual|multi[- ]?audio)\b", re.I)
+_AUDIO_LEG_RE = re.compile(r"(?:\[\s*l\s*\]|\bleg(?:endad[oa]s?|endas?|s)?\b)", re.I)
+_AUDIO_LEG_GROUP_RE = re.compile(r"legendad[oa]s?", re.I)
+_AUDIO_DUB_RE = re.compile(r"(?:\[\s*d\s*\]|\bdubl(?:ad[oa]s?)?\b)", re.I)
+_AUDIO_DUB_GROUP_RE = re.compile(r"dublad[oa]s?", re.I)
+_CODEC_HEVC_RE = re.compile(r"\b(?:h\.?\s*265|hevc|x265)\b", re.I)
+_YEAR_PARENS_RE = re.compile(r"[\(\[](19[2-9]\d|20[0-2]\d|2030)[\)\]]")
+_EPISODE_ANY_RE = re.compile(
+    r"\b(?:[st]\d{1,2}\s*e\d{1,3}|\d{1,2}\s*x\s*\d{1,3}|ep\.?\s*\d{1,3})\b",
+    re.I,
+)
+_GENRE_SYNONYMS = {
+    "netflix": "Netflix",
+    "amazon prime": "Prime Video",
+    "amazon prime video": "Prime Video",
+    "prime video": "Prime Video",
+    "globoplay": "Globoplay",
+    "novelas globoplay": "Globoplay",
+    "disney": "Disney+",
+    "disney plus": "Disney+",
+    "max": "Max",
+    "hbo max": "Max",
+    "hbo": "HBO",
+    "paramount": "Paramount+",
+    "paramount plus": "Paramount+",
+    "apple": "Apple TV+",
+    "apple plus": "Apple TV+",
+    "apple tv plus": "Apple TV+",
+    "star": "Star+",
+    "star plus": "Star+",
+    "discovery": "Discovery+",
+    "discovery plus": "Discovery+",
+    "crunchoroll": "Crunchyroll",
+    "crunchyroll": "Crunchyroll",
+    "directv": "DirecTV",
+    "dorama": "Doramas",
+    "doramas": "Doramas",
+    "turca": "Turcas",
+    "turcas": "Turcas",
+    "mexicanas": "Mexicanas",
+    "novela": "Novelas",
+    "novelas": "Novelas",
+    "acao": "Ação",
+    "comedia": "Comédia",
+    "drama": "Drama",
+    "dramas curtos": "Drama",
+    "terror": "Terror",
+    "suspense": "Suspense",
+    "animacao": "Animação",
+    "animadas": "Animação",
+    "ficcao": "Ficção",
+    "ficcao cientifica": "Ficção",
+    "lancamento": "Lançamentos",
+    "lancamentos": "Lançamentos",
+    "nacionais": "Nacionais",
+    "nacional": "Nacionais",
+    "familia": "Família",
+    "infantil": "Infantil",
+    "infantis": "Infantil",
+    "kids": "Infantil",
+    "esporte": "Esportes",
+    "esportes": "Esportes",
+    "ppv esportes": "Esportes",
+    "noticia": "Notícias",
+    "noticias": "Notícias",
+    "news": "Notícias",
+    "documentario": "Documentários",
+    "documentarios": "Documentários",
+    "adulto": "Adultos",
+    "adultos": "Adultos",
+    "xxx": "Adultos",
+    "religioso": "Religiosos",
+    "religiosos": "Religiosos",
+    "abertos": "Abertos",
+    "abertos geral": "Abertos",
+    "variedades": "Variedades",
+    "filmes e series": "Filmes e Séries",
+    "outras produtoras": "Outras Produtoras",
+    "legendados": "Legendados",
+    "legendadas": "Legendados",
+    "dublados": "Dublados",
+    "radios": "Rádios",
+    "radios fm": "Rádios",
+}
+
+
+def extract_genre_from_group(raw_group: str) -> str:
+    """Extract unified genre/platform tag from a raw M3U group-title."""
+    clean = "".join(ch for ch in str(raw_group or "") if ord(ch) <= 0x024F)
+    clean = clean.split(";")[0].strip()
+    plain = norm_text(clean)
+    if not plain:
+        return ""
+    tokens = [w for w in re.sub(r"[^a-z0-9\+]+", " ", plain).split() if w]
+    while tokens and tokens[0] in ("z", "canais", "canal", "filmes", "filme", "series", "serie", "coletanea", "coletaneas"):
+        tokens = tokens[1:]
+    while tokens and tokens[-1] in ("plus", "uhd", "4k", "vip", "24h", "fm") and len(tokens) > 1:
+        if tokens[-1] == "plus" and tokens[-2] in ("disney", "paramount", "apple", "star", "discovery"):
+            break
+        tokens = tokens[:-1]
+    if not tokens:
+        base_single = norm_text(clean)
+        return _GENRE_SYNONYMS.get(base_single, "")
+    joined = " ".join(tokens).replace(" +", " plus").strip()
+    if joined in _GENRE_SYNONYMS:
+        return _GENRE_SYNONYMS[joined]
+    for cand in (" ".join(tokens[:2]), tokens[0], tokens[-1]):
+        if cand in _GENRE_SYNONYMS:
+            return _GENRE_SYNONYMS[cand]
+    label = re.sub(r"\s+", " ", joined).strip(" +").title()
+    return label[:28]
+
+
+def extract_entry_metadata(name: str, raw_group: str, url: str, kind: str = "") -> Dict[str, Any]:
+    """Derive structured media_type, audio, codec, year, and unified genre."""
+    url_low = (url or "").lower().split("?", 1)[0]
+    rg = str(raw_group or "")
+    nm = str(name or "")
+    resolved_kind = kind or classify_kind(rg, nm, url)
+
+    if resolved_kind == "radio":
+        media_type = "radio"
+    elif "/series/" in url_low:
+        media_type = "series"
+    elif "/movie/" in url_low:
+        media_type = "movie"
+    elif resolved_kind == "vod":
+        if _EPISODE_ANY_RE.search(nm) or (
+            _SERIES_HINT_GROUP_RE.search(rg) and "filme" not in rg.lower()
+        ):
+            media_type = "series"
+        else:
+            media_type = "movie"
+    else:
+        media_type = "live"
+
+    if _AUDIO_DUAL_RE.search(nm) or _AUDIO_DUAL_RE.search(rg):
+        audio = "dual"
+    elif _AUDIO_LEG_RE.search(nm) or _AUDIO_LEG_GROUP_RE.search(rg):
+        audio = "leg"
+    elif _AUDIO_DUB_RE.search(nm) or _AUDIO_DUB_GROUP_RE.search(rg):
+        audio = "dub"
+    else:
+        audio = ""
+
+    codec = "hevc" if (_CODEC_HEVC_RE.search(nm) or _CODEC_HEVC_RE.search(rg)) else ""
+    ym = _YEAR_PARENS_RE.search(nm)
+    year = int(ym.group(1)) if ym else 0
+    genre = extract_genre_from_group(rg)
+
+    return {
+        "kind": resolved_kind,
+        "mediaType": media_type,
+        "audio": audio,
+        "codec": codec,
+        "year": year,
+        "genre": genre,
+    }
+
+
+def _backfill_metadata_if_needed(conn: sqlite3.Connection) -> None:
+    """Populate new metadata columns & preserved subgenres once on existing DBs."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key='metadata_version'").fetchone()
+        if row and str(row[0] or "") == _METADATA_VERSION:
+            return
+    except Exception:
+        pass
+    cnt_row = conn.execute("SELECT COUNT(*) FROM channels").fetchone()
+    if not cnt_row or int(cnt_row[0] or 0) == 0:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('metadata_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_METADATA_VERSION,),
+        )
+        return
+    cur = conn.execute(
+        "SELECT id, name, raw_group, url, kind, height, quality FROM channels"
+    )
+    batch: List[Tuple[Any, ...]] = []
+    while True:
+        rows = cur.fetchmany(10000)
+        if not rows:
+            break
+        for r in rows:
+            nm = str(r["name"] or "Canal")
+            rg = str(r["raw_group"] or "")
+            u = str(r["url"] or "")
+            kd = str(r["kind"] or "")
+            meta = extract_entry_metadata(nm, rg, u, kd)
+            gn = normalize_category(rg) if rg else "Outros"
+            q_val, h_val = parse_quality_from_name(nm, int(r["height"] or 0), raw_group=rg)
+            if int(r["height"] or 0) > 0 and str(r["quality"] or "") not in ("", "Auto"):
+                q_val = str(r["quality"])
+                h_val = int(r["height"] or 0)
+            batch.append((
+                gn,
+                q_val,
+                int(h_val or 0),
+                meta["mediaType"],
+                meta["audio"],
+                meta["codec"],
+                int(meta["year"] or 0),
+                meta["genre"],
+                r["id"],
+            ))
+        conn.executemany(
+            "UPDATE channels SET group_name=?, quality=?, height=?, "
+            "media_type=?, audio=?, codec=?, year=?, genre=? WHERE id=?",
+            batch,
+        )
+        batch.clear()
+    conn.execute("DELETE FROM meta WHERE key IN ('base_facets_v1','base_facets_v2','base_facets_v3','series_cache_v1')")
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES('metadata_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_METADATA_VERSION,),
+    )
+
+
 def classify_kind(raw_group: str, name: str, url: str) -> str:
     """Classify an entry as live channel, VOD or radio using its group title."""
     group = (raw_group or "").upper()
@@ -388,7 +672,8 @@ def iter_m3u_entries(
         if not stream_url:
             continue
         host, port = _host_port(stream_url)
-        quality, height = parse_quality_from_name(name)
+        quality, height = parse_quality_from_name(name, raw_group=group)
+        meta = extract_entry_metadata(name, group, stream_url)
         yield {
             "id": channel_id_for_url(stream_url),
             "url": stream_url,
@@ -401,7 +686,12 @@ def iter_m3u_entries(
             "height": height,
             "logo": logo,
             "tvgId": tvg_id,
-            "kind": classify_kind(group, name, stream_url),
+            "kind": meta["kind"],
+            "mediaType": meta["mediaType"],
+            "audio": meta["audio"],
+            "codec": meta["codec"],
+            "year": meta["year"],
+            "genre": meta["genre"],
             "host": host,
             "port": port,
         }
@@ -421,9 +711,10 @@ def _batch_upsert(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> 
         f"""
         INSERT INTO channels (
             id, url, name, name_norm, group_key, group_name, raw_group, quality,
-            height, logo, tvg_id, source_key, source_name, kind, priority, host,
-            port, active, created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+            height, logo, tvg_id, source_key, source_name, kind, media_type,
+            audio, codec, year, genre, priority, host, port, active,
+            created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
         ON CONFLICT(url) DO UPDATE SET
             name=CASE WHEN {_TAKE_EXCLUDED}
                       THEN excluded.name ELSE channels.name END,
@@ -450,6 +741,16 @@ def _batch_upsert(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> 
             priority=MIN(channels.priority, excluded.priority),
             kind=CASE WHEN {_TAKE_EXCLUDED}
                       THEN excluded.kind ELSE channels.kind END,
+            media_type=CASE WHEN {_TAKE_EXCLUDED}
+                            THEN excluded.media_type ELSE channels.media_type END,
+            audio=CASE WHEN {_TAKE_EXCLUDED}
+                       THEN excluded.audio ELSE channels.audio END,
+            codec=CASE WHEN {_TAKE_EXCLUDED}
+                       THEN excluded.codec ELSE channels.codec END,
+            year=CASE WHEN {_TAKE_EXCLUDED} AND excluded.year > 0
+                      THEN excluded.year ELSE channels.year END,
+            genre=CASE WHEN {_TAKE_EXCLUDED} AND excluded.genre <> ''
+                       THEN excluded.genre ELSE channels.genre END,
             host=CASE WHEN {_TAKE_EXCLUDED} AND excluded.host <> ''
                       THEN excluded.host ELSE channels.host END,
             port=CASE WHEN {_TAKE_EXCLUDED} AND excluded.port > 0
@@ -574,6 +875,11 @@ def import_stream(
                     source_key,
                     label,
                     entry["kind"],
+                    entry.get("mediaType") or entry["kind"],
+                    entry.get("audio") or "",
+                    entry.get("codec") or "",
+                    int(entry.get("year") or 0),
+                    entry.get("genre") or "",
                     priority,
                     entry["host"],
                     int(entry["port"] or 0),
@@ -722,6 +1028,16 @@ def _visibility_clauses(
     return clauses, params
 
 
+_QUALITY_CANONICAL = {
+    "4k": "4K",
+    "1080p": "1080p",
+    "720p": "720p",
+    "480p": "480p",
+    "sd": "SD",
+    "auto": "Auto",
+}
+
+
 def _quality_clause(quality_filter: str) -> Tuple[Optional[str], List[Any]]:
     q = (quality_filter or "").strip().lower()
     if not q or q == "todas":
@@ -730,27 +1046,393 @@ def _quality_clause(quality_filter: str) -> Tuple[Optional[str], List[Any]]:
         return "COALESCE(h.status,'unknown') IN ('ok','unknown')", []
     if q == "hd":
         return "c.quality IN ('4K','1080p','720p')", []
+    if q in _QUALITY_CANONICAL:
+        return "c.quality=?", [_QUALITY_CANONICAL[q]]
     return "LOWER(c.quality)=?", [q]
 
 
 _FACETS_CACHE: Dict[Any, Tuple[float, Dict[str, Dict[str, int]]]] = {}
 _BASE_FACETS_CACHE: Dict[str, Tuple[float, Dict[str, Dict[str, int]]]] = {}
+_FILTERED_CATS_CACHE: Dict[Any, Tuple[float, Dict[str, int]]] = {}
 _STATS_CACHE: Dict[str, Tuple[float, Dict[str, int]]] = {}
+_HOST_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+_HOST_FAIL_STREAK: Dict[Tuple[str, int], Tuple[float, set]] = {}
+_HOST_SAMPLE_VERIFIED_AT: Dict[Tuple[str, int], float] = {}
+_HOST_LOCK = threading.Lock()
 _QUERY_CACHE_TTL = 20.0
 _FACETS_TTL = 300.0
+_FILTERED_CATS_TTL = 120.0
 _BASE_FACETS_TTL = 86400.0
+_HOST_CACHE_TTL = 15.0
+_DEAD_HOST_TTL_SEC = 1800
+_PROBE_BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+
+def _db_key(path: Optional[Path] = None) -> str:
+    return str(Path(path) if path else db_path())
+
+
+def get_dead_hosts(path: Optional[Path] = None) -> List[str]:
+    """Return hostnames quarantined in host_health (cached briefly)."""
+    if not db_exists(path):
+        return []
+    key = _db_key(path)
+    now = time.time()
+    with _HOST_LOCK:
+        cached = _HOST_CACHE.get(key)
+        if cached and (now - cached[0]) < _HOST_CACHE_TTL:
+            return list(cached[1])
+    hosts: List[str] = []
+    try:
+        with _connect(path) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT host FROM host_health WHERE status='bad' AND next_check > ?",
+                (int(now),),
+            ).fetchall()
+            hosts = [str(r[0]) for r in rows if r and r[0]]
+    except Exception:
+        hosts = []
+    with _HOST_LOCK:
+        _HOST_CACHE[key] = (now, hosts)
+    return list(hosts)
+
+
+def get_host_health_summary(path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return counts and list of quarantined dead hosts."""
+    if not db_exists(path):
+        return {"ok": 0, "bad": 0, "bad_hosts": []}
+    now = int(time.time())
+    try:
+        with _connect(path) as conn:
+            ok_cnt = conn.execute(
+                "SELECT COUNT(DISTINCT host) FROM host_health WHERE status='ok'"
+            ).fetchone()[0]
+            bad_rows = conn.execute(
+                "SELECT DISTINCT host FROM host_health WHERE status='bad' AND next_check > ? ORDER BY host",
+                (now,),
+            ).fetchall()
+            bad_hosts = [str(r[0]) for r in bad_rows if r and r[0]]
+            return {"ok": int(ok_cnt or 0), "bad": len(bad_hosts), "bad_hosts": bad_hosts}
+    except Exception:
+        return {"ok": 0, "bad": 0, "bad_hosts": []}
+
+
+def latest_host_probe_at(path: Optional[Path] = None) -> int:
+    """Timestamp of the most recent probe recorded in host_health (0 if never)."""
+    if not db_exists(path):
+        return 0
+    try:
+        with _connect(path) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(last_check), 0) FROM host_health"
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def mark_host_health(
+    host: str,
+    port: int = 80,
+    status: str = "bad",
+    fail_count: int = 1,
+    ttl_sec: int = _DEAD_HOST_TTL_SEC,
+    path: Optional[Path] = None,
+) -> None:
+    """Persist host-level health ('ok' or 'bad') and refresh visibility caches."""
+    clean_host = (host or "").strip().lower()
+    if not clean_host or not db_exists(path):
+        return
+    ensure_schema(path)
+    now = int(time.time())
+    nxt = (now + max(60, int(ttl_sec))) if status == "bad" else 0
+    last_ok = now if status == "ok" else 0
+    with _connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO host_health(host, port, status, fail_count, last_ok, last_check, next_check)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(host, port) DO UPDATE SET
+                status=excluded.status,
+                fail_count=excluded.fail_count,
+                last_ok=CASE WHEN excluded.last_ok > 0 THEN excluded.last_ok ELSE host_health.last_ok END,
+                last_check=excluded.last_check,
+                next_check=excluded.next_check
+            """,
+            (clean_host, int(port or 80), status, int(fail_count), last_ok, now, nxt),
+        )
+        conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
+        conn.commit()
+    with _HOST_LOCK:
+        _HOST_CACHE.pop(_db_key(path), None)
+        if status == "ok":
+            _HOST_FAIL_STREAK.pop((clean_host, int(port or 80)), None)
+    invalidate_query_cache()
+
+
+def clear_host_health(path: Optional[Path] = None) -> None:
+    with _HOST_LOCK:
+        _HOST_CACHE.clear()
+        _HOST_FAIL_STREAK.clear()
+        _HOST_SAMPLE_VERIFIED_AT.clear()
+    if not db_exists(path):
+        return
+    try:
+        ensure_schema(path)
+        with _connect(path) as conn:
+            conn.execute("DELETE FROM host_health")
+            conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
+            conn.commit()
+    except Exception:
+        pass
+    invalidate_query_cache()
+
+
+def _sample_urls_for_host(
+    conn: sqlite3.Connection,
+    host: str,
+    port: int,
+    exclude_url: str = "",
+    limit: int = 4,
+) -> List[str]:
+    """Pick bounded sample URLs for a host via idx_channels_host (active+0 avoids active-index scans)."""
+    urls: List[str] = []
+    seen: set = {exclude_url} if exclude_url else set()
+    rows = conn.execute(
+        "SELECT url FROM channels WHERE host=? AND port=? AND active+0=1 LIMIT ?",
+        (host, int(port or 80), int(limit) + (1 if exclude_url else 0)),
+    ).fetchall()
+    for r in rows:
+        u = str(r[0] or "")
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
+            if len(urls) >= limit:
+                return urls
+    return urls
+
+
+def note_host_probe(
+    url: str,
+    ok: bool = True,
+    status_code: int = 0,
+    path: Optional[Path] = None,
+) -> None:
+    """Update runtime host health from playback/probe results without penalizing 429 or partial catalogs."""
+    if not url or int(status_code or 0) == 429:
+        return
+    host, port = _host_port(url)
+    if not host or not db_exists(path):
+        return
+    now = time.time()
+    key = (host, port)
+    if ok:
+        was_bad = host in get_dead_hosts(path)
+        with _HOST_LOCK:
+            _HOST_FAIL_STREAK.pop(key, None)
+            _HOST_SAMPLE_VERIFIED_AT[key] = now
+        if was_bad:
+            mark_host_health(host, port=port, status="ok", fail_count=0, path=path)
+        return
+
+    with _HOST_LOCK:
+        last_verified = float(_HOST_SAMPLE_VERIFIED_AT.get(key) or 0.0)
+        if (now - last_verified) < 60.0:
+            _HOST_FAIL_STREAK.pop(key, None)
+            return
+        ts0, urls = _HOST_FAIL_STREAK.get(key, (now, set()))
+        if (now - ts0) > 600.0:
+            ts0, urls = now, set()
+        urls.add(str(url)[:180])
+        _HOST_FAIL_STREAK[key] = (ts0, urls)
+        count = len(urls)
+    if count >= 3:
+        # Before quarantining the entire host, verify other sample items on this host
+        # so a partial catalog with occasional dead items (e.g. one deleted series)
+        # never gets whole-host suppressed.
+        sample_urls: List[str] = []
+        try:
+            with _connect(path) as conn:
+                sample_urls = _sample_urls_for_host(
+                    conn, host, port, exclude_url=url, limit=4
+                )
+        except Exception:
+            sample_urls = []
+        if sample_urls:
+            any_ok = False
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(sample_urls))) as ex:
+                for ok_res, _code in ex.map(lambda su: _probe_single_url(su, timeout=2.5), sample_urls):
+                    if ok_res:
+                        any_ok = True
+                        break
+            if any_ok:
+                with _HOST_LOCK:
+                    _HOST_SAMPLE_VERIFIED_AT[key] = time.time()
+                    _HOST_FAIL_STREAK.pop(key, None)
+                return
+        mark_host_health(host, port=port, status="bad", fail_count=count, path=path)
+
+
+def _probe_single_url(url: str, timeout: float = 4.5) -> Tuple[bool, int]:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": _PROBE_BROWSER_UA,
+                "Range": "bytes=0-63",
+                "Connection": "close",
+            },
+        )
+        with safe_urlopen(req, timeout=timeout) as resp:
+            resp.read(128)
+            return True, int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as he:
+        code = int(getattr(he, "code", 0) or 0)
+        try:
+            he.close()
+        except Exception:
+            pass
+        if code in (200, 206, 416, 429):
+            return True, code
+        return False, code
+    except Exception:
+        return False, 0
+
+
+def probe_all_hosts(
+    max_workers: int = 24,
+    timeout: float = 3.0,
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Quickly test sample URLs per distinct host to quarantine dead servers in seconds."""
+    if not db_exists(path):
+        return {"hosts_checked": 0, "hosts_ok": 0, "hosts_bad": 0, "bad_host_list": []}
+    ensure_schema(path)
+    with _connect(path) as conn:
+        groups = conn.execute(
+            """
+            SELECT host, port, COUNT(*) AS cnt, MIN(url) AS u1, MAX(url) AS u2
+            FROM channels
+            WHERE active=1 AND host <> ''
+            GROUP BY host, port
+            ORDER BY cnt DESC
+            """
+        ).fetchall()
+        samples: Dict[Tuple[str, int], List[str]] = {}
+        for r in groups:
+            h, p, cnt = str(r[0]), int(r[1] or 80), int(r[2] or 0)
+            ulist: List[str] = []
+            for cand in (r[3], r[4]):
+                u = str(cand or "")
+                if u and u not in ulist:
+                    ulist.append(u)
+            if cnt >= 20:
+                for off in (250, 1200):
+                    if off >= cnt:
+                        continue
+                    extra = conn.execute(
+                        "SELECT url FROM channels WHERE host=? AND port=? AND active+0=1 LIMIT 1 OFFSET ?",
+                        (h, p, off),
+                    ).fetchone()
+                    if extra and extra[0] and str(extra[0]) not in ulist:
+                        ulist.append(str(extra[0]))
+            for sample_kind in ("live", "vod"):
+                krow = conn.execute(
+                    "SELECT url FROM channels WHERE host=? AND port=? AND active+0=1 AND kind=? LIMIT 1",
+                    (h, p, sample_kind),
+                ).fetchone()
+                if krow and krow[0] and str(krow[0]) not in ulist:
+                    ulist.append(str(krow[0]))
+            if ulist:
+                samples[(h, p)] = ulist[:5]
+
+    if not samples:
+        return {"hosts_checked": 0, "hosts_ok": 0, "hosts_bad": 0, "bad_host_list": []}
+
+    tasks: List[Tuple[Tuple[str, int], str]] = [
+        (hp, u) for hp, ulist in samples.items() for u in ulist
+    ]
+    results: Dict[Tuple[str, int], Tuple[int, int]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        fut_map = {ex.submit(_probe_single_url, u, timeout): hp for hp, u in tasks}
+        for fut in concurrent.futures.as_completed(fut_map):
+            hp = fut_map[fut]
+            ok_cnt, fail_cnt = results.get(hp, (0, 0))
+            try:
+                ok, _ = fut.result()
+                if ok:
+                    ok_cnt += 1
+                else:
+                    fail_cnt += 1
+            except Exception:
+                fail_cnt += 1
+            results[hp] = (ok_cnt, fail_cnt)
+
+    total_ok_probes = sum(v[0] for v in results.values())
+    if total_ok_probes < 2:
+        # Local network looks offline; avoid quarantining valid lists.
+        return {"hosts_checked": len(results), "hosts_ok": 0, "hosts_bad": 0, "bad_host_list": [], "aborted": True}
+
+    now = int(time.time())
+    nxt_bad = now + _DEAD_HOST_TTL_SEC
+    ok_hosts = 0
+    bad_host_names: List[str] = []
+    with _connect(path) as conn:
+        for (h, p), (ok_cnt, fail_cnt) in results.items():
+            if ok_cnt > 0:
+                ok_hosts += 1
+                conn.execute(
+                    """
+                    INSERT INTO host_health(host, port, status, fail_count, last_ok, last_check, next_check)
+                    VALUES(?, ?, 'ok', 0, ?, ?, 0)
+                    ON CONFLICT(host, port) DO UPDATE SET
+                        status='ok', fail_count=0, last_ok=excluded.last_ok,
+                        last_check=excluded.last_check, next_check=0
+                    """,
+                    (h, p, now, now),
+                )
+            elif fail_cnt > 0:
+                bad_host_names.append(h)
+                conn.execute(
+                    """
+                    INSERT INTO host_health(host, port, status, fail_count, last_ok, last_check, next_check)
+                    VALUES(?, ?, 'bad', ?, 0, ?, ?)
+                    ON CONFLICT(host, port) DO UPDATE SET
+                        status='bad', fail_count=excluded.fail_count,
+                        last_check=excluded.last_check, next_check=excluded.next_check
+                    """,
+                    (h, p, fail_cnt, now, nxt_bad),
+                )
+        conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
+        conn.commit()
+    with _HOST_LOCK:
+        _HOST_CACHE.pop(_db_key(path), None)
+        _HOST_FAIL_STREAK.clear()
+    invalidate_query_cache()
+    bad_unique = sorted(set(bad_host_names))
+    return {
+        "hosts_checked": len(results),
+        "hosts_ok": ok_hosts,
+        "hosts_bad": len(bad_unique),
+        "bad_host_list": bad_unique,
+    }
 
 
 def invalidate_query_cache() -> None:
     """Drop cached aggregates after catalog writes."""
     _FACETS_CACHE.clear()
     _BASE_FACETS_CACHE.clear()
+    _FILTERED_CATS_CACHE.clear()
     _STATS_CACHE.clear()
     _SERIES_CACHE.clear()
+    with _HOST_LOCK:
+        _HOST_CACHE.clear()
     try:
         with _connect() as conn:
             conn.execute("DELETE FROM meta WHERE key='base_facets_v1'")
             conn.execute("DELETE FROM meta WHERE key='base_facets_v2'")
+            conn.execute("DELETE FROM meta WHERE key='base_facets_v3'")
+            conn.execute("DELETE FROM meta WHERE key='base_facets_v4'")
             conn.execute("DELETE FROM meta WHERE key='series_cache_v1'")
             conn.commit()
     except Exception:
@@ -774,6 +1456,7 @@ def invalidate_facets_cache() -> None:
     health batch would bring back the 600k-row GROUP BY stall.
     """
     _FACETS_CACHE.clear()
+    _FILTERED_CATS_CACHE.clear()
 
 
 def stats(path: Optional[Path] = None) -> Dict[str, int]:
@@ -829,21 +1512,26 @@ def facets(
     hide_bad: bool = True,
     hide_unstable: bool = False,
     path: Optional[Path] = None,
-) -> Dict[str, Dict[str, int]]:
-    """Return category and quality counts for the visible catalog.
-
-    Counting is done from the index-only base totals and then adjusted by the
-    (small) health table. Joining 600k channels against health forced a full
-    scan and took seconds on every cache expiry.
-    """
+) -> Dict[str, Any]:
+    """Return category, quality, and structured metadata counts for the catalog."""
     key = (str(path or db_path()), bool(hide_bad), bool(hide_unstable))
     cached = _FACETS_CACHE.get(key)
     if cached and (time.time() - cached[0]) < _FACETS_TTL:
         return cached[1]
     if not db_exists(path):
-        result = {"categories": {}, "qualities": {}}
+        result: Dict[str, Any] = {
+            "categories": {},
+            "qualities": {},
+            "media_types": {},
+            "genres": {},
+            "audio": {},
+            "codecs": {},
+            "years": {},
+            "category_meta": {},
+        }
         _FACETS_CACHE[key] = (time.time(), result)
         return result
+    ensure_schema(path)
     with _connect(path) as conn:
         base_key = str(path or db_path())
         base = _BASE_FACETS_CACHE.get(base_key)
@@ -851,7 +1539,7 @@ def facets(
             stored = None
             try:
                 row = conn.execute(
-                    "SELECT value FROM meta WHERE key='base_facets_v2'"
+                    "SELECT value FROM meta WHERE key='base_facets_v4'"
                 ).fetchone()
                 if row and row[0]:
                     stored = json.loads(row[0])
@@ -861,18 +1549,40 @@ def facets(
                 isinstance(stored, dict)
                 and isinstance(stored.get("categories"), dict)
                 and isinstance(stored.get("qualities"), dict)
+                and isinstance(stored.get("category_meta"), dict)
             ):
                 base = (time.time(), stored)
             else:
-                base_cats = {
-                    str(r[0]): int(r[1])
-                    for r in conn.execute(
-                        "SELECT MAX(c.group_name), COUNT(*) FROM channels c "
-                        "INDEXED BY idx_channels_group_order "
-                        "WHERE c.active=1 "
-                        "GROUP BY c.group_name COLLATE NOCASE"
-                    ).fetchall()
-                }
+                mt_counts: Dict[str, Tuple[int, str]] = {}
+                for mr in conn.execute(
+                    "SELECT c.group_name, c.media_type, COUNT(*) "
+                    "FROM channels c WHERE c.active=1 "
+                    "GROUP BY c.group_name COLLATE NOCASE, c.media_type"
+                ).fetchall():
+                    gk = str(mr[0] or "").lower()
+                    mt_n = int(mr[2] or 0)
+                    mt_v = str(mr[1] or "live")
+                    prev = mt_counts.get(gk)
+                    if not prev or mt_n > prev[0]:
+                        mt_counts[gk] = (mt_n, mt_v)
+                base_cats: Dict[str, int] = {}
+                cat_meta: Dict[str, Dict[str, str]] = {}
+                for r in conn.execute(
+                    "SELECT MAX(c.group_name), COUNT(*), MAX(c.genre) "
+                    "FROM channels c "
+                    "INDEXED BY idx_channels_group_order "
+                    "WHERE c.active=1 "
+                    "GROUP BY c.group_name COLLATE NOCASE"
+                ).fetchall():
+                    cname = str(r[0] or "")
+                    if not cname:
+                        continue
+                    base_cats[cname] = int(r[1] or 0)
+                    dom = mt_counts.get(cname.lower())
+                    cat_meta[cname] = {
+                        "mediaType": dom[1] if dom else "live",
+                        "genre": str(r[2] or ""),
+                    }
                 base_quals = {
                     str(r[0]): int(r[1])
                     for r in conn.execute(
@@ -880,13 +1590,59 @@ def facets(
                         "WHERE c.active=1 GROUP BY c.quality"
                     ).fetchall()
                 }
+                base_types = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute(
+                        "SELECT c.media_type, COUNT(*) FROM channels c "
+                        "WHERE c.active=1 GROUP BY c.media_type"
+                    ).fetchall()
+                }
+                base_audio = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute(
+                        "SELECT c.audio, COUNT(*) FROM channels c "
+                        "WHERE c.active=1 AND c.audio<>'' GROUP BY c.audio"
+                    ).fetchall()
+                }
+                base_codecs = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute(
+                        "SELECT c.codec, COUNT(*) FROM channels c "
+                        "WHERE c.active=1 AND c.codec<>'' GROUP BY c.codec"
+                    ).fetchall()
+                }
+                base_genres = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute(
+                        "SELECT c.genre, COUNT(*) AS n FROM channels c "
+                        "WHERE c.active=1 AND c.genre<>'' "
+                        "GROUP BY c.genre ORDER BY n DESC LIMIT 50"
+                    ).fetchall()
+                }
+                base_years = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute(
+                        "SELECT c.year, COUNT(*) AS n FROM channels c "
+                        "WHERE c.active=1 AND c.year>=1980 "
+                        "GROUP BY c.year ORDER BY c.year DESC LIMIT 25"
+                    ).fetchall()
+                }
                 base = (
                     time.time(),
-                    {"categories": base_cats, "qualities": base_quals},
+                    {
+                        "categories": base_cats,
+                        "qualities": base_quals,
+                        "media_types": base_types,
+                        "audio": base_audio,
+                        "codecs": base_codecs,
+                        "genres": base_genres,
+                        "years": base_years,
+                        "category_meta": cat_meta,
+                    },
                 )
                 try:
                     conn.execute(
-                        "INSERT INTO meta(key,value) VALUES('base_facets_v2',?) "
+                        "INSERT INTO meta(key,value) VALUES('base_facets_v4',?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (json.dumps(base[1]),),
                     )
@@ -896,41 +1652,204 @@ def facets(
             _BASE_FACETS_CACHE[base_key] = base
         cats = dict(base[1]["categories"])
         quals = dict(base[1]["qualities"])
+        mtypes = dict(base[1].get("media_types") or {})
+        dead_hosts = get_dead_hosts(path) if hide_bad else []
+        by_lower = {str(k).lower(): str(k) for k in cats}
+        if dead_hosts:
+            placeholders = ",".join("?" for _ in dead_hosts)
+            drows = conn.execute(
+                f"SELECT c.group_name, c.quality, c.media_type, COUNT(*) "
+                f"FROM channels c WHERE c.active=1 AND c.host IN ({placeholders}) "
+                f"GROUP BY c.group_name COLLATE NOCASE, c.quality, c.media_type",
+                dead_hosts,
+            ).fetchall()
+            for r in drows:
+                n = int(r[3] or 0)
+                gkey = by_lower.get(str(r[0] or "").lower())
+                q = str(r[1] or "")
+                mt = str(r[2] or "")
+                if gkey and gkey in cats:
+                    cats[gkey] = max(0, cats[gkey] - n)
+                if q in quals:
+                    quals[q] = max(0, quals[q] - n)
+                if mt in mtypes:
+                    mtypes[mt] = max(0, mtypes[mt] - n)
         excluded = set()
         if hide_bad:
             excluded.add("bad")
         if hide_unstable:
             excluded.add("unstable")
         if excluded:
-            # Health has only a few thousand rows; start from it and probe the
-            # channel by primary key. CROSS JOIN prevents SQLite from inverting
-            # the order and scanning all 600k channels.
+            host_excl_sql = (
+                f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
+                if dead_hosts else ""
+            )
             rows = conn.execute(
-                "SELECT c.group_name, c.quality, h.status, COUNT(*) "
-                "FROM channel_health h CROSS JOIN channels c "
-                "WHERE c.id=h.channel_id AND c.active=1 "
-                "GROUP BY c.group_name COLLATE NOCASE, c.quality, h.status"
+                f"SELECT c.group_name, c.quality, c.media_type, h.status, COUNT(*) "
+                f"FROM channel_health h CROSS JOIN channels c "
+                f"WHERE c.id=h.channel_id AND c.active=1{host_excl_sql} "
+                f"GROUP BY c.group_name COLLATE NOCASE, c.quality, c.media_type, h.status",
+                dead_hosts,
             ).fetchall()
-            by_lower = {str(k).lower(): str(k) for k in cats}
             for r in rows:
-                status = str(r[2] or "unknown")
+                status = str(r[3] or "unknown")
                 if status not in excluded:
                     continue
-                n = int(r[3] or 0)
+                n = int(r[4] or 0)
                 g = str(r[0])
                 gkey = by_lower.get(g.lower())
                 q = str(r[1])
+                mt = str(r[2] or "")
                 if gkey and gkey in cats:
                     cats[gkey] = max(0, cats[gkey] - n)
                 if q in quals:
                     quals[q] = max(0, quals[q] - n)
-            # Keep categories that lost every visible channel: dropping them
-            # made Dorama/Turcas/Netflix disappear from the home entirely.
-            # They render as "Sem canais agora" and stay reachable.
+                if mt in mtypes:
+                    mtypes[mt] = max(0, mtypes[mt] - n)
             quals = {k: v for k, v in quals.items() if v > 0}
-    result = {"categories": cats, "qualities": quals}
+            mtypes = {k: v for k, v in mtypes.items() if v > 0}
+    result = {
+        "categories": cats,
+        "qualities": quals,
+        "media_types": mtypes,
+        "audio": dict(base[1].get("audio") or {}),
+        "codecs": dict(base[1].get("codecs") or {}),
+        "genres": dict(base[1].get("genres") or {}),
+        "years": dict(base[1].get("years") or {}),
+        "category_meta": dict(base[1].get("category_meta") or {}),
+    }
     _FACETS_CACHE[key] = (time.time(), result)
     return result
+
+
+def filtered_category_counts(
+    *,
+    hide_bad: bool = True,
+    hide_unstable: bool = False,
+    quality: str = "",
+    media_type: str = "",
+    audio: str = "",
+    codec: str = "",
+    genre: str = "",
+    year: str = "",
+    has_epg: bool = False,
+    path: Optional[Path] = None,
+) -> Dict[str, int]:
+    """Return per-category counts honoring quality and structured metadata filters."""
+    q_norm = (quality or "").strip().lower()
+    if q_norm == "todas":
+        q_norm = ""
+    mt_norm = (media_type or "").strip().lower()
+    if mt_norm == "all":
+        mt_norm = ""
+    au_norm = (audio or "").strip().lower()
+    if au_norm == "all":
+        au_norm = ""
+    co_norm = (codec or "").strip().lower()
+    gn_norm = (genre or "").strip()
+    yr_norm = (year or "").strip().lower()
+    epg_flag = bool(has_epg)
+
+    base_facets = facets(hide_bad=hide_bad, hide_unstable=hide_unstable, path=path)
+    base_cats = dict(base_facets.get("categories") or {})
+    if not any((q_norm, mt_norm, au_norm, co_norm, gn_norm, yr_norm, epg_flag)):
+        return base_cats
+    if not db_exists(path) or not base_cats:
+        return {}
+
+    fkey = (
+        str(path or db_path()),
+        bool(hide_bad),
+        bool(hide_unstable),
+        q_norm,
+        mt_norm,
+        au_norm,
+        co_norm,
+        gn_norm.lower(),
+        yr_norm,
+        epg_flag,
+    )
+    cached = _FILTERED_CATS_CACHE.get(fkey)
+    if cached and (time.time() - cached[0]) < _FILTERED_CATS_TTL:
+        return dict(cached[1])
+
+    ensure_schema(path)
+    by_lower = {str(k).lower(): str(k) for k in base_cats}
+    dead_hosts = get_dead_hosts(path) if hide_bad else []
+
+    # Fast subtraction paths for negative predicates (`codec <> 'hevc'` or
+    # `audio <> 'leg'`) avoid scanning all 970k+ active rows when possible.
+    neg_sub_clause = ""
+    if co_norm in ("no_hevc", "nohevc", "h264") and not any((q_norm, mt_norm, au_norm, gn_norm, yr_norm, epg_flag)):
+        neg_sub_clause = "c.codec = 'hevc'"
+    elif au_norm in ("dub", "dublado", "pt") and not any((q_norm, mt_norm, co_norm, gn_norm, yr_norm, epg_flag)):
+        neg_sub_clause = "c.audio = 'leg'"
+
+    with _connect(path) as conn:
+        if neg_sub_clause:
+            counts = dict(base_cats)
+            clauses = ["c.active=1", neg_sub_clause]
+            params: List[Any] = []
+            if dead_hosts:
+                clauses.append(f"c.host NOT IN ({','.join('?' for _ in dead_hosts)})")
+                params.extend(dead_hosts)
+            if hide_bad:
+                clauses.append("COALESCE(h.status,'unknown') <> 'bad'")
+            if hide_unstable:
+                clauses.append("COALESCE(h.status,'unknown') <> 'unstable'")
+            join_h = " LEFT JOIN channel_health h ON h.channel_id=c.id" if (hide_bad or hide_unstable) else ""
+            rows = conn.execute(
+                f"SELECT c.group_name, COUNT(*) FROM channels c{join_h} "
+                f"WHERE {' AND '.join(clauses)} GROUP BY c.group_name COLLATE NOCASE",
+                params,
+            ).fetchall()
+            for r in rows:
+                gkey = by_lower.get(str(r[0] or "").lower())
+                if gkey and gkey in counts:
+                    counts[gkey] = max(0, counts[gkey] - int(r[1] or 0))
+            _FILTERED_CATS_CACHE[fkey] = (time.time(), counts)
+            return dict(counts)
+
+        clauses = ["c.active=1"]
+        params = []
+        if dead_hosts:
+            clauses.append(f"c.host NOT IN ({','.join('?' for _ in dead_hosts)})")
+            params.extend(dead_hosts)
+        need_health_join = bool(hide_bad or hide_unstable)
+        qf, qparams = _quality_clause(q_norm)
+        if qf:
+            clauses.append(qf)
+            params.extend(qparams)
+            if "h." in qf or "COALESCE" in qf:
+                need_health_join = True
+        if hide_bad:
+            clauses.append("COALESCE(h.status,'unknown') <> 'bad'")
+        if hide_unstable:
+            clauses.append("COALESCE(h.status,'unknown') <> 'unstable'")
+        mclauses, mparams = _build_meta_clauses(
+            media_type=mt_norm,
+            audio=au_norm,
+            codec=co_norm,
+            genre=gn_norm,
+            year=yr_norm,
+            has_epg=epg_flag,
+        )
+        clauses.extend(mclauses)
+        params.extend(mparams)
+        join_sql = " LEFT JOIN channel_health h ON h.channel_id=c.id" if need_health_join else ""
+        rows = conn.execute(
+            f"SELECT MAX(c.group_name), COUNT(*) FROM channels c{join_sql} "
+            f"WHERE {' AND '.join(clauses)} GROUP BY c.group_name COLLATE NOCASE",
+            params,
+        ).fetchall()
+        counts = {}
+        for r in rows:
+            raw_name = str(r[0] or "")
+            gkey = by_lower.get(raw_name.lower()) or raw_name
+            if gkey:
+                counts[gkey] = int(r[1] or 0)
+    _FILTERED_CATS_CACHE[fkey] = (time.time(), counts)
+    return dict(counts)
 
 
 def _logo_proxy_url(logo: str) -> str:
@@ -961,6 +1880,11 @@ def _row_to_channel(row: sqlite3.Row) -> Dict[str, Any]:
     return {
         "id": row["id"],
         "kind": row["kind"] or "live",
+        "mediaType": row["media_type"] if "media_type" in row.keys() and row["media_type"] else (row["kind"] or "live"),
+        "audio": row["audio"] if "audio" in row.keys() else "",
+        "codec": row["codec"] if "codec" in row.keys() else "",
+        "year": int(row["year"] or 0) if "year" in row.keys() else 0,
+        "genre": row["genre"] if "genre" in row.keys() else "",
         "name": name,
         "group": group,
         "rawGroup": row["raw_group"] or group,
@@ -987,52 +1911,138 @@ _SELECT_CHANNEL = """
 """
 
 
+def _fallback_entry_from_row(r: sqlite3.Row) -> Dict[str, Any]:
+    ch = _row_to_channel(r)
+    return {
+        "id": ch["id"],
+        "url": ch["url"],
+        "name": ch["name"],
+        "group": ch["group"],
+        "quality": ch["quality"],
+        "health": ch["health"],
+        "logo": ch["logo"],
+        "streamPath": ch["streamPath"],
+    }
+
+
 def fallbacks_for_channels(
     rows: Sequence[sqlite3.Row], path: Optional[Path] = None, per_group: int = 5
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Alternative URLs for the same channel (normalized name + category)."""
+    """Alternative URLs for the same channel across group_key AND exact normalized title."""
     out: Dict[str, List[Dict[str, Any]]] = {}
     keys = sorted({str(r["group_key"] or "") for r in rows if r["group_key"]})
     current_ids = {str(r["id"]) for r in rows}
-    if not keys or not db_exists(path):
+    seen_urls_per_key: Dict[str, set] = {}
+    if not rows or not db_exists(path):
         return out
-    for start in range(0, len(keys), 400):
-        chunk = keys[start : start + 400]
-        with _connect(path) as conn:
-            found = conn.execute(
-                f"""
-                SELECT c.*, COALESCE(h.status,'unknown') AS health,
-                       h.avg_kbps AS h_avg_kbps, h.stalls AS h_stalls,
-                       h.ttfb_ms AS h_ttfb_ms, h.height AS h_height
-                FROM channels c
-                LEFT JOIN channel_health h ON h.channel_id=c.id
-                WHERE c.active=1
-                  AND c.group_key IN ({','.join('?' for _ in chunk)})
-                ORDER BY c.group_key, c.priority ASC, c.name COLLATE NOCASE ASC
-                LIMIT ?
-                """,
-                chunk + [max(50, len(chunk) * per_group * 4)],
-            ).fetchall()
-        for r in found:
-            if str(r["id"]) in current_ids or str(r["health"] or "") == "bad":
-                continue
-            key = str(r["group_key"])
-            bucket = out.setdefault(key, [])
-            if len(bucket) >= per_group:
-                continue
-            ch = _row_to_channel(r)
-            bucket.append({
-                "id": ch["id"],
-                "url": ch["url"],
-                "name": ch["name"],
-                "group": ch["group"],
-                "quality": ch["quality"],
-                "health": ch["health"],
-                "logo": ch["logo"],
-                "streamPath": ch["streamPath"],
-            })
-            if len(out[key]) >= per_group:
-                continue
+
+    health_rank_sql = (
+        "CASE COALESCE(h.status,'unknown') "
+        "WHEN 'ok' THEN 0 WHEN 'unknown' THEN 1 WHEN 'unstable' THEN 2 ELSE 3 END"
+    )
+    dead_hosts = get_dead_hosts(path)
+    host_filter_sql = (
+        f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
+        if dead_hosts else ""
+    )
+    ensure_schema(path)
+    if keys:
+        for start in range(0, len(keys), 400):
+            chunk = keys[start : start + 400]
+            with _connect(path) as conn:
+                found = conn.execute(
+                    f"""
+                    SELECT c.*, COALESCE(h.status,'unknown') AS health,
+                           h.avg_kbps AS h_avg_kbps, h.stalls AS h_stalls,
+                           h.ttfb_ms AS h_ttfb_ms, h.height AS h_height
+                    FROM channels c INDEXED BY idx_channels_group_key
+                    LEFT JOIN channel_health h ON h.channel_id=c.id
+                    WHERE c.active=1{host_filter_sql}
+                      AND c.group_key IN ({','.join('?' for _ in chunk)})
+                    ORDER BY c.group_key, {health_rank_sql}, c.priority ASC, c.name COLLATE NOCASE ASC
+                    LIMIT ?
+                    """,
+                    dead_hosts + chunk + [max(50, len(chunk) * per_group * 4)],
+                ).fetchall()
+            for r in found:
+                if str(r["id"]) in current_ids or str(r["health"] or "") == "bad":
+                    continue
+                key = str(r["group_key"])
+                bucket = out.setdefault(key, [])
+                urls_set = seen_urls_per_key.setdefault(key, set())
+                u = str(r["url"] or "")
+                if len(bucket) >= per_group or not u or u in urls_set:
+                    continue
+                urls_set.add(u)
+                bucket.append(_fallback_entry_from_row(r))
+
+    # Also match exact normalized title + kind across lists whose category names differ
+    # (e.g. "SÉRIES / DISNEY +" vs "SÉRIES | DISNEY PLUS").
+    norm_pairs: Dict[Tuple[str, str], List[str]] = {}
+    row_host_by_gk: Dict[str, str] = {}
+    row_id_by_gk: Dict[str, str] = {}
+    row_url_by_gk: Dict[str, str] = {}
+    for r in rows:
+        gk = str(r["group_key"] or "")
+        if not gk:
+            continue
+        row_host_by_gk[gk] = str(r["host"] or "")
+        row_id_by_gk[gk] = str(r["id"] or "")
+        row_url_by_gk[gk] = str(r["url"] or "")
+        nn = str(r["name_norm"] or "")
+        kd = str(r["kind"] or "live")
+        if nn:
+            norm_pairs.setdefault((nn, kd), [])
+            if gk not in norm_pairs[(nn, kd)]:
+                norm_pairs[(nn, kd)].append(gk)
+
+    unique_norms = sorted({nn for (nn, _kd) in norm_pairs.keys() if nn})
+    if unique_norms:
+        for start in range(0, len(unique_norms), 200):
+            chunk_n = unique_norms[start : start + 200]
+            with _connect(path) as conn:
+                found_n = conn.execute(
+                    f"""
+                    SELECT c.*, COALESCE(h.status,'unknown') AS health,
+                           h.avg_kbps AS h_avg_kbps, h.stalls AS h_stalls,
+                           h.ttfb_ms AS h_ttfb_ms, h.height AS h_height
+                    FROM channels c INDEXED BY idx_channels_active_name_norm
+                    LEFT JOIN channel_health h ON h.channel_id=c.id
+                    WHERE c.active=1{host_filter_sql}
+                      AND c.name_norm IN ({','.join('?' for _ in chunk_n)})
+                    ORDER BY {health_rank_sql}, c.priority ASC, c.id ASC
+                    LIMIT ?
+                    """,
+                    dead_hosts + chunk_n + [max(80, len(chunk_n) * per_group * 5)],
+                ).fetchall()
+            # Group candidate mirrors by (name_norm, kind), preferring distinct hosts.
+            by_nk: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
+            for r in found_n:
+                if str(r["health"] or "") == "bad":
+                    continue
+                by_nk.setdefault((str(r["name_norm"] or ""), str(r["kind"] or "live")), []).append(r)
+            for nk, target_gks in norm_pairs.items():
+                cands = by_nk.get(nk) or []
+                if not cands:
+                    continue
+                for gk in target_gks:
+                    prim_host = row_host_by_gk.get(gk, "")
+                    prim_id = row_id_by_gk.get(gk, "")
+                    prim_url = row_url_by_gk.get(gk, "")
+                    ordered = sorted(
+                        cands,
+                        key=lambda cr: (0 if str(cr["host"] or "") != prim_host else 1, int(cr["priority"] or 0)),
+                    )
+                    bucket = out.setdefault(gk, [])
+                    urls_set = seen_urls_per_key.setdefault(gk, set())
+                    for cr in ordered:
+                        if len(bucket) >= per_group:
+                            break
+                        u = str(cr["url"] or "")
+                        if not u or u in urls_set or u == prim_url or str(cr["id"] or "") == prim_id:
+                            continue
+                        urls_set.add(u)
+                        bucket.append(_fallback_entry_from_row(cr))
     return out
 
 
@@ -1049,6 +2059,418 @@ def _channels_with_fallbacks(rows: Sequence[sqlite3.Row], path: Optional[Path] =
     return channels
 
 
+_SEARCH_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_SEARCH_EP_NUM_RE = re.compile(
+    r"(?:S(\d{1,2})\s*E(\d{1,3})|(\d{1,2})\s*x\s*(\d{1,3})|(?:ep\.?|epis[oó]dio)\s*(\d{1,3}))",
+    re.I,
+)
+_QUERY_EP_HINT_RE = re.compile(
+    r"\b(?:s\d{1,2}|e\d{1,3}|\d{1,2}x\d{1,3}|ep\.?\s*\d+|temporada)\b",
+    re.I,
+)
+
+
+def _episode_sort_tuple(name: str) -> Tuple[int, int]:
+    m = _SEARCH_EP_NUM_RE.search(name or "")
+    if not m:
+        return (9999, 9999)
+    if m.group(1) and m.group(2):
+        return (int(m.group(1)), int(m.group(2)))
+    if m.group(3) and m.group(4):
+        return (int(m.group(3)), int(m.group(4)))
+    if m.group(5):
+        return (1, int(m.group(5)))
+    return (9999, 9999)
+
+
+def _prefix_upper_bound(prefix: str) -> Optional[str]:
+    if not prefix:
+        return None
+    last = ord(prefix[-1])
+    if last >= 0x10FFFF:
+        return None
+    return prefix[:-1] + chr(last + 1)
+
+
+def _search_channels(
+    *,
+    category: str,
+    quality: str,
+    query: str,
+    hide_bad: bool,
+    hide_unstable: bool,
+    allowed_health: Optional[set],
+    simple_clauses: List[str],
+    simple_params: List[Any],
+    full_where: str,
+    full_params: List[Any],
+    limit: int,
+    offset: int,
+    path: Optional[Path],
+    skip_total: bool,
+) -> Dict[str, Any]:
+    """Fast, tokenized, relevance-ranked IPTV search over live + VOD catalog."""
+    q_norm = norm_text(query)
+    tokens = [t for t in q_norm.split() if t]
+    if not tokens:
+        low = (query or "").strip().lower()
+        tokens = [low] if low else []
+    if not tokens:
+        return {"channels": [], "total": 0, "offset": offset, "has_more": False}
+
+    # Preserve non-health category/quality filters from simple_clauses cleanly
+    # and enforce health status + 'estaveis' uniformly in Python over the
+    # small candidate pool (never scanning health across 900k+ rows).
+    q_norm_quality = (quality or "").strip().lower()
+    base_where = " AND ".join(simple_clauses)
+    pool_limit = max(offset + limit + 250, 450)
+    raw_by_id: Dict[str, sqlite3.Row] = {}
+    truncated = False
+
+    def _collect(rows_seq: Sequence[sqlite3.Row]) -> None:
+        for r in rows_seq:
+            rid = str(r["id"])
+            if rid not in raw_by_id:
+                raw_by_id[rid] = r
+
+    def _row_matches_tokens(r: sqlite3.Row) -> bool:
+        nn = str(r["name_norm"] or "")
+        gn = norm_text(str(r["group_name"] or ""))
+        ge = norm_text(str(r["genre"] or "")) if "genre" in r.keys() else ""
+        rg = norm_text(str(r["raw_group"] or ""))
+        ql = str(r["quality"] or "").lower()
+        for t in tokens:
+            if t not in nn and t not in gn and t not in ge and t not in rg and t not in ql:
+                return False
+        return True
+
+    def _hydrate_ids(conn: sqlite3.Connection, ids: List[str]) -> List[sqlite3.Row]:
+        out: List[sqlite3.Row] = []
+        for idx in range(0, len(ids), 400):
+            chunk = ids[idx : idx + 400]
+            out.extend(
+                conn.execute(
+                    f"{_SELECT_CHANNEL} WHERE c.id IN ({','.join('?' for _ in chunk)})",
+                    chunk,
+                ).fetchall()
+            )
+        return out
+
+    with _connect(path) as conn:
+        # Pass 1: Live & radio channels (~4k rows). Scanning them takes ~2ms
+        # and guarantees live TV channels aren't crowded out by 900k+ VOD rows.
+        live_name_conds = " AND ".join("c.name_norm LIKE ? ESCAPE '\\'" for _ in tokens)
+        live_likes = ["%" + _like_escape(t) + "%" for t in tokens]
+        live_rows = conn.execute(
+            f"""
+            {_SELECT_CHANNEL}
+            WHERE {base_where}
+              AND c.kind IN ('live', 'radio')
+              AND ({live_name_conds} OR LOWER(c.group_name) LIKE ? ESCAPE '\\' OR LOWER(c.genre) LIKE ? ESCAPE '\\' OR LOWER(c.quality) LIKE ? ESCAPE '\\')
+            LIMIT ?
+            """,
+            simple_params
+            + live_likes
+            + [
+                "%" + _like_escape(q_norm) + "%",
+                "%" + _like_escape(q_norm) + "%",
+                "%" + _like_escape(q_norm) + "%",
+                pool_limit,
+            ],
+        ).fetchall()
+        _collect([r for r in live_rows if _row_matches_tokens(r)])
+
+        # Pass 2: B-tree prefix lookup on name_norm via idx_channels_name_norm.
+        first_tok = tokens[0]
+        hi_bound = _prefix_upper_bound(first_tok)
+        if hi_bound:
+            extra_conds = "".join(" AND c.name_norm LIKE ? ESCAPE '\\'" for _ in tokens[1:])
+            extra_params = ["%" + _like_escape(t) + "%" for t in tokens[1:]]
+            prefix_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    f"""
+                    SELECT c.id FROM channels c
+                    WHERE {base_where}
+                      AND c.name_norm >= ? AND c.name_norm < ?{extra_conds}
+                    LIMIT ?
+                    """,
+                    simple_params + [first_tok, hi_bound] + extra_params + [pool_limit],
+                ).fetchall()
+            ]
+            new_prefix = [cid for cid in prefix_ids if cid not in raw_by_id]
+            if new_prefix:
+                _collect(_hydrate_ids(conn, new_prefix))
+            if len(prefix_ids) >= pool_limit:
+                truncated = True
+
+        # Pass 3: Bounded substring scan on name_norm if pool still has room.
+        if len(raw_by_id) < pool_limit:
+            name_conds = " AND ".join("c.name_norm LIKE ? ESCAPE '\\'" for _ in tokens)
+            name_likes = ["%" + _like_escape(t) + "%" for t in tokens]
+            sub_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    f"""
+                    SELECT c.id FROM channels c
+                    WHERE {base_where} AND {name_conds}
+                    LIMIT ?
+                    """,
+                    simple_params + name_likes + [pool_limit],
+                ).fetchall()
+            ]
+            if len(sub_ids) >= pool_limit:
+                truncated = True
+            new_sub = [cid for cid in sub_ids if cid not in raw_by_id]
+            if new_sub:
+                _collect(_hydrate_ids(conn, new_sub))
+
+        # Pass 4: Category/quality match fallback using cached facets index
+        # when user searches a category/genre/quality (e.g. "acao", "terror", "globoplay").
+        if len(raw_by_id) < pool_limit:
+            known_cats = list((facets(hide_bad=hide_bad, hide_unstable=hide_unstable, path=path).get("categories") or {}).keys())
+            matched_cats = [
+                g for g in known_cats
+                if all(t in norm_text(g) for t in tokens)
+            ]
+            rem = pool_limit - len(raw_by_id)
+            if matched_cats:
+                cat_chunk = matched_cats[:40]
+                cat_rows = conn.execute(
+                    f"""
+                    SELECT c.id FROM channels c
+                    WHERE {base_where}
+                      AND c.group_name IN ({','.join('?' for _ in cat_chunk)})
+                    LIMIT ?
+                    """,
+                    simple_params + cat_chunk + [rem],
+                ).fetchall()
+                if len(cat_rows) >= rem:
+                    truncated = True
+                new_cat = [str(r["id"]) for r in cat_rows if str(r["id"]) not in raw_by_id]
+                if new_cat:
+                    _collect(_hydrate_ids(conn, new_cat))
+            elif len(tokens) >= 2:
+                # Combined category + title tokens (e.g. "filmes aranha" or "globo sp")
+                any_cats = [g for g in known_cats if any(t in norm_text(g) for t in tokens)]
+                if any_cats:
+                    cat_chunk = any_cats[:30]
+                    sub_tok_rows = conn.execute(
+                        f"""
+                        SELECT c.* FROM channels c
+                        WHERE {base_where}
+                          AND c.group_name IN ({','.join('?' for _ in cat_chunk)})
+                        LIMIT ?
+                        """,
+                        simple_params + cat_chunk + [rem * 3],
+                    ).fetchall()
+                    matched_combo = [str(r["id"]) for r in sub_tok_rows if _row_matches_tokens(r) and str(r["id"]) not in raw_by_id][:rem]
+                    if matched_combo:
+                        _collect(_hydrate_ids(conn, matched_combo))
+
+        exact_total = None
+        if not skip_total:
+            if not truncated:
+                exact_total = None  # Computed cleanly after visibility + dedup below.
+            else:
+                total_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM channels c
+                    LEFT JOIN channel_health h ON h.channel_id=c.id
+                    WHERE {full_where}
+                    """,
+                    full_params,
+                ).fetchone()
+                exact_total = int(total_row[0]) if total_row else 0
+
+    def _health_ok(health: str) -> bool:
+        if hide_bad and health == "bad":
+            return False
+        if hide_unstable and health == "unstable":
+            return False
+        if allowed_health and health not in allowed_health:
+            return False
+        if q_norm_quality == "estaveis" and health not in ("ok", "unknown"):
+            return False
+        return True
+
+    filtered_rows: List[sqlite3.Row] = []
+    for r in raw_by_id.values():
+        h = str(r["health"] or "unknown")
+        if _health_ok(h):
+            filtered_rows.append(r)
+
+    health_rank_map = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
+    qual_rank_map = {"4K": 0, "1080p": 1, "720p": 2, "480p": 3, "SD": 4, "Auto": 5}
+    has_ep_hint = bool(_QUERY_EP_HINT_RE.search(q_norm))
+
+    def _base_score(r: sqlite3.Row) -> Tuple[Any, ...]:
+        name = str(r["name"] or "")
+        name_n = str(r["name_norm"] or norm_text(name))
+        kind = str(r["kind"] or "live").lower()
+        prio = int(r["priority"] or 0)
+        hr = health_rank_map.get(str(r["health"] or "unknown"), 1)
+        qr = qual_rank_map.get(str(r["quality"] or "Auto"), 5)
+        all_in_name = all(t in name_n for t in tokens)
+
+        if name_n == q_norm:
+            match_tier = 0
+        elif name_n.startswith(q_norm + " ") or name_n.startswith(q_norm):
+            match_tier = 1
+        elif all_in_name and (" " + q_norm + " " in " " + name_n + " "):
+            match_tier = 2
+        elif all_in_name:
+            match_tier = 3
+        else:
+            match_tier = 4
+
+        show_k = series_show_key(name)
+        is_ep = bool(show_k and norm_text(show_k) != name_n)
+        mtype = str(r["media_type"] or kind) if "media_type" in r.keys() else kind
+        kind_tier = (
+            0 if mtype == "live"
+            else (1 if mtype == "movie" else (2 if (mtype == "series" and not is_ep) else (3 if mtype == "series" else 4)))
+        )
+        ep_tuple = _episode_sort_tuple(name) if is_ep else (0, 0)
+        yr = -(int(r["year"] or 0)) if "year" in r.keys() else 0
+        return (match_tier, kind_tier, hr, prio, qr, yr, ep_tuple, name.lower())
+
+    # Sort preliminarily before deduplication so best quality/health survives.
+    filtered_rows.sort(key=_base_score)
+
+    # Collapse punctuation/mirror clones within same category and keep series
+    # diversity so 50 episodes of 1 show don't crowd out other matching shows/channels.
+    deduped: List[Tuple[int, sqlite3.Row]] = []
+    seen_cards: set = set()
+    show_counts: Dict[str, int] = {}
+    for r in filtered_rows:
+        name = str(r["name"] or "")
+        name_n = str(r["name_norm"] or norm_text(name))
+        clean_key = _SEARCH_NON_ALNUM_RE.sub(" ", name_n).strip()
+        grp_clean = _SEARCH_NON_ALNUM_RE.sub(" ", norm_text(str(r["group_name"] or ""))).strip()
+        card_key = f"{clean_key}|{grp_clean}"
+        if card_key in seen_cards:
+            continue
+        seen_cards.add(card_key)
+
+        show_k = series_show_key(name)
+        show_n = _SEARCH_NON_ALNUM_RE.sub(" ", norm_text(show_k)).strip()
+        is_ep = bool(show_n and show_n != clean_key)
+        burst_tier = 0
+        if is_ep and not has_ep_hint:
+            seen_ep_cnt = show_counts.get(show_n, 0) + 1
+            show_counts[show_n] = seen_ep_cnt
+            if seen_ep_cnt > 2:
+                burst_tier = 1
+        deduped.append((burst_tier, r))
+
+    deduped.sort(key=lambda pair: (pair[0],) + _base_score(pair[1]))
+    ordered_rows = [pair[1] for pair in deduped]
+    page_rows = ordered_rows[offset : offset + limit]
+    total = exact_total if exact_total is not None else len(ordered_rows)
+    has_more = ((offset + len(page_rows)) < total) or (truncated and len(page_rows) >= limit)
+    return {
+        "channels": _channels_with_fallbacks(page_rows, path=path),
+        "total": total,
+        "offset": offset,
+        "has_more": has_more,
+    }
+
+
+def _build_meta_clauses(
+    media_type: str = "",
+    audio: str = "",
+    codec: str = "",
+    genre: str = "",
+    year: str = "",
+    has_epg: bool = False,
+) -> Tuple[List[str], List[Any]]:
+    """Build indexed SQL filter clauses from structured channel metadata."""
+    clauses: List[str] = []
+    params: List[Any] = []
+    mt = (media_type or "").strip().lower()
+    if mt in ("live", "movie", "series", "radio"):
+        clauses.append("c.media_type = ?")
+        params.append(mt)
+    au = (audio or "").strip().lower()
+    if au in ("leg", "legendado"):
+        clauses.append("c.audio = 'leg'")
+    elif au in ("dual", "multi"):
+        clauses.append("c.audio = 'dual'")
+    elif au in ("dub", "dublado", "pt"):
+        clauses.append("c.audio <> 'leg'")
+    co = (codec or "").strip().lower()
+    if co in ("no_hevc", "nohevc", "h264"):
+        clauses.append("c.codec <> 'hevc'")
+    elif co in ("hevc", "h265"):
+        clauses.append("c.codec = 'hevc'")
+    gn = (genre or "").strip()
+    if gn:
+        clauses.append("c.genre = ? COLLATE NOCASE")
+        params.append(gn)
+    yr = (year or "").strip().lower()
+    if yr:
+        if yr in ("classic", "antigos", "<2000"):
+            clauses.append("c.year > 0 AND c.year < 2000")
+        elif yr in ("recent", "recentes"):
+            clauses.append("c.year >= 2023")
+        elif yr.endswith("+") and yr[:-1].isdigit():
+            clauses.append("c.year >= ?")
+            params.append(int(yr[:-1]))
+        elif yr.isdigit():
+            clauses.append("c.year = ?")
+            params.append(int(yr))
+    if has_epg:
+        clauses.append("c.tvg_id <> ''")
+    return clauses, params
+
+
+def _channel_matches_meta(
+    ch: Dict[str, Any],
+    media_type: str = "",
+    audio: str = "",
+    codec: str = "",
+    genre: str = "",
+    year: str = "",
+    has_epg: bool = False,
+) -> bool:
+    """In-memory equivalent of _build_meta_clauses for Favoritos and fallbacks."""
+    mt = (media_type or "").strip().lower()
+    if mt in ("live", "movie", "series", "radio") and (ch.get("mediaType") or ch.get("kind") or "").lower() != mt:
+        return False
+    au = (audio or "").strip().lower()
+    ch_au = (ch.get("audio") or "").lower()
+    if au in ("leg", "legendado") and ch_au != "leg":
+        return False
+    if au in ("dual", "multi") and ch_au != "dual":
+        return False
+    if au in ("dub", "dublado", "pt") and ch_au == "leg":
+        return False
+    co = (codec or "").strip().lower()
+    ch_co = (ch.get("codec") or "").lower()
+    if co in ("no_hevc", "nohevc", "h264") and ch_co == "hevc":
+        return False
+    if co in ("hevc", "h265") and ch_co != "hevc":
+        return False
+    gn = (genre or "").strip().lower()
+    if gn and (ch.get("genre") or "").strip().lower() != gn:
+        return False
+    yr = (year or "").strip().lower()
+    ch_yr = int(ch.get("year") or 0)
+    if yr:
+        if yr in ("classic", "antigos", "<2000") and not (0 < ch_yr < 2000):
+            return False
+        if yr in ("recent", "recentes") and ch_yr < 2023:
+            return False
+        if yr.endswith("+") and yr[:-1].isdigit() and ch_yr < int(yr[:-1]):
+            return False
+        if yr.isdigit() and ch_yr != int(yr):
+            return False
+    if has_epg and not (ch.get("tvgId") or ""):
+        return False
+    return True
+
+
 def list_channels(
     category: str = "",
     quality: str = "",
@@ -1062,17 +2484,74 @@ def list_channels(
     path: Optional[Path] = None,
     fast_order: bool = False,
     skip_total: bool = False,
+    media_type: str = "",
+    audio: str = "",
+    codec: str = "",
+    genre: str = "",
+    year: str = "",
+    has_epg: bool = False,
+    include_fallbacks: bool = True,
 ) -> Dict[str, Any]:
     """Return one page of channels plus the total count for the same filters."""
     cat = (category or "").strip()
     is_fav = cat.lower() == "favoritos"
     favorite_cids = [c for c in (favorite_cids or []) if c]
+    if db_exists(path):
+        ensure_schema(path)
 
     if is_fav:
-        rows = get_channels_by_cids(favorite_cids, path=path)
+        rows = get_channels_by_cids(favorite_cids, path=path, include_fallbacks=include_fallbacks)
         # Preserve the profile order (highest watch time first).
         order = {cid: idx for idx, cid in enumerate(favorite_cids)}
         rows.sort(key=lambda ch: order.get(ch.get("id") or "", 999999))
+        if hide_bad and not (allowed_health and "bad" in allowed_health):
+            dead_hosts = set(get_dead_hosts(path))
+            if dead_hosts:
+                need_names: List[str] = []
+                for ch in rows:
+                    h = (urllib.parse.urlsplit(ch.get("url") or "").hostname or "").lower()
+                    if h and h in dead_hosts:
+                        has_live_fb = any(
+                            ((urllib.parse.urlsplit(fb.get("url") or "").hostname or "").lower() not in dead_hosts)
+                            for fb in (ch.get("fallbacks") or [])
+                            if fb.get("url")
+                        )
+                        if not has_live_fb and ch.get("name"):
+                            need_names.append(str(ch["name"]))
+                mirrors_by_norm = find_mirrors_by_names(need_names, path=path) if need_names else {}
+                swapped: List[Dict[str, Any]] = []
+                seen_ids: set = set()
+                for ch in rows:
+                    h = (urllib.parse.urlsplit(ch.get("url") or "").hostname or "").lower()
+                    chosen: Optional[Dict[str, Any]] = ch
+                    if h and h in dead_hosts:
+                        chosen = None
+                        for fb in (ch.get("fallbacks") or []):
+                            fb_h = (urllib.parse.urlsplit(fb.get("url") or "").hostname or "").lower()
+                            if fb_h and fb_h not in dead_hosts:
+                                chosen = {
+                                    **ch,
+                                    "id": fb.get("id") or ch.get("id") or "",
+                                    "url": fb.get("url") or "",
+                                    "group": fb.get("group") or ch.get("group") or "",
+                                    "quality": fb.get("quality") or ch.get("quality") or "Auto",
+                                    "streamPath": fb.get("streamPath") or ch.get("streamPath") or "",
+                                }
+                                break
+                        if not chosen:
+                            nn = norm_text(ch.get("name") or "")
+                            mirrored = mirrors_by_norm.get(nn) if nn else None
+                            if mirrored:
+                                chosen = mirrored
+                    if not chosen:
+                        continue
+                    cid_key = str(chosen.get("id") or chosen.get("url") or "")
+                    if cid_key and cid_key in seen_ids:
+                        continue
+                    if cid_key:
+                        seen_ids.add(cid_key)
+                    swapped.append(chosen)
+                rows = swapped
         q = (query or "").strip().lower()
         if q:
             rows = [
@@ -1099,6 +2578,19 @@ def list_channels(
         # channels the user actually watches disappear from the Favoritos row.
         if allowed_health:
             rows = [ch for ch in rows if ch.get("health") in allowed_health]
+        if any((media_type, audio, codec, genre, year, has_epg)):
+            rows = [
+                ch for ch in rows
+                if _channel_matches_meta(
+                    ch,
+                    media_type=media_type,
+                    audio=audio,
+                    codec=codec,
+                    genre=genre,
+                    year=year,
+                    has_epg=has_epg,
+                )
+            ]
         total = len(rows)
         page = rows[offset : offset + limit]
         return {"channels": page, "total": total, "offset": offset, "has_more": offset + len(page) < total}
@@ -1113,6 +2605,13 @@ def list_channels(
     # hidden-bad difference is irrelevant, but the index-only count is instant.
     simple_clauses: List[str] = ["c.active=1"]
     simple_params: List[Any] = []
+    dead_hosts = get_dead_hosts(path) if hide_bad else []
+    if dead_hosts:
+        hc = f"c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
+        clauses.append(hc)
+        params.extend(dead_hosts)
+        simple_clauses.append(hc)
+        simple_params.extend(dead_hosts)
     if cat and cat.lower() != "todas":
         clauses.append("c.group_name = ? COLLATE NOCASE")
         params.append(cat)
@@ -1128,6 +2627,19 @@ def list_channels(
         else:
             simple_clauses.append(qf)
             simple_params.extend(qparams)
+    mclauses, mparams = _build_meta_clauses(
+        media_type=media_type,
+        audio=audio,
+        codec=codec,
+        genre=genre,
+        year=year,
+        has_epg=has_epg,
+    )
+    if mclauses:
+        clauses.extend(mclauses)
+        params.extend(mparams)
+        simple_clauses.extend(mclauses)
+        simple_params.extend(mparams)
     qtext = (query or "").strip()
     if qtext:
         like = "%" + _like_escape(qtext.lower()) + "%"
@@ -1135,12 +2647,29 @@ def list_channels(
         query_clause = (
             "(c.name_norm LIKE ? ESCAPE '\\' OR LOWER(c.name) LIKE ? ESCAPE '\\' "
             "OR LOWER(c.group_name) LIKE ? ESCAPE '\\' "
+            "OR LOWER(c.genre) LIKE ? ESCAPE '\\' "
             "OR LOWER(c.quality) LIKE ? ESCAPE '\\')"
         )
         clauses.append(query_clause)
-        params.extend([nlike, like, like, like])
+        params.extend([nlike, like, like, like, like])
         simple_clauses.append(query_clause)
-        simple_params.extend([nlike, like, like, like])
+        simple_params.extend([nlike, like, like, like, like])
+        return _search_channels(
+            category=cat,
+            quality=quality,
+            query=qtext,
+            hide_bad=hide_bad,
+            hide_unstable=hide_unstable,
+            allowed_health=allowed_health,
+            simple_clauses=simple_clauses[:-1],
+            simple_params=simple_params[:-5],
+            full_where=" AND ".join(clauses),
+            full_params=params,
+            limit=limit,
+            offset=offset,
+            path=path,
+            skip_total=skip_total,
+        )
 
     where = " AND ".join(clauses)
     health_rank = (
@@ -1254,7 +2783,12 @@ def _series_cache_write(conn: sqlite3.Connection, data: Dict[str, Any]) -> None:
 
 
 def list_series(
-    category: str = "", limit: int = 0, path: Optional[Path] = None
+    category: str = "",
+    limit: int = 0,
+    path: Optional[Path] = None,
+    quality: str = "",
+    audio: str = "",
+    codec: str = "",
 ) -> Dict[str, Any]:
     """Distinct shows in a category, with episode counts.
 
@@ -1264,19 +2798,23 @@ def list_series(
     cat = (category or "").strip()
     if not cat or not db_exists(path):
         return {"shows": [], "total": 0}
+    ensure_schema(path)
+    has_extra = bool((quality and quality.lower() != "todas") or audio or codec)
     cache_key = (str(path or db_path()), norm_text(cat))
-    hit = _SERIES_CACHE.get(cache_key)
-    if hit and (time.time() - hit[0]) < _SERIES_CACHE_TTL:
-        shows = hit[1]
-        return {
-            "shows": shows[:limit] if limit > 0 else shows,
-            "total": len(shows),
-        }
+    if not has_extra:
+        hit = _SERIES_CACHE.get(cache_key)
+        if hit and (time.time() - hit[0]) < _SERIES_CACHE_TTL:
+            shows = hit[1]
+            return {
+                "shows": shows[:limit] if limit > 0 else shows,
+                "total": len(shows),
+            }
     with _connect(path) as conn:
-        stored = _series_cache_read(conn)
+        stored = _series_cache_read(conn) if not has_extra else {}
         entry = stored.get(cache_key[1])
         if (
-            isinstance(entry, dict)
+            not has_extra
+            and isinstance(entry, dict)
             and isinstance(entry.get("shows"), list)
             and (time.time() - float(entry.get("at") or 0)) < _SERIES_CACHE_TTL
         ):
@@ -1286,10 +2824,25 @@ def list_series(
                 "shows": shows[:limit] if limit > 0 else shows,
                 "total": len(shows),
             }
+        dead_hosts = get_dead_hosts(path)
+        extra_sql = ""
+        extra_params: List[Any] = [cat]
+        if dead_hosts:
+            extra_sql += f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
+            extra_params.extend(dead_hosts)
+        if has_extra:
+            qf, qparams = _quality_clause(quality)
+            if qf and "h." not in qf and "COALESCE" not in qf:
+                extra_sql += f" AND {qf}"
+                extra_params.extend(qparams)
+            mclauses, mparams = _build_meta_clauses(audio=audio, codec=codec)
+            for mc in mclauses:
+                extra_sql += f" AND {mc}"
+            extra_params.extend(mparams)
         rows = conn.execute(
-            "SELECT c.name, c.logo FROM channels c "
-            "WHERE c.active=1 AND c.group_name = ? COLLATE NOCASE",
-            (cat,),
+            f"SELECT c.name, c.logo FROM channels c "
+            f"WHERE c.active=1 AND c.group_name = ? COLLATE NOCASE{extra_sql}",
+            extra_params,
         ).fetchall()
         shows_map: Dict[str, Dict[str, Any]] = {}
         for row in rows:
@@ -1311,9 +2864,11 @@ def list_series(
             shows_map.values(),
             key=lambda s: (-int(s.get("count") or 0), norm_text(s.get("title") or "")),
         )
-        stored[cache_key[1]] = {"at": int(time.time()), "shows": shows}
-        _series_cache_write(conn, stored)
-    _SERIES_CACHE[cache_key] = (time.time(), shows)
+        if not has_extra:
+            stored[cache_key[1]] = {"at": int(time.time()), "shows": shows}
+            _series_cache_write(conn, stored)
+    if not has_extra:
+        _SERIES_CACHE[cache_key] = (time.time(), shows)
     return {
         "shows": shows[:limit] if limit > 0 else shows,
         "total": len(shows),
@@ -1321,7 +2876,7 @@ def list_series(
 
 
 def get_channels_by_cids(
-    cids: Sequence[str], path: Optional[Path] = None
+    cids: Sequence[str], path: Optional[Path] = None, include_fallbacks: bool = True
 ) -> List[Dict[str, Any]]:
     cleaned = [c for c in cids if c]
     if not cleaned or not db_exists(path):
@@ -1335,7 +2890,14 @@ def get_channels_by_cids(
                 f"{_SELECT_CHANNEL} WHERE c.id IN ({','.join('?' for _ in chunk)})",
                 chunk,
             ).fetchall()
-        out.extend(_channels_with_fallbacks(rows, path=path))
+        if include_fallbacks:
+            out.extend(_channels_with_fallbacks(rows, path=path))
+        else:
+            for r in rows:
+                ch = _row_to_channel(r)
+                ch["groupKey"] = str(r["group_key"] or "")
+                ch["fallbacks"] = []
+                out.append(ch)
     return out
 
 
@@ -1354,6 +2916,52 @@ def get_channels_by_urls(
                 chunk,
             ).fetchall()
         out.extend(_channels_with_fallbacks(rows, path=path))
+    return out
+
+
+def find_mirrors_by_names(
+    names: Sequence[str], path: Optional[Path] = None
+) -> Dict[str, Dict[str, Any]]:
+    """Fast batched lookup of healthy channels/VODs matching exact normalized names."""
+    norms = sorted({norm_text(n) for n in names if norm_text(n)})
+    if not norms or not db_exists(path):
+        return {}
+    ensure_schema(path)
+    dead_hosts = get_dead_hosts(path)
+    host_excl = (
+        f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
+        if dead_hosts else ""
+    )
+    rows_by_norm: Dict[str, sqlite3.Row] = {}
+    with _connect(path) as conn:
+        for start in range(0, len(norms), 200):
+            chunk = norms[start : start + 200]
+            rows = conn.execute(
+                f"""
+                {_SELECT_CHANNEL.replace('FROM channels c', 'FROM channels c INDEXED BY idx_channels_active_name_norm', 1)}
+                WHERE c.active=1
+                  AND COALESCE(h.status,'unknown') <> 'bad'
+                  {host_excl}
+                  AND c.name_norm IN ({','.join('?' for _ in chunk)})
+                ORDER BY
+                  CASE COALESCE(h.status,'unknown') WHEN 'ok' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END,
+                  c.priority ASC,
+                  CASE c.kind WHEN 'live' THEN 0 ELSE 1 END
+                """,
+                dead_hosts + chunk,
+            ).fetchall()
+            for r in rows:
+                nn = str(r["name_norm"] or "")
+                if nn and nn not in rows_by_norm:
+                    rows_by_norm[nn] = r
+    if not rows_by_norm:
+        return {}
+    hydrated = _channels_with_fallbacks(list(rows_by_norm.values()), path=path)
+    out: Dict[str, Dict[str, Any]] = {}
+    for ch in hydrated:
+        nn = norm_text(ch.get("name") or "")
+        if nn and nn not in out:
+            out[nn] = ch
     return out
 
 
@@ -1563,9 +3171,15 @@ def insert_missing_health_records(
 def clear_health(path: Optional[Path] = None) -> None:
     if not db_exists(path):
         return
+    ensure_schema(path)
     with _connect(path) as conn:
         conn.execute("DELETE FROM channel_health")
+        conn.execute("DELETE FROM host_health")
         conn.commit()
+    with _HOST_LOCK:
+        _HOST_CACHE.clear()
+        _HOST_FAIL_STREAK.clear()
+        _HOST_SAMPLE_VERIFIED_AT.clear()
     invalidate_query_cache()
 
 

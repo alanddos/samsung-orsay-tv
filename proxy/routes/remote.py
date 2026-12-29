@@ -1,107 +1,198 @@
 """Web Remote Control, Server Admin & TV App Browser Preview."""
 import mimetypes
+import os
 from pathlib import Path
-from flask import Blueprint, Response, send_from_directory
+from flask import Blueprint, Response, redirect, send_from_directory
+
+from .mobile_remote import MOBILE_REMOTE_HTML
 
 remote_bp = Blueprint("remote", __name__)
-APP_DIR = (Path(__file__).resolve().parents[2] / "app").resolve()
+APP_DIR = Path(os.environ.get("APP_DIR") or (Path(__file__).resolve().parents[2] / "app")).resolve()
 
 REMOTE_HTML = r"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Controle & Servidor - MeuTV</title>
+<title>MeuTV Contas &amp; Servidor</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #0b0f17; color: #e2e8f0; margin: 0; padding: 16px; max-width: 740px; margin-inline: auto; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0f17; color: #e2e8f0; margin: 0; padding: 16px; max-width: 960px; margin-inline: auto; }
   .header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
   h1 { font-size: 20px; color: #60a5fa; margin: 0; }
-  .pill { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #1e293b; color: #94a3b8; border: 1px solid #334155; }
+  .secret-box { background: #064e3b; border: 1px solid #059669; color: #d1fae5; border-radius: 10px; padding: 12px 14px; margin: 10px 0 14px; }
+  .secret-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 22px; font-weight: 800; letter-spacing: 0.14em; color: #fff; margin: 6px 0; }
+  .secret-link { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; color: #a7f3d0; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: #1e293b; color: #cbd5e1; border: 1px solid #334155; white-space: nowrap; }
   .pill.ok { background: #064e3b; color: #6ee7b7; border-color: #059669; }
   .pill.warn { background: #451a03; color: #fcd34d; border-color: #d97706; }
   .pill.off { background: #450a0a; color: #fca5a5; border-color: #dc2626; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
-  .tab-btn { flex: 1; padding: 10px 14px; border-radius: 9px; border: 1px solid #26334d; background: #111827; color: #94a3b8; font-size: 14px; font-weight: 700; cursor: pointer; margin: 0; }
+  .pill.blue { background: #172554; color: #93c5fd; border-color: #2563eb; }
+  .pill.purple { background: #2e1065; color: #d8b4fe; border-color: #7c3aed; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  .tab-btn { flex: 1; min-width: 140px; padding: 10px 14px; border-radius: 9px; border: 1px solid #26334d; background: #111827; color: #94a3b8; font-size: 14px; font-weight: 700; cursor: pointer; margin: 0; }
   .tab-btn.active { background: #1d4ed8; color: #fff; border-color: #3b82f6; }
-  .card { background: #161e2e; border: 1px solid #26334d; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  .card { background: #161e2e; border: 1px solid #26334d; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
   .card-title { font-size: 14px; font-weight: 700; color: #cbd5e1; margin-bottom: 10px; }
-  label { display: block; font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
-  input[type=text], input:not([type]), select { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 8px; }
+  label { display: block; font-size: 12px; color: #94a3b8; margin-bottom: 5px; }
+  input[type=text], input:not([type]), select { width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 14px; margin-bottom: 8px; }
   input[type=file] { color: #94a3b8; font-size: 13px; margin-bottom: 8px; max-width: 100%; }
-  button { padding: 10px 14px; border-radius: 8px; border: 0; background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; margin-right: 6px; margin-bottom: 6px; }
+  button { padding: 8px 13px; border-radius: 8px; border: 0; background: #2563eb; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; margin-right: 6px; margin-bottom: 6px; }
+  button.sm { padding: 5px 9px; font-size: 12px; margin: 0; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   button.sec { background: #334155; }
   button.green { background: #059669; }
   button.amber { background: #d97706; }
   button.red { background: #dc2626; }
-  .item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #1e293b; }
+  .item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #1e293b; flex-wrap: wrap; }
   .item:last-child { border-bottom: 0; }
-  .meta { font-size: 13px; color: #94a3b8; line-height: 1.45; }
+  .meta { font-size: 12px; color: #94a3b8; line-height: 1.45; }
   #status { font-size: 14px; color: #34d399; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
-  .stat-box { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .stat-box { background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 10px 12px; }
   .stat-k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; margin-bottom: 4px; }
-  .stat-v { font-size: 14px; font-weight: 700; color: #f1f5f9; word-break: break-word; }
-  .bar-track { height: 7px; background: #1e293b; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .stat-v { font-size: 16px; font-weight: 700; color: #f1f5f9; word-break: break-word; }
+  .bar-track { height: 6px; background: #1e293b; border-radius: 4px; overflow: hidden; margin-top: 5px; }
   .bar-fill { height: 100%; background: #3b82f6; width: 0%; transition: width 0.25s; }
   .chk-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #cbd5e1; margin: 8px 0 10px; cursor: pointer; }
   .chk-row input { width: auto; margin: 0; }
   .term-out { background: #090d14; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow-y: auto; margin: 8px 0 0; }
   .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .acct-card { background: #111827; border: 1px solid #26334d; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  .acct-card.live { border-color: #059669; box-shadow: 0 0 0 1px rgba(16,185,129,0.2); }
+  .acct-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid #1e293b; }
+  .acct-title { font-size: 16px; font-weight: 800; color: #f8fafc; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .acct-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .acct-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-top: 10px; }
+  .sub-box { background: #0b1220; border: 1px solid #1e293b; border-radius: 9px; padding: 10px; }
+  .sub-h { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; margin-bottom: 7px; display: flex; justify-content: space-between; align-items: center; }
+  .sub-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 5px 0; border-bottom: 1px solid #162033; font-size: 12px; }
+  .sub-row:last-child { border-bottom: 0; }
+  .sub-name { color: #e2e8f0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 190px; }
+  .sub-sub { font-size: 11px; color: #94a3b8; }
+  .live-card { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: #0b1726; border: 1px solid #1e3a5f; border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; background: #0f172a; border: 1px solid #26334d; border-radius: 999px; padding: 3px 8px; font-size: 11px; color: #cbd5e1; margin: 2px 4px 2px 0; }
+  .chip a { color: #f87171; text-decoration: none; font-weight: 800; margin-left: 2px; }
 </style>
 </head>
 <body>
   <div class="header">
-    <h1>MeuTV Control</h1>
+    <div>
+      <h1>MeuTV • Gerenciador de Contas</h1>
+      <div class="meta">Acesso controlado por código — cada conta reúne dispositivos, favoritos e onde parou</div>
+    </div>
     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-      <a href="/tv" style="text-decoration:none; padding:5px 11px; border-radius:999px; background:#1d4ed8; color:#fff; font-size:12px; font-weight:700;">Simulador TV (/tv)</a>
+      <a href="/remote" style="text-decoration:none; padding:6px 12px; border-radius:999px; background:#059669; color:#fff; font-size:12px; font-weight:700;">Controle (/remote)</a>
+      <a href="/tv" style="text-decoration:none; padding:6px 12px; border-radius:999px; background:#1d4ed8; color:#fff; font-size:12px; font-weight:700;">Abrir Player (/tv)</a>
+      <a href="/sair" style="text-decoration:none; padding:6px 12px; border-radius:999px; background:#334155; color:#e2e8f0; font-size:12px; font-weight:600;">Sair</a>
       <span id="envPill" class="pill">Conectando...</span>
     </div>
   </div>
 
   <div class="tabs">
-    <button id="tabBtn-remote" class="tab-btn active" onclick="switchTab('remote')">Controle &amp; IPTV</button>
-    <button id="tabBtn-server" class="tab-btn" onclick="switchTab('server')">Servidor &amp; Logs</button>
+    <button id="tabBtn-accounts" class="tab-btn active" onclick="switchTab('accounts')">Contas &amp; Ao Vivo</button>
+    <button id="tabBtn-iptv" class="tab-btn" onclick="switchTab('iptv')">IPTV &amp; Listas</button>
+    <button id="tabBtn-server" class="tab-btn" onclick="switchTab('server')">Servidor &amp; Controle</button>
   </div>
 
-  <!-- ABA 1: CONTROLE & IPTV -->
-  <div id="tab-remote">
-    <div class="card">
-      <div id="status">Carregando status...</div>
-      <div style="margin-top:10px;">
-        <button onclick="api('/playpause')">Play / Pause</button>
-        <button class="sec" onclick="api('/previous')">Anterior</button>
-        <button class="sec" onclick="api('/next')">Proximo</button>
-        <button class="red" onclick="api('/stop')">Parar</button>
+  <!-- ABA 1: CONTAS & AO VIVO -->
+  <div id="tab-accounts">
+    <div class="grid-4">
+      <div class="stat-box">
+        <div class="stat-k">Assistindo Agora</div>
+        <div class="stat-v" id="kpiLive" style="color:#34d399;">0</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">Contas Ativas</div>
+        <div class="stat-v" id="kpiAccounts">--</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">Dispositivos Online</div>
+        <div class="stat-v" id="kpiOnline">--</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">Canais IPTV</div>
+        <div class="stat-v" id="kpiChannels">--</div>
       </div>
     </div>
 
     <div class="card">
-      <label>Enviar Link direto do YouTube / Video para a TV</label>
-      <input id="castUrl" placeholder="https://www.youtube.com/watch?v=..." />
-      <button onclick="sendCast('video')">Tocar Video na TV</button>
-      <button class="sec" onclick="sendCast('music')">Tocar Musica</button>
+      <div class="header" style="margin-bottom:8px;">
+        <div class="card-title" style="margin:0;">Assistindo Agora (Ao Vivo &amp; VOD)</div>
+        <button class="sec sm" onclick="loadAccountsDashboard()">Atualizar</button>
+      </div>
+      <div id="liveViewersBox" class="meta">Carregando atividade ao vivo...</div>
     </div>
 
     <div class="card">
-      <label>Buscar no YouTube pelo celular/PC e mandar para a TV</label>
-      <input id="ytQuery" placeholder="Ex: Podpah, lo-fi, documentario..." onkeydown="if(event.key==='Enter') searchYt();" />
-      <button onclick="searchYt()">Buscar</button>
-      <button class="sec" onclick="addYtHistoryFromInput()">Salvar Atalho na TV</button>
-      <div id="ytHistoryBox" class="meta" style="margin-top:8px;"></div>
-      <div id="ytProfileBox" class="meta" style="margin-top:6px;"></div>
-      <div id="ytResults"></div>
+      <div class="header" style="margin-bottom:6px;">
+        <div class="card-title" style="margin:0;">Contas &amp; Códigos de Acesso</div>
+        <div class="toolbar">
+          <button class="green sm" onclick="toggleCreateAccount()">+ Nova Conta</button>
+          <button class="sec sm" onclick="loadAccountsDashboard()">Atualizar</button>
+        </div>
+      </div>
+
+      <div id="accCreateBox" style="display:none; padding:12px; margin:8px 0 12px; background:#0b1220; border:1px solid #26334d; border-radius:10px;">
+        <div class="grid-2">
+          <div>
+            <label>Nome da Conta (ex.: Alan, Mãe, Sala)</label>
+            <input id="accName" placeholder="Ex: Mãe" maxlength="60" />
+          </div>
+          <div>
+            <label>Validade</label>
+            <select id="accDays">
+              <option value="7">7 dias</option>
+              <option value="30">30 dias</option>
+              <option value="90" selected>90 dias</option>
+              <option value="365">1 ano</option>
+              <option value="0">Sem validade</option>
+            </select>
+          </div>
+          <div>
+            <label>Papel</label>
+            <select id="accRole">
+              <option value="family" selected>Parente (Só assistir TV)</option>
+              <option value="admin">Administrador (Painel + TV)</option>
+            </select>
+          </div>
+          <div>
+            <label>Código personalizado (opcional)</label>
+            <input id="accCustomCode" placeholder="Vazio = gerar XXXX-XXXX" maxlength="24" />
+          </div>
+        </div>
+        <button class="green" onclick="createAccess()">Gerar Código e Link</button>
+        <button class="sec" onclick="toggleCreateAccount(false)">Fechar</button>
+        <div id="accCreateMsg" class="meta" style="margin-top:6px;"></div>
+      </div>
+
+      <div id="accSecretBox" class="secret-box" style="display:none;"></div>
+      <div id="accAccountsList" class="meta">Carregando contas...</div>
     </div>
 
+    <div class="card" id="unassignedCard" style="display:none;">
+      <div class="header" style="margin-bottom:8px;">
+        <div>
+          <div class="card-title" style="margin:0;">Dispositivos Avulsos / Histórico Pré-Código</div>
+          <div class="meta">Dispositivos antigos sem conta vinculada; você pode migrar o histórico para uma conta existente.</div>
+        </div>
+      </div>
+      <div id="unassignedDevicesList" class="meta"></div>
+    </div>
+  </div>
+
+  <!-- ABA 2: IPTV & LISTAS -->
+  <div id="tab-iptv" style="display:none;">
     <div class="card">
-      <label>Adicionar Lista IPTV (.m3u / .m3u8 por URL)</label>
+      <div class="card-title">Adicionar Lista IPTV (.m3u / .m3u8)</div>
       <input id="m3uName" placeholder="Nome da lista (ex: Canais)" value="Minha Lista" />
       <input id="m3uUrl" placeholder="https://.../lista.m3u" />
       <button onclick="addM3u()">Salvar Lista IPTV</button>
       <button class="red" onclick="clearM3u()">Limpar Listas</button>
 
       <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
-        <label>Ou enviar arquivo .m3u / .m3u8 direto do PC/Celular (sem scp)</label>
+        <label>Ou enviar arquivo .m3u / .m3u8 direto do PC/Celular</label>
         <div class="toolbar">
           <input id="m3uFile" type="file" accept=".m3u,.m3u8,.txt" style="margin:0;" />
           <button class="sec" onclick="uploadM3uFile()">Enviar Arquivo .m3u</button>
@@ -110,12 +201,12 @@ REMOTE_HTML = r"""<!DOCTYPE html>
 
       <div id="m3uMsg" class="meta" style="margin-top:6px;"></div>
       <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
-        <div class="meta" id="healthSummary" style="margin-bottom:8px;">Qualificacao de canais: carregando...</div>
-        <button class="sec" onclick="runCleanup('scan')">Limpar Canais Offline</button>
+        <div class="meta" id="healthSummary" style="margin-bottom:8px;">Qualificação de canais: carregando...</div>
+        <button class="sec" onclick="runCleanup('scan')">Verificar Servidores &amp; Limpar Offline</button>
         <button class="sec" onclick="runCleanup('scan_res')">Testar + Medir Qualidade</button>
-        <button onclick="runReviewSlow('slow_and_bad')">Revisar Conexoes Lentas</button>
+        <button onclick="runReviewSlow('slow_and_bad')">Revisar Conexões Lentas</button>
         <button class="sec" onclick="runReviewSlow('all')">Medir Velocidade (Todos)</button>
-        <button class="sec" onclick="runCleanup('reset')">Resetar Qualificacoes</button>
+        <button class="sec" onclick="runCleanup('reset')">Resetar Qualificações</button>
         <div id="cleanupStatus" class="meta" style="margin-top:4px;"></div>
         <div id="reviewSlowStatus" class="meta" style="margin-top:4px;"></div>
       </div>
@@ -123,15 +214,15 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
         <div class="toolbar">
           <div class="meta" id="epgStatusBox">Guia EPG: verificando...</div>
-          <button class="sec" style="margin:0; padding:6px 12px; font-size:12px;" onclick="refreshEpgNow()">Atualizar Guia EPG</button>
+          <button class="sec sm" onclick="refreshEpgNow()">Atualizar Guia EPG</button>
         </div>
         <div id="iptvFavBox" class="meta" style="margin-top:8px;"></div>
       </div>
 
       <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
         <div class="toolbar">
-          <div class="meta" style="color:#cbd5e1;font-weight:bold;">Atualizacao via GitHub (Commits)</div>
-          <button class="sec" style="margin:0; padding:6px 12px; font-size:12px;" onclick="runGitSync(false)">Verificar Atualizacoes</button>
+          <div class="meta" style="color:#cbd5e1;font-weight:bold;">Atualização via GitHub (Commits)</div>
+          <button class="sec sm" onclick="runGitSync(false)">Verificar Atualizações</button>
         </div>
         <label class="chk-row" style="margin-top:6px;">
           <input id="chkAutoGitSync" type="checkbox" checked onchange="saveGitSyncOpts()" />
@@ -149,46 +240,46 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ABA 2: SERVIDOR & LOGS -->
+  <!-- ABA 3: SERVIDOR & CONTROLE -->
   <div id="tab-server" style="display:none;">
     <div class="card">
       <div class="header" style="margin-bottom:10px;">
         <div class="card-title" style="margin:0;">Status do Servidor</div>
-        <button class="sec" style="margin:0; padding:6px 12px; font-size:12px;" onclick="refreshSystem()">Atualizar</button>
+        <button class="sec sm" onclick="refreshSystem()">Atualizar</button>
       </div>
 
       <div class="grid-2">
         <div class="stat-box">
-          <div class="stat-k">Ambiente &amp; Endereco</div>
+          <div class="stat-k">Ambiente &amp; Endereço</div>
           <div class="stat-v" id="sysEnv">--</div>
           <div class="meta" id="sysUptime">--</div>
         </div>
         <div class="stat-box">
-          <div class="stat-k">Codigo (Git)</div>
+          <div class="stat-k">Código (Git)</div>
           <div class="stat-v" id="sysGit">--</div>
           <div class="meta" id="sysGitSubject">--</div>
         </div>
         <div class="stat-box">
-          <div class="stat-k">Memoria RAM</div>
+          <div class="stat-k">Memória RAM</div>
           <div class="stat-v" id="sysRam">--</div>
           <div class="bar-track"><div id="sysRamBar" class="bar-fill"></div></div>
           <div class="meta" id="sysDisk" style="margin-top:4px;">--</div>
         </div>
         <div class="stat-box">
-          <div class="stat-k">Servicos</div>
+          <div class="stat-k">Serviços</div>
           <div class="meta" id="sysServices" style="color:#e2e8f0;">Carregando...</div>
         </div>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-title">Manutencao &amp; Controle (1 clique)</div>
+      <div class="card-title">Manutenção &amp; Controle (1 clique)</div>
       <label class="chk-row">
         <input id="chkAutoCleanup" type="checkbox" checked />
-        <span>Ativar limpeza automatica de canais ao reiniciar proxy</span>
+        <span>Ativar limpeza automática de canais ao reiniciar proxy</span>
       </label>
       <div>
-        <button class="sec" id="btnGitCheck" onclick="sysAction('git_check')">Verificar Atualizacoes</button>
+        <button class="sec" id="btnGitCheck" onclick="sysAction('git_check')">Verificar Atualizações</button>
         <button id="btnGitUpdate" onclick="sysAction('git_update_restart')">Atualizar (Git) &amp; Reiniciar Proxy</button>
         <button class="sec" id="btnRestartProxy" onclick="sysAction('restart_proxy')">Reiniciar Proxy</button>
         <button class="green" id="btnReviewerToggle" onclick="toggleReviewer()">Ligar Slow Reviewer</button>
@@ -196,6 +287,32 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="sysActionMsg" class="meta" style="margin-top:6px;"></div>
       <pre id="sysActionOut" class="term-out" style="display:none;"></pre>
+    </div>
+
+    <div class="card">
+      <div class="header" style="margin-bottom:8px;">
+        <div class="card-title" style="margin:0;">Controle Remoto &amp; Cast na TV</div>
+        <div id="status">Carregando status...</div>
+      </div>
+      <div style="margin-bottom:10px;">
+        <button onclick="api('/playpause')">Play / Pause</button>
+        <button class="sec" onclick="api('/previous')">Anterior</button>
+        <button class="sec" onclick="api('/next')">Próximo</button>
+        <button class="red" onclick="api('/stop')">Parar</button>
+      </div>
+      <label>Enviar Link direto do YouTube / Vídeo para a TV</label>
+      <input id="castUrl" placeholder="https://www.youtube.com/watch?v=..." />
+      <button onclick="sendCast('video')">Tocar Vídeo na TV</button>
+      <button class="sec" onclick="sendCast('music')">Tocar Música</button>
+      <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e293b;">
+        <label>Buscar no YouTube para mandar para a TV</label>
+        <input id="ytQuery" placeholder="Ex: Podpah, lo-fi, documentário..." onkeydown="if(event.key==='Enter') searchYt();" />
+        <button onclick="searchYt()">Buscar</button>
+        <button class="sec" onclick="addYtHistoryFromInput()">Salvar Atalho</button>
+        <div id="ytHistoryBox" class="meta" style="margin-top:8px;"></div>
+        <div id="ytProfileBox" class="meta" style="margin-top:6px;"></div>
+        <div id="ytResults"></div>
+      </div>
     </div>
 
     <div class="card">
@@ -223,10 +340,11 @@ REMOTE_HTML = r"""<!DOCTYPE html>
   </div>
 
 <script>
-var _activeTab = 'remote';
+var _activeTab = 'accounts';
 var _logKind = 'proxy';
 var _sysSnapshot = null;
 var _reconnecting = false;
+var _accountsCache = [];
 
 function esc(str) {
   return String(str == null ? '' : str)
@@ -248,16 +366,395 @@ function fmtUptime(sec) {
   return s + 's';
 }
 
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  var h = Math.floor(sec / 3600);
+  var m = Math.floor((sec % 3600) / 60);
+  var s = sec % 60;
+  if (h > 0) return h + 'h ' + (m < 10 ? '0' : '') + m + 'm';
+  if (m > 0) return m + 'm';
+  return s + 's';
+}
+
+function fmtDate(ts) {
+  if (!ts) return 'nunca';
+  try { return new Date(ts * 1000).toLocaleString('pt-BR'); } catch (e) { return String(ts); }
+}
+
 function switchTab(name) {
   _activeTab = name;
-  document.getElementById('tab-remote').style.display = (name === 'remote') ? 'block' : 'none';
-  document.getElementById('tab-server').style.display = (name === 'server') ? 'block' : 'none';
-  document.getElementById('tabBtn-remote').className = 'tab-btn' + (name === 'remote' ? ' active' : '');
-  document.getElementById('tabBtn-server').className = 'tab-btn' + (name === 'server' ? ' active' : '');
-  if (name === 'server') {
+  ['accounts', 'iptv', 'server'].forEach(function(t) {
+    var el = document.getElementById('tab-' + t);
+    var btn = document.getElementById('tabBtn-' + t);
+    if (el) el.style.display = (t === name) ? 'block' : 'none';
+    if (btn) btn.className = 'tab-btn' + (t === name ? ' active' : '');
+  });
+  if (name === 'accounts') {
+    loadAccountsDashboard();
+  } else if (name === 'iptv') {
+    loadM3uInfo();
+  } else if (name === 'server') {
     refreshSystem();
+    refreshStatus();
+    loadYtHistory();
+    loadYtProfile();
     fetchLogs();
   }
+}
+
+function toggleCreateAccount(force) {
+  var box = document.getElementById('accCreateBox');
+  if (!box) return;
+  var show = (typeof force === 'boolean') ? force : (box.style.display === 'none');
+  box.style.display = show ? 'block' : 'none';
+}
+
+var _lastCreatedCred = null;
+
+function copyText(txt, msgId, label) {
+  function done() {
+    var el = document.getElementById(msgId);
+    if (el) { el.style.color = '#34d399'; el.textContent = label + ' copiado!'; }
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done).catch(function(){});
+  } else {
+    var ta = document.createElement('textarea');
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+}
+
+function copyCred(kind) {
+  if (!_lastCreatedCred) return;
+  if (kind === 'code') copyText(_lastCreatedCred.code || '', 'accSecretMsg', 'Código');
+  else if (kind === 'link') copyText(_lastCreatedCred.invite_url || '', 'accSecretMsg', 'Link');
+  else {
+    var msg = 'Acesse a MeuTV pelo link: ' + (_lastCreatedCred.invite_url || '') +
+      '\nOu digite o código na TV/Celular: ' + (_lastCreatedCred.code || '');
+    copyText(msg, 'accSecretMsg', 'Convite');
+  }
+}
+
+function showSecretBox(data, titleText) {
+  _lastCreatedCred = data;
+  var box = document.getElementById('accSecretBox');
+  if (!box) return;
+  box.style.display = 'block';
+  box.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+      '<div style="font-weight:700;">' + esc(titleText) + ' (salve agora — só exibido uma vez):</div>' +
+      '<button class="sec sm" onclick="document.getElementById(\'accSecretBox\').style.display=\'none\'">Fechar</button>' +
+    '</div>' +
+    '<div class="secret-code">' + esc(data.code || '') + '</div>' +
+    '<div class="secret-link">Link direto: ' + esc(data.invite_url || '') + '</div>' +
+    '<div style="margin-top:10px;">' +
+      '<button onclick="copyCred(\'code\')">Copiar Código</button>' +
+      '<button class="sec" onclick="copyCred(\'link\')">Copiar Link</button>' +
+      '<button class="sec" onclick="copyCred(\'msg\')">Copiar Mensagem</button>' +
+    '</div>' +
+    '<div id="accSecretMsg" class="meta" style="margin-top:6px;color:#a7f3d0;"></div>';
+}
+
+function createAccess() {
+  var name = document.getElementById('accName').value.trim();
+  var days = parseInt(document.getElementById('accDays').value, 10);
+  var role = document.getElementById('accRole').value;
+  var code = document.getElementById('accCustomCode').value.trim();
+  var msg = document.getElementById('accCreateMsg');
+  if (!name) { msg.style.color = '#fbbf24'; msg.textContent = 'Informe o nome da conta.'; return; }
+  msg.style.color = '#38bdf8'; msg.textContent = 'Gerando acesso...';
+  fetch('/api/access/tokens', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: name, days: isNaN(days) ? 90 : days, role: role, code: code})
+  }).then(function(r){ return r.json().then(function(d){ return {ok: r.ok, d: d}; }); }).then(function(res){
+    if (!res.ok || !res.d.ok) {
+      msg.style.color = '#f87171';
+      msg.textContent = 'Erro: ' + ((res.d && res.d.error) || 'falha ao criar');
+      return;
+    }
+    msg.style.color = '#34d399';
+    msg.textContent = 'Conta criada para ' + name + '.';
+    document.getElementById('accName').value = '';
+    document.getElementById('accCustomCode').value = '';
+    toggleCreateAccount(false);
+    showSecretBox(res.d, 'Acesso para ' + name);
+    loadAccountsDashboard();
+  }).catch(function(e){ msg.style.color = '#f87171'; msg.textContent = 'Erro de rede: ' + e; });
+}
+
+function extendAccess(tid, days) {
+  fetch('/api/access/tokens/' + encodeURIComponent(tid) + '/extend', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({days: days})
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function renameAccount(tid, oldName) {
+  var nextName = prompt('Novo nome da conta:', oldName || '');
+  if (!nextName || !nextName.trim()) return;
+  fetch('/api/access/tokens/' + encodeURIComponent(tid), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: nextName.trim()})
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function rotateAccess(tid, name) {
+  if (!confirm('Gerar novo código para "' + (name || tid) + '"? O código atual deixará de funcionar.')) return;
+  fetch('/api/access/tokens/' + encodeURIComponent(tid) + '/rotate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({})
+  }).then(function(r){ return r.json().then(function(d){ return {ok: r.ok, d: d}; }); }).then(function(res){
+    if (res.ok && res.d && res.d.ok) {
+      showSecretBox(res.d, 'Novo código para ' + (name || tid));
+      loadAccountsDashboard();
+    }
+  });
+}
+
+function revokeAccess(tid, name) {
+  if (!confirm('Revogar acesso de "' + (name || tid) + '"? A sessão cairá imediatamente.')) return;
+  fetch('/api/access/tokens/' + encodeURIComponent(tid) + '/revoke', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: '{}'
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function deleteAccess(tid, name) {
+  if (!confirm('Excluir permanentemente o registro revogado "' + (name || tid) + '"?')) return;
+  fetch('/api/access/tokens/' + encodeURIComponent(tid), { method: 'DELETE' })
+    .then(function(){ loadAccountsDashboard(); });
+}
+
+function renameDevice(devId, oldName) {
+  var next = prompt('Apelido para este dispositivo (ex.: TV da Sala, Celular):', oldName || '');
+  if (!next || !next.trim()) return;
+  fetch('/api/devices/' + encodeURIComponent(devId), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: next.trim()})
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function unlinkDevice(tid, devId) {
+  if (!confirm('Desvincular dispositivo "' + devId + '" desta conta?')) return;
+  fetch('/api/access/tokens/' + encodeURIComponent(tid) + '/unlink-device', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({device_id: devId})
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function delAccountResume(tid, key) {
+  fetch('/api/access/accounts/' + encodeURIComponent(tid) + '/resumes?key=' + encodeURIComponent(key), {
+    method: 'DELETE'
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function delAccountFav(tid, cid) {
+  fetch('/api/access/accounts/' + encodeURIComponent(tid) + '/favorites?cid=' + encodeURIComponent(cid), {
+    method: 'DELETE'
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function migrateScopeToAccount(srcScope) {
+  var sel = document.getElementById('migSel-' + srcScope);
+  if (!sel || !sel.value) return;
+  var tid = sel.value;
+  var msg = document.getElementById('migMsg-' + srcScope);
+  if (msg) msg.textContent = 'Migrando dados...';
+  fetch('/api/access/tokens/' + encodeURIComponent(tid) + '/migrate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({source_scope: srcScope})
+  }).then(function(r){ return r.json(); }).then(function(res){
+    if (res && res.ok) loadAccountsDashboard();
+    else if (msg) msg.textContent = (res && res.error) || 'Erro na migração';
+  }).catch(function(e){ if (msg) msg.textContent = 'Erro: ' + e; });
+}
+
+function renderLiveViewers(viewers) {
+  var box = document.getElementById('liveViewersBox');
+  if (!box) return;
+  if (!viewers || !viewers.length) {
+    box.innerHTML = '<span class="meta">Ninguém assistindo neste momento.</span>';
+    return;
+  }
+  box.innerHTML = viewers.map(function(v) {
+    var who = v.account_name || (v.device_id || 'Sem conta');
+    var kindLabel = (v.kind === 'vod') ? 'VOD' : ((v.kind === 'local') ? 'PC' : 'AO VIVO');
+    var kindCls = (v.kind === 'vod') ? 'purple' : 'ok';
+    var progressTxt = '';
+    if (v.pos_sec > 0) {
+      progressTxt = fmtDuration(v.pos_sec) + (v.dur_sec ? (' / ' + fmtDuration(v.dur_sec)) : '');
+    } else if (v.kbps > 0) {
+      progressTxt = (v.kbps >= 1000 ? ((v.kbps / 1000).toFixed(1) + ' Mbps') : (Math.round(v.kbps) + ' kbps'));
+    }
+    var devBadge = v.device_id ? (' • ' + esc(v.device_id)) : '';
+    return '<div class="live-card">' +
+      '<div>' +
+        '<div style="font-weight:700;color:#f8fafc;">' + esc(v.title || 'Reproduzindo') + ' ' +
+          '<span class="pill ' + kindCls + '">' + kindLabel + '</span> ' +
+          (v.group ? '<span class="pill">' + esc(v.group) + '</span>' : '') +
+        '</div>' +
+        '<div class="meta">Conta: <strong style="color:#93c5fd;">' + esc(who) + '</strong>' + devBadge + '</div>' +
+      '</div>' +
+      '<div style="text-align:right;">' +
+        '<div style="font-weight:700;color:#34d399;font-size:13px;">' + esc(progressTxt || v.state || 'streaming') + '</div>' +
+        '<div class="meta">tempo: ' + esc(fmtDuration(v.elapsed_s || 0)) + '</div>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function loadAccountsDashboard() {
+  fetch('/api/access/accounts').then(function(r){ return r.json(); }).then(function(d){
+    if (!d || !d.ok) return;
+    _accountsCache = d.accounts || [];
+    var sum = d.summary || {};
+    document.getElementById('kpiLive').textContent = String(sum.live_count || 0);
+    document.getElementById('kpiAccounts').textContent = (sum.active_accounts || 0) + ' / ' + (sum.total_accounts || 0);
+    document.getElementById('kpiOnline').textContent = String(sum.online_devices || 0);
+
+    renderLiveViewers(d.live_viewers || []);
+
+    var box = document.getElementById('accAccountsList');
+    if (!_accountsCache.length) {
+      box.innerHTML = 'Nenhuma conta criada ainda.';
+    } else {
+      box.innerHTML = _accountsCache.map(function(a) {
+        var isLive = (a.watching_now || []).length > 0;
+        var stCls = a.status === 'active' ? 'ok' : (a.status === 'expired' ? 'warn' : 'off');
+        var roleCls = a.role === 'admin' ? 'blue' : 'purple';
+        var expTxt = a.expires_at ? ('Expira: ' + fmtDate(a.expires_at)) : 'Sem validade';
+        var iptv = a.iptv || {};
+        var yt = a.youtube || {};
+        var devs = a.devices || [];
+        var resumes = iptv.resumes || [];
+        var favs = iptv.favorites || [];
+
+        var devsHtml = !devs.length
+          ? '<div class="meta">Nenhum dispositivo entrou ainda com este código.</div>'
+          : devs.map(function(dv) {
+              var onPill = dv.online ? '<span class="pill ok">Online</span>' : '<span class="pill">Off</span>';
+              var lbl = dv.client === 'tv' ? 'TV' : (dv.client === 'web' ? 'Web' : 'Dev');
+              return '<div class="sub-row">' +
+                '<div style="min-width:0;">' +
+                  '<div class="sub-name">' + esc(dv.name || dv.id) + '</div>' +
+                  '<div class="sub-sub">' + esc(lbl) + ' • ' + esc(dv.id) + (dv.last_seen ? (' • ' + esc(fmtDate(dv.last_seen))) : '') + '</div>' +
+                '</div>' +
+                '<div style="display:flex;align-items:center;gap:4px;">' + onPill +
+                  '<button class="sec sm" onclick="renameDevice(\'' + esc(dv.id) + '\',\'' + esc(dv.name || '') + '\')" title="Renomear">✎</button>' +
+                  '<button class="red sm" onclick="unlinkDevice(\'' + esc(a.id) + '\',\'' + esc(dv.id) + '\')" title="Desvincular">&times;</button>' +
+                '</div>' +
+              '</div>';
+            }).join('');
+
+        var resHtml = !resumes.length
+          ? '<div class="meta">Nada em andamento.</div>'
+          : resumes.map(function(r) {
+              var pct = r.pct || 0;
+              var tm = r.pos_label + (r.dur_label ? (' / ' + r.dur_label) : '');
+              return '<div class="sub-row">' +
+                '<div style="flex:1;min-width:0;">' +
+                  '<div class="sub-name" title="' + esc(r.title) + '">' + esc(r.title) + '</div>' +
+                  '<div class="sub-sub">' + esc(tm) + (pct ? (' (' + pct + '%)') : '') + ' • ' + esc(fmtDate(r.updated_at)) + '</div>' +
+                  (pct ? '<div class="bar-track" style="height:4px;margin-top:3px;"><div class="bar-fill" style="width:' + pct + '%;"></div></div>' : '') +
+                '</div>' +
+                '<button class="sec sm" onclick="delAccountResume(\'' + esc(a.id) + '\',\'' + esc(r.key) + '\')" title="Limpar">&times;</button>' +
+              '</div>';
+            }).join('');
+
+        var favHtml = !favs.length
+          ? '<div class="meta">Sem favoritos ou tempo assistido ainda.</div>'
+          : favs.map(function(f) {
+              return '<span class="chip"><b>' + esc(f.name) + '</b> <span style="color:#fde68a;">' + esc(f.watch_label || '') + '</span>' +
+                '<a href="#" onclick="delAccountFav(\'' + esc(a.id) + '\',\'' + esc(f.cid) + '\');return false;" title="Remover">&times;</a></span>';
+            }).join('');
+        if (yt.channels_count > 0) {
+          favHtml += '<div class="meta" style="margin-top:6px;">YouTube: ' + yt.channels_count + ' canal(is) seguidos</div>';
+        }
+
+        var liveBanner = '';
+        if (isLive) {
+          liveBanner = '<div style="margin-top:8px;padding:6px 10px;border-radius:8px;background:#064e3b;color:#a7f3d0;font-size:12px;">' +
+            '▶ Assistindo agora: <b>' + esc(a.watching_now.map(function(w){ return w.title; }).join(', ')) + '</b></div>';
+        }
+
+        var actBtns = (a.status !== 'revoked')
+          ? '<button class="sec sm" onclick="renameAccount(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Renomear</button>' +
+            '<button class="sec sm" onclick="extendAccess(\'' + esc(a.id) + '\',30)">+30d</button>' +
+            '<button class="amber sm" onclick="rotateAccess(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Novo Código</button>' +
+            '<button class="red sm" onclick="revokeAccess(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Revogar</button>'
+          : '<button class="red sm" onclick="deleteAccess(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Excluir Registro</button>';
+
+        return '<div class="acct-card' + (isLive ? ' live' : '') + '">' +
+          '<div class="acct-head">' +
+            '<div>' +
+              '<div class="acct-title">' + esc(a.name) +
+                ' <span class="pill ' + stCls + '">' + esc(a.status) + '</span>' +
+                ' <span class="pill ' + roleCls + '">' + (a.role === 'admin' ? 'Admin' : 'Família') + '</span>' +
+                ' <span class="pill">⏱ ' + esc(iptv.total_watch_label || '0m') + '</span>' +
+                ' <span class="pill">★ ' + (iptv.favorites_count || 0) + '</span>' +
+                ' <span class="pill">▶ ' + (iptv.resumes_count || 0) + '</span>' +
+              '</div>' +
+              '<div class="meta" style="margin-top:4px;">' + esc(expTxt) + ' • Último uso: ' + esc(fmtDate(a.last_seen)) + ' • ID: ' + esc(a.id) + '</div>' +
+            '</div>' +
+            '<div class="acct-actions">' + actBtns + '</div>' +
+          '</div>' +
+          liveBanner +
+          '<div class="acct-grid">' +
+            '<div class="sub-box"><div class="sub-h"><span>Dispositivos (' + devs.length + ')</span></div>' + devsHtml + '</div>' +
+            '<div class="sub-box"><div class="sub-h"><span>Onde Parou (' + (iptv.resumes_count || 0) + ')</span></div>' + resHtml + '</div>' +
+            '<div class="sub-box"><div class="sub-h"><span>Favoritos &amp; Mais Vistos (' + (iptv.favorites_count || 0) + ')</span></div>' + favHtml + '</div>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    var unCard = document.getElementById('unassignedCard');
+    var unList = document.getElementById('unassignedDevicesList');
+    var unDevs = d.unassigned_devices || [];
+    if (!unDevs.length) {
+      unCard.style.display = 'none';
+    } else {
+      unCard.style.display = 'block';
+      var activeOpts = _accountsCache.filter(function(a){ return a.status === 'active'; })
+        .map(function(a){ return '<option value="' + esc(a.id) + '">' + esc(a.name) + ' (' + esc(a.role) + ')</option>'; }).join('');
+      unList.innerHTML = unDevs.map(function(u) {
+        var ov = u.iptv || {};
+        var dataTxt = u.has_data
+          ? ('Tempo: ' + esc(ov.total_watch_label || '0m') + ' • Favoritos: ' + (ov.favorites_count || 0) + ' • Onde parou: ' + (ov.resumes_count || 0))
+          : 'Sem histórico salvo';
+        return '<div class="item">' +
+          '<div>' +
+            '<div><b>' + esc(u.name || u.id) + '</b> <span class="pill">' + esc(u.id) + '</span>' +
+              (u.has_data ? ' <span class="pill warn">Tem histórico</span>' : '') +
+            '</div>' +
+            '<div class="meta">' + dataTxt + (u.last_seen ? (' • Visto em ' + esc(fmtDate(u.last_seen))) : '') + '</div>' +
+            '<div class="meta" id="migMsg-' + esc(u.id) + '"></div>' +
+          '</div>' +
+          '<div class="toolbar">' +
+            (activeOpts ? (
+              '<select id="migSel-' + esc(u.id) + '" style="width:auto;margin:0;padding:6px 8px;font-size:12px;">' + activeOpts + '</select>' +
+              '<button class="sm" onclick="migrateScopeToAccount(\'' + esc(u.id) + '\')">Migrar para Conta</button>'
+            ) : '') +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+  }).catch(function(){});
+
+  fetch('/api/iptv/channels?limit=1').then(function(r){ return r.json(); }).then(function(c){
+    var el = document.getElementById('kpiChannels');
+    if (el && c && c.total != null) el.textContent = String(c.total);
+  }).catch(function(){});
 }
 
 function api(path, method, body) {
@@ -523,8 +1020,12 @@ function refreshEpgNow() {
 
 function refreshCleanup() {
   fetch('/api/iptv/cleanup').then(r => r.json()).then(c => {
+    var hh = c.host_health || {};
+    var hostTxt = (hh.bad > 0 || hh.ok > 0)
+      ? (' | Servidores OK: ' + (hh.ok || 0) + ' • Fora do ar ocultos: ' + (hh.bad || 0))
+      : '';
     document.getElementById('healthSummary').textContent =
-      'Qualificados — OK: ' + (c.ok || 0) + ' | Lentos: ' + (c.unstable || 0) + ' | Ruins ocultos: ' + (c.bad || 0);
+      'Qualificados — OK: ' + (c.ok || 0) + ' | Lentos: ' + (c.unstable || 0) + ' | Ruins ocultos: ' + (c.bad || 0) + hostTxt;
     var cl = c.cleanup || {};
     var cs = document.getElementById('cleanupStatus');
     if (cl.running) {
@@ -845,13 +1346,13 @@ document.getElementById('chkAutoCleanup').addEventListener('change', function() 
   this._userTouched = true;
 });
 
-refreshStatus();
-loadM3uInfo();
-loadYtHistory();
-loadYtProfile();
+loadAccountsDashboard();
 refreshSystem();
-setInterval(refreshStatus, 4000);
-setInterval(() => {
+setInterval(function() {
+  if (_activeTab === 'accounts' && !_reconnecting) loadAccountsDashboard();
+  else if (_activeTab === 'server' && !_reconnecting) refreshStatus();
+}, 5000);
+setInterval(function() {
   if (_activeTab === 'server' && !_reconnecting) {
     refreshSystem();
     if (document.getElementById('chkLogAuto').checked) fetchLogs();
@@ -863,11 +1364,26 @@ setInterval(() => {
 """
 
 
+@remote_bp.route("/admin", methods=["GET"])
+def web_admin():
+    """Serve server admin & account manager page (admin-only)."""
+    resp = Response(REMOTE_HTML, mimetype="text/html; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @remote_bp.route("/remote", methods=["GET"])
-@remote_bp.route("/", methods=["GET"])
 def web_remote():
-    """Serve mobile/PC remote control & server admin page."""
-    return Response(REMOTE_HTML, mimetype="text/html; charset=utf-8")
+    """Serve Stitch mobile remote control interface (admin-only)."""
+    resp = Response(MOBILE_REMOTE_HTML, mimetype="text/html; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@remote_bp.route("/", methods=["GET"])
+def root_to_tv():
+    """Keep root pointing to the TV player rather than exposing management."""
+    return redirect("/tv", code=302)
 
 
 TV_PREVIEW_HTML = r"""<!DOCTYPE html>
@@ -875,93 +1391,541 @@ TV_PREVIEW_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Simulador TV MeuTV (960x540)</title>
+<title>Simulador TV MeuTV</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #070b12; color: #e2e8f0; margin: 0; padding: 14px; display: flex; flex-direction: column; align-items: center; }
-  .top { width: 960px; max-width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
-  .top h1 { margin: 0; font-size: 18px; color: #60a5fa; }
-  .links { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .btn-link { text-decoration: none; padding: 7px 12px; border-radius: 8px; background: #1e293b; color: #e2e8f0; font-size: 13px; font-weight: 600; border: 1px solid #334155; cursor: pointer; }
-  .btn-link.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
-  .tv-bezel { background: #000; border: 6px solid #1e293b; border-radius: 10px; box-shadow: 0 18px 40px rgba(0,0,0,0.65); overflow: hidden; max-width: 100%; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #04060A; }
+  .tv-shell { position: fixed; inset: 0; overflow: hidden; background: radial-gradient(circle at center, #0c1220 0%, #04060a 100%); }
+  .tv-viewport { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: hidden; }
+  .tv-bezel { position: absolute; left: 0; top: 0; width: 960px; height: 540px; background: #07090D; overflow: hidden; transform-origin: top left; box-shadow: 0 20px 64px rgba(0,0,0,0.75); }
+  body.is-fullscreen .tv-shell { background: #000; }
+  body.is-fullscreen .tv-bezel { background: #000; box-shadow: none; }
   iframe { display: block; width: 960px; height: 540px; border: 0; background: #0b0f17; }
-  .remote-dock { width: 960px; max-width: 100%; margin-top: 12px; background: #111827; border: 1px solid #26334d; border-radius: 10px; padding: 12px 14px; box-sizing: border-box; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .pad { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  button { padding: 8px 12px; border-radius: 7px; border: 0; background: #2563eb; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; }
-  button.sec { background: #334155; }
-  button.c-red { background: #dc2626; }
-  button.c-green { background: #059669; }
-  button.c-yellow { background: #d97706; }
-  button.c-blue { background: #2563eb; }
-  .note { font-size: 12px; color: #94a3b8; width: 960px; max-width: 100%; margin-top: 8px; line-height: 1.45; }
 </style>
 </head>
 <body>
-  <div class="top">
-    <h1>Simulador TV Samsung Orsay (960x540)</h1>
-    <div class="links">
-      <button class="btn-link primary" onclick="reloadTv()">Recarregar App (F5)</button>
-      <a class="btn-link" href="/remote">Voltar p/ Controle &amp; Admin (/remote)</a>
+  <div class="tv-shell" id="tvShell">
+    <div class="tv-viewport" id="tvViewport">
+      <div class="tv-bezel" id="tvBezel">
+        <iframe id="tvFrame" src="about:blank" tabindex="0" allowfullscreen></iframe>
+      </div>
     </div>
   </div>
-
-  <div class="tv-bezel">
-    <iframe id="tvFrame" src="/tv-app/index.html" tabindex="0"></iframe>
-  </div>
-
-  <div class="remote-dock">
-    <div class="pad">
-      <button class="sec" onclick="sendTvKey(37)">&larr;</button>
-      <button class="sec" onclick="sendTvKey(38)">&uarr;</button>
-      <button class="sec" onclick="sendTvKey(40)">&darr;</button>
-      <button class="sec" onclick="sendTvKey(39)">&rarr;</button>
-      <button onclick="sendTvKey(13)">OK</button>
-      <button class="sec" onclick="sendTvKey(27)">Voltar</button>
-      <button class="sec" onclick="sendTvKey(10252)">Play/Pause</button>
-      <button class="sec" onclick="sendTvKey(68)">CH+</button>
-      <button class="sec" onclick="sendTvKey(65)">CH-</button>
-    </div>
-    <div class="pad">
-      <button class="c-red" onclick="sendTvKey(403)">Vermelho (F1)</button>
-      <button class="c-green" onclick="sendTvKey(404)">Verde (F2)</button>
-      <button class="c-yellow" onclick="sendTvKey(405)">Amarelo (F3)</button>
-      <button class="c-blue" onclick="sendTvKey(406)">Azul (F4)</button>
-    </div>
-  </div>
-
-  <div class="note">
-    <strong>Teclado do PC funciona direto na TV:</strong> Setas (&larr;&uarr;&darr;&rarr;), Enter = OK, Esc = Voltar, F1/F2/F3/F4 = Cores. No video: <strong>&larr;/&rarr;</strong> volta/avanca 30s, <strong>&darr;</strong> abre miniaturas + pesquisas, <strong>CH+/CH-</strong> proximo/anterior.
-    <em>Obs:</em> no simulador, YouTube e canais H.264 tocam ao vivo via MP4 fragmentado; canais H.265/HEVC rodam apenas na TV Samsung.
-  </div>
-
 <script>
-function sendTvKey(code) {
-  var fr = document.getElementById('tvFrame');
-  if (!fr || !fr.contentWindow) return;
+var tvFrame = document.getElementById('tvFrame');
+var tvViewport = document.getElementById('tvViewport');
+var tvBezel = document.getElementById('tvBezel');
+var FRAME_W = 960, FRAME_H = 540;
+var railWheel = { dy: 0, t: 0 };
+var wheelGridHold = { y: null, until: 0, kind: '' };
+
+function isNativeFullscreen() {
+  return !!(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement);
+}
+function isFullscreenActive() {
+  return isNativeFullscreen() || document.body.className.indexOf('pseudo-fullscreen') !== -1;
+}
+function getViewportSize() {
+  var vv = window.visualViewport;
+  var vw = (vv && vv.width) ? vv.width : (window.innerWidth || document.documentElement.clientWidth || FRAME_W);
+  var vh = (vv && vv.height) ? vv.height : (window.innerHeight || document.documentElement.clientHeight || FRAME_H);
+  return { w: Math.max(1, vw), h: Math.max(1, vh) };
+}
+function fitStage() {
+  if (!tvViewport || !tvBezel) return;
+  var vp = getViewportSize();
+  var vw = vp.w, vh = vp.h;
+  // Preserve 16:9 TV proportions on every screen/window ratio without stretching.
+  var scale = Math.min(vw / FRAME_W, vh / FRAME_H);
+  if (!isFinite(scale) || scale <= 0) scale = 1;
+  var left = Math.max(0, Math.round((vw - FRAME_W * scale) / 2));
+  var top = Math.max(0, Math.round((vh - FRAME_H * scale) / 2));
+  tvViewport.style.width = vw + 'px';
+  tvViewport.style.height = vh + 'px';
+  tvBezel.style.left = left + 'px';
+  tvBezel.style.top = top + 'px';
+  tvBezel.style.transformOrigin = 'top left';
+  tvBezel.style.transform = 'scale(' + scale + ')';
+}
+function syncFullscreenState() {
+  var active = isFullscreenActive();
+  if (active) {
+    if (document.body.className.indexOf('is-fullscreen') === -1) document.body.className += ' is-fullscreen';
+  } else {
+    document.body.className = document.body.className.replace(/\s*is-fullscreen/g, '');
+  }
+  fitStage();
+  setTimeout(focusTv, 60);
+}
+function enterFullscreen() {
+  var el = document.documentElement;
+  var fn = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
+  if (!fn) {
+    document.body.className += ' pseudo-fullscreen';
+    syncFullscreenState();
+    return;
+  }
   try {
-    if (fr.contentWindow.Main && typeof fr.contentWindow.Main.onKeyDown === 'function') {
-      fr.contentWindow.Main.onKeyDown({ keyCode: code });
+    var p = fn.call(el);
+    if (p && typeof p.catch === 'function') {
+      p.catch(function() {
+        document.body.className += ' pseudo-fullscreen';
+        syncFullscreenState();
+      });
     }
-    fr.contentWindow.focus();
+  } catch (e) {
+    document.body.className += ' pseudo-fullscreen';
+    syncFullscreenState();
+  }
+}
+function exitFullscreen() {
+  if (isNativeFullscreen()) {
+    var fn = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
+    if (fn) {
+      try {
+        var p = fn.call(document);
+        if (p && typeof p.catch === 'function') p.catch(function() {});
+      } catch (e) {}
+    }
+    return;
+  }
+  document.body.className = document.body.className.replace(/\s*pseudo-fullscreen/g, '');
+  syncFullscreenState();
+}
+function toggleFullscreen() {
+  if (isFullscreenActive()) exitFullscreen(); else enterFullscreen();
+}
+function focusTv() {
+  if (!tvFrame) return;
+  try {
+    var doc = tvFrame.contentDocument || (tvFrame.contentWindow && tvFrame.contentWindow.document);
+    if (doc && isEditableTarget(doc.activeElement)) return;
+    tvFrame.focus();
+    if (tvFrame.contentWindow) tvFrame.contentWindow.focus();
   } catch (e) {}
 }
+function sendTvKey(keyArg) {
+  if (!tvFrame || !tvFrame.contentWindow) return;
+  try {
+    var evObj;
+    if (keyArg && typeof keyArg === 'object') {
+      var code = keyArg.keyCode || keyArg.which || 0;
+      evObj = {
+        keyCode: code,
+        which: code,
+        key: keyArg.key,
+        code: keyArg.code,
+        charCode: keyArg.charCode || 0,
+        shiftKey: !!keyArg.shiftKey,
+        ctrlKey: !!keyArg.ctrlKey,
+        altKey: !!keyArg.altKey,
+        metaKey: !!keyArg.metaKey
+      };
+    } else {
+      evObj = { keyCode: Number(keyArg) || 0 };
+    }
+    if (tvFrame.contentWindow.Main && typeof tvFrame.contentWindow.Main.onKeyDown === 'function') {
+      tvFrame.contentWindow.Main.onKeyDown(evObj);
+    }
+    focusTv();
+  } catch (e) {}
+}
+var SIM_DEVICE_KEY = 'meutv_device_id';
+var simParams = (function() {
+  var out = {};
+  var qs = String(window.location.search || '').replace(/^\?/, '');
+  if (!qs) return out;
+  var parts = qs.split('&');
+  for (var i = 0; i < parts.length; i++) {
+    if (!parts[i]) continue;
+    var kv = parts[i].split('=');
+    var k = decodeURIComponent((kv[0] || '').replace(/\+/g, ' '));
+    var v = decodeURIComponent((kv.slice(1).join('=') || '').replace(/\+/g, ' '));
+    if (k) out[k] = v;
+  }
+  return out;
+})();
+function isValidSimDevice(v) {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(v || ''));
+}
+var simDevice = '';
+try {
+  if (isValidSimDevice(simParams.device) && simParams.device !== 'default') {
+    simDevice = simParams.device;
+    localStorage.setItem(SIM_DEVICE_KEY, simDevice);
+  } else {
+    var savedSimDev = localStorage.getItem(SIM_DEVICE_KEY) || '';
+    if (isValidSimDevice(savedSimDev) && savedSimDev !== 'default') simDevice = savedSimDev;
+  }
+} catch (eSim) {}
+function buildTvFrameSrc(cacheBust) {
+  var qs = [];
+  if (simDevice) qs.push('device=' + encodeURIComponent(simDevice));
+  if (simParams.proxy) qs.push('proxy=' + encodeURIComponent(simParams.proxy));
+  if (cacheBust) qs.push('_t=' + Date.now());
+  return '/tv-app/index.html' + (qs.length ? ('?' + qs.join('&')) : '');
+}
 function reloadTv() {
-  var fr = document.getElementById('tvFrame');
-  if (fr) {
-    fr.src = '/tv-app/index.html?_t=' + Date.now();
+  if (tvFrame) tvFrame.src = buildTvFrameSrc(true);
+}
+tvFrame.src = buildTvFrameSrc(false);
+function isEditableTarget(el) {
+  if (!el) return false;
+  var tag = String(el.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+function onFrameKeyCapture(ev) {
+  var code = ev.keyCode || ev.which || 0;
+  wheelGridHold.y = null;
+  if (ev.altKey && code === 13) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    toggleFullscreen();
+    return;
+  }
+  if (isFullscreenActive() && code === 27) {
+    if (document.body.className.indexOf('pseudo-fullscreen') !== -1) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      exitFullscreen();
+    } else {
+      // Native fullscreen: Esc exits fullscreen in the browser, but should
+      // not also act as "Voltar" inside the TV app (which could stop video).
+      ev.stopPropagation();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    }
   }
 }
+
+/* ---------- Mouse wheel scrolling (web preview only) ---------- */
+function clampNum(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function normalizeWheel(ev) {
+  var dy = (typeof ev.deltaY === 'number') ? ev.deltaY : (-(ev.wheelDelta || 0));
+  var mode = ev.deltaMode || 0;
+  if (mode === 1) dy *= 36;
+  else if (mode === 2) dy *= 400;
+  if (!dy && ev.deltaX) {
+    dy = ev.deltaX;
+    if (mode === 1) dy *= 36;
+    else if (mode === 2) dy *= 400;
+  }
+  return dy;
+}
+function readScrollTop(el, fallback) {
+  if (el && el.style && el.style.top) {
+    var t = parseFloat(el.style.top);
+    if (isFinite(t)) return Math.max(0, -t);
+  }
+  return Math.max(0, Number(fallback) || 0);
+}
+function applyScroll(el, y) {
+  if (el) el.style.top = (-y) + 'px';
+}
+function rememberGridWheel(kind, y) {
+  wheelGridHold.kind = kind;
+  wheelGridHold.y = y;
+  wheelGridHold.until = Date.now() + 1500;
+}
+function applyGridWheelHold(win, UI, doc) {
+  if (wheelGridHold.y == null || Date.now() > wheelGridHold.until) return;
+  if (!UI || UI.screen !== 'app') return;
+  var kindOk = (wheelGridHold.kind === 'yt' && UI.app.tab === 0) ||
+               (wheelGridHold.kind === 'cat' && UI.app.tab === 1 && UI.app.iptvView === 'cat');
+  if (!kindOk) return;
+  var scrollEl = doc.getElementById('appGridScroll');
+  if (!scrollEl) return;
+  var contentH;
+  if (wheelGridHold.kind === 'yt') {
+    contentH = Math.ceil((UI.app.items || []).length / 4) * 118 + 40;
+  } else {
+    var catItems = UI.visibleCatItems ? UI.visibleCatItems() : (UI.app.catItems || []);
+    contentH = 30 + Math.ceil(catItems.length / 4) * 118 + 40;
+  }
+  var maxScroll = Math.max(0, contentH - 476);
+  var y = Math.min(wheelGridHold.y, maxScroll);
+  scrollEl.style.top = (-y) + 'px';
+  UI.app.gridScrollY = y;
+}
+function scrollYoutubeGrid(doc, UI, dy) {
+  var scrollEl = doc.getElementById('appGridScroll');
+  var items = UI.app.items || [];
+  if (!scrollEl || !items.length) return false;
+  var totalRows = Math.ceil(items.length / 4);
+  var contentH = totalRows * 118 + 40;
+  var maxScroll = Math.max(0, contentH - 476);
+  var cur = Math.min(maxScroll, readScrollTop(scrollEl, UI.app.gridScrollY));
+  var next = clampNum(cur + dy, 0, maxScroll);
+  UI.app.gridScrollY = next;
+  applyScroll(scrollEl, next);
+  rememberGridWheel('yt', next);
+  var oldRow = Math.floor((parseInt(UI.app.cardIdx, 10) || 0) / 4);
+  var newRow = clampNum(Math.floor((next + 60) / 118), 0, Math.max(0, totalRows - 1));
+  if (newRow !== oldRow) {
+    var col = (parseInt(UI.app.cardIdx, 10) || 0) % 4;
+    UI.app.cardIdx = Math.min(items.length - 1, newRow * 4 + col);
+    if (UI.clearFocus) UI.clearFocus();
+  }
+  if (dy > 0 && next + 476 >= contentH - 280) {
+    if (UI.maybeLoadMoreYt) UI.maybeLoadMoreYt();
+  }
+  return true;
+}
+function scrollCategoryGrid(doc, UI, dy) {
+  var scrollEl = doc.getElementById('appGridScroll');
+  if (!scrollEl) return false;
+  var items = UI.visibleCatItems ? UI.visibleCatItems() : (UI.app.catItems || []);
+  if (!items.length) return false;
+  var totalRows = Math.ceil(items.length / 4);
+  var headerH = 30;
+  var contentH = headerH + totalRows * 118 + 40;
+  var maxScroll = Math.max(0, contentH - 476);
+  var cur = Math.min(maxScroll, readScrollTop(scrollEl, UI.app.gridScrollY));
+  var next = clampNum(cur + dy, 0, maxScroll);
+  UI.app.gridScrollY = next;
+  applyScroll(scrollEl, next);
+  rememberGridWheel('cat', next);
+  var oldRow = Math.floor((parseInt(UI.app.cardIdx, 10) || 0) / 4);
+  var newRow = clampNum(Math.floor((next - headerH + 60) / 118), 0, Math.max(0, totalRows - 1));
+  if (newRow !== oldRow) {
+    var col = (parseInt(UI.app.cardIdx, 10) || 0) % 4;
+    UI.app.cardIdx = Math.min(items.length - 1, newRow * 4 + col);
+    if (UI.clearFocus) UI.clearFocus();
+  }
+  if (dy > 0 && next + 476 >= contentH - 200) {
+    if (UI.app.catSubView === 'episodes') {
+      var eps = UI.app.catEpisodes || [];
+      if ((items.length < eps.length || UI.app.catEpsHasMore) && !UI.app.catEpsLoading && !UI.app.catLoading && UI.showMoreEpisodes) {
+        UI.showMoreEpisodes();
+      }
+    } else if (UI.app.catIsSeries && (UI.app.catShows || []).length > items.length) {
+      if (UI.showMoreShows) UI.showMoreShows();
+    } else if (UI.app.catHasMore && !UI.app.catLoading && UI.loadMoreCategory) {
+      UI.loadMoreCategory(false);
+    }
+  }
+  return true;
+}
+function scrollHomeBy(doc, UI, dy) {
+  var scrollEl = doc.getElementById('homeScroll');
+  if (!scrollEl) return false;
+  var rows = UI.home.rows || [];
+  var contentH = 168 + rows.length * 148 + 26;
+  var maxScroll = Math.max(0, contentH - 476);
+  var cur = Math.min(maxScroll, readScrollTop(scrollEl, UI.home.scrollY));
+  var next = clampNum(cur + dy, 0, maxScroll);
+  UI.home.scrollY = next;
+  applyScroll(scrollEl, next);
+  if (rows.length) {
+    var oldRow = parseInt(UI.home.rowIdx, 10) || 0;
+    var newRow = clampNum(Math.floor(next / 148), 0, rows.length - 1);
+    if (UI.focusArea !== 'homeRail' || newRow !== oldRow) {
+      UI.focusArea = 'homeRail';
+      UI.home.rowIdx = newRow;
+      var row = rows[newRow];
+      if (row) {
+        var total = (row.items || []).length;
+        if (total) {
+          var off = row.offset || 0;
+          if (UI.home.cardIdx < off) UI.home.cardIdx = off;
+          if (UI.home.cardIdx > off + 3) UI.home.cardIdx = off + 3;
+          if (UI.home.cardIdx >= total) UI.home.cardIdx = total - 1;
+        } else {
+          UI.home.cardIdx = 0;
+        }
+        if (UI.ensureHomeRow) {
+          UI.ensureHomeRow(newRow);
+          UI.ensureHomeRow(newRow + 1);
+        }
+      }
+      if (UI.clearFocus) UI.clearFocus();
+    }
+  }
+  return true;
+}
+function scrollIptvRows(doc, UI, dy) {
+  var scrollEl = doc.getElementById('appScroll');
+  if (!scrollEl) return false;
+  var rows = UI.app.rows || [];
+  if (!rows.length) return false;
+  var contentH = rows.length * 148 + 26;
+  var maxScroll = Math.max(0, contentH - 476);
+  var cur = Math.min(maxScroll, readScrollTop(scrollEl, UI.app.rowScrollY));
+  var next = clampNum(cur + dy, 0, maxScroll);
+  UI.app.rowScrollY = next;
+  applyScroll(scrollEl, next);
+  var newRow = clampNum(Math.floor(next / 148), 0, rows.length - 1);
+  if (newRow !== (parseInt(UI.app.rowIdx, 10) || 0)) {
+    UI.app.rowIdx = newRow;
+    var row = rows[newRow];
+    UI.app.rowCardIdx = row ? (row.offset || 0) : 0;
+    if (UI.ensureAppRow) {
+      for (var i = 0; i < 5; i++) UI.ensureAppRow(newRow + i);
+    }
+    if (UI.clearFocus) UI.clearFocus();
+  }
+  return true;
+}
+function scrollAppRail(UI, dy) {
+  var items = UI.app.viewItems || UI.app.items || [];
+  if (!items.length) return false;
+  var now = Date.now();
+  if ((railWheel.dy > 0 && dy < 0) || (railWheel.dy < 0 && dy > 0)) railWheel.dy = 0;
+  railWheel.dy += dy;
+  if (Math.abs(railWheel.dy) >= 80 && now - railWheel.t > 110) {
+    var dir = railWheel.dy > 0 ? 1 : -1;
+    railWheel.dy = 0;
+    railWheel.t = now;
+    if (UI.pageAppRail) UI.pageAppRail(dir);
+    if (UI.clearFocus) UI.clearFocus();
+  }
+  return true;
+}
+function onFrameWheel(ev) {
+  if (ev.ctrlKey) return;
+  var win = ev.view || (tvFrame && tvFrame.contentWindow);
+  if (!win) return;
+  var doc = win.document;
+  var UI = win.UI, Main = win.Main;
+  if (!UI || !Main) return;
+  if (Main.view === 'player' || Main.kbOpen) return;
+  var dy = normalizeWheel(ev);
+  if (!dy) return;
+  var handled = false;
+  try {
+    if (UI.screen === 'home') {
+      handled = scrollHomeBy(doc, UI, dy);
+    } else if (UI.screen === 'app') {
+      var tab = UI.app.tab;
+      var gridSec = doc.getElementById('appGridSec');
+      var rowsSec = doc.getElementById('appRowsSec');
+      var railSec = doc.getElementById('appRailSec');
+      var gridVisible = gridSec && gridSec.style.display !== 'none';
+      var rowsVisible = rowsSec && rowsSec.style.display !== 'none';
+      var railVisible = railSec && railSec.style.display !== 'none';
+      if (tab === 0 && gridVisible) handled = scrollYoutubeGrid(doc, UI, dy);
+      else if (tab === 1 && UI.app.iptvView === 'cat' && gridVisible) handled = scrollCategoryGrid(doc, UI, dy);
+      else if (tab === 1 && rowsVisible) handled = scrollIptvRows(doc, UI, dy);
+      else if (railVisible) handled = scrollAppRail(UI, dy);
+    } else if (UI.screen === 'search') {
+      if (UI.scrollSearchBy) handled = !!UI.scrollSearchBy(dy);
+    }
+  } catch (e) {}
+  if (handled) ev.preventDefault();
+}
+
+function attachFrameHooks() {
+  var doc = null;
+  try { doc = tvFrame.contentDocument || (tvFrame.contentWindow && tvFrame.contentWindow.document); } catch (e) {}
+  if (!doc || tvFrame.getAttribute('data-hooks') === '1') return;
+  try {
+    doc.addEventListener('keydown', onFrameKeyCapture, true);
+    var wheelOpts = { passive: false, capture: true };
+    try { doc.addEventListener('wheel', onFrameWheel, wheelOpts); }
+    catch (e) { doc.addEventListener('wheel', onFrameWheel, false); }
+    var win = tvFrame.contentWindow;
+    var UI = win && win.UI;
+    if (UI && !UI._webWheelHooked) {
+      UI._webWheelHooked = true;
+      var origGridUpdate = UI.updateAppGridScroll;
+      if (origGridUpdate) {
+        UI.updateAppGridScroll = function() {
+          origGridUpdate.apply(this, arguments);
+          try { applyGridWheelHold(win, UI, doc); } catch (e2) {}
+        };
+      }
+      var origCatUpdate = UI.updateCategoryScroll;
+      if (origCatUpdate) {
+        UI.updateCategoryScroll = function() {
+          origCatUpdate.apply(this, arguments);
+          try { applyGridWheelHold(win, UI, doc); } catch (e3) {}
+        };
+      }
+    }
+    if (!doc.getElementById('tvWebMouseCss')) {
+      var mouseCss = doc.createElement('style');
+      mouseCss.id = 'tvWebMouseCss';
+      mouseCss.textContent = '.mc-card,.mc-pill,.mc-arrow,.mc-tb-btn,.mc-tb-icon,.mc-btn-primary,' +
+        '.mc-cfg-tab,.mc-cfg-btn,.mc-panel-action,.mc-kf-key,.mc-kb-key,' +
+        '.mc-recent-pill,.mc-sr-card,.mc-search-clear,.mc-search-mic,.mc-po-ctl,.mc-po-voltar,.mc-po-icon,' +
+        '.mc-epg-btn,.mc-app-tile,.mc-tray-card,.mc-tray-sec-btn,' +
+        '.mc-tray-empty-btn,.mc-grid-load,.mc-sec-head > span,video.video-player { cursor: pointer; }' +
+        '#searchBar { cursor: text; }' +
+        '.mc-card:hover,.mc-sr-card:hover { border-color: rgba(248,250,252,0.85); box-shadow: 0 0 0 1px rgba(248,250,252,0.35); }' +
+        '.mc-pill:hover,.mc-tb-btn:hover,.mc-tb-icon:hover,.mc-cfg-tab:hover,.mc-cfg-row:hover { border-color: #FFFFFF; color: #F8FAFC; }' +
+        '.mc-btn-primary:hover,.mc-cfg-btn:hover,.mc-panel-action:hover,.mc-kb-key:hover,.mc-recent-pill:hover,.mc-arrow:hover { background-color: #FFFFFF; color: #0B0E14; }';
+      (doc.head || doc.documentElement).appendChild(mouseCss);
+    }
+    var vidEl = doc.querySelector('video.video-player') || (win && win.Main && win.Main.videoEl);
+    if (vidEl && !vidEl.getAttribute('data-web-click')) {
+      vidEl.setAttribute('data-web-click', '1');
+      var videoClickTimer = null;
+      vidEl.addEventListener('click', function() {
+        var w = tvFrame.contentWindow;
+        if (!w || !w.Main || !w.Main.isPlaying) return;
+        if (videoClickTimer) clearTimeout(videoClickTimer);
+        videoClickTimer = setTimeout(function() {
+          videoClickTimer = null;
+          if (w.Main && w.Main.togglePlayPause) w.Main.togglePlayPause();
+        }, 220);
+      });
+      vidEl.addEventListener('dblclick', function() {
+        if (videoClickTimer) {
+          clearTimeout(videoClickTimer);
+          videoClickTimer = null;
+        }
+      });
+    }
+    doc.addEventListener('dblclick', function(ev) {
+      var t = ev.target || null;
+      if (t && t.closest && t.closest('.mc-card,.mc-pill,.mc-btn-primary,.mc-tb-btn,.mc-tb-icon,.mc-arrow,.mc-kf-key,.mc-kb-key,.mc-sr-card,#searchBar,.mc-search-clear,.mc-search-mic,.mc-recent-pill,.mc-cfg-btn,.mc-panel-action,.mc-po-ctl,.mc-po-voltar,.mc-po-icon,.mc-po-progress,.mc-epg-btn,.mc-app-tile,.mc-tray-card,.mc-grid-load,a,button,input,select,textarea')) return;
+      ev.preventDefault();
+      toggleFullscreen();
+    }, true);
+    tvFrame.setAttribute('data-hooks', '1');
+  } catch (e) {}
+}
+tvFrame.addEventListener('load', function() {
+  wheelGridHold.y = null;
+  railWheel.dy = 0;
+  tvFrame.removeAttribute('data-hooks');
+  attachFrameHooks();
+  setTimeout(focusTv, 80);
+});
 window.addEventListener('keydown', function(ev) {
   var code = ev.keyCode || 0;
-  if ([37, 38, 39, 40, 112, 113, 114, 115].indexOf(code) !== -1) {
+  if (ev.altKey && code === 13) {
     ev.preventDefault();
+    toggleFullscreen();
+    return;
   }
-  sendTvKey(code);
-});
+  if (isFullscreenActive() && code === 27) {
+    if (document.body.className.indexOf('pseudo-fullscreen') !== -1) {
+      ev.preventDefault();
+      exitFullscreen();
+    }
+    return;
+  }
+  if (isEditableTarget(ev.target)) return;
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if ([37,38,39,40,13,27,32,8,112,113,114,115].indexOf(code) !== -1) ev.preventDefault();
+  sendTvKey(ev);
+}, true);
+document.addEventListener('fullscreenchange', syncFullscreenState);
+document.addEventListener('webkitfullscreenchange', syncFullscreenState);
+document.addEventListener('mozfullscreenchange', syncFullscreenState);
+document.addEventListener('MSFullscreenChange', syncFullscreenState);
+window.addEventListener('resize', fitStage);
+window.addEventListener('orientationchange', fitStage);
+if (window.visualViewport) window.visualViewport.addEventListener('resize', fitStage);
 window.addEventListener('load', function() {
-  var fr = document.getElementById('tvFrame');
-  if (fr) setTimeout(function() { try { fr.contentWindow.focus(); } catch (e) {} }, 300);
+  fitStage();
+  attachFrameHooks();
+  setTimeout(focusTv, 300);
+  setTimeout(fitStage, 500);
 });
+fitStage();
 </script>
 </body>
 </html>
@@ -973,7 +1937,9 @@ def tv_preview_page():
     """Serve browser-based 960x540 simulator framing the actual Samsung TV app."""
     if not (APP_DIR / "index.html").is_file():
         return Response("Pasta /app nao encontrada neste ambiente (rode no Zenfone ou monte ./app).", status=404)
-    return Response(TV_PREVIEW_HTML, mimetype="text/html; charset=utf-8")
+    resp = Response(TV_PREVIEW_HTML, mimetype="text/html; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @remote_bp.route("/tv-app/", methods=["GET"])

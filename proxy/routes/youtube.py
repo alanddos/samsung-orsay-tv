@@ -6,11 +6,11 @@ import re
 import threading
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Any, Dict, List
 from flask import Blueprint, jsonify, request
 
-from core.config import ytdlp_cookie_opts
+from core.config import background_disabled, ytdlp_cookie_opts
+from core.device_scope import device_file, device_from_request
 from core.process import release_os_memory
 from core.yt_profile import (
     clear_profile,
@@ -30,9 +30,6 @@ youtube_bp = Blueprint("youtube", __name__, url_prefix="/api/youtube")
 _search_lock = threading.Lock()
 _history_lock = threading.Lock()
 
-PROXY_DIR = Path(__file__).resolve().parents[1]
-CACHE_ROOT = Path(os.environ.get("CACHE_DIR", str(PROXY_DIR / "cache")))
-HISTORY_FILE = CACHE_ROOT / "yt_history.json"
 MAX_HISTORY_ITEMS = 12
 
 _YT_HEADERS = {
@@ -233,6 +230,7 @@ def search_youtube():
     query = request.args.get("q", "").strip()
     if not query:
         return jsonify({"error": "Parametro 'q' vazio"}), 400
+    device_id = device_from_request(request)
 
     try:
         limit = min(20, max(1, int(request.args.get("limit", "12"))))
@@ -274,7 +272,7 @@ def search_youtube():
                     "thumbnail": _to_proxy_logo(raw_thumb),
                 })
 
-        watched_set = get_watched_id_set()
+        watched_set = get_watched_id_set(device_id)
         for it in results:
             it["watched"] = (it.get("videoId") or "") in watched_set
         return jsonify(results), 200
@@ -348,6 +346,7 @@ def youtube_related():
     """Return recommended/next YouTube videos with thumbnails, durations, and dates."""
     vid = (request.args.get("video_id") or "").strip()
     title_hint = (request.args.get("q") or "").strip()
+    device_id = device_from_request(request)
     try:
         limit = min(15, max(1, int(request.args.get("limit", "10"))))
     except ValueError:
@@ -361,7 +360,7 @@ def youtube_related():
         if not items and title_hint:
             fallback = _extract_search_from_html(title_hint, limit=limit + 2)
             items = [it for it in fallback if it.get("videoId") != vid][:limit]
-        watched_set = get_watched_id_set()
+        watched_set = get_watched_id_set(device_id)
         for it in items:
             it["watched"] = (it.get("videoId") or "") in watched_set
         return jsonify(items), 200
@@ -372,10 +371,15 @@ def youtube_related():
         release_os_memory()
 
 
-def _load_history() -> List[str]:
+def _history_file(device_id: str):
+    return device_file(device_id, "yt_history.json")
+
+
+def _load_history(device_id: str = "default") -> List[str]:
     try:
-        if HISTORY_FILE.is_file():
-            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        hfile = _history_file(device_id)
+        if hfile.is_file():
+            data = json.loads(hfile.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return [str(x).strip() for x in data if str(x).strip()][:MAX_HISTORY_ITEMS]
     except Exception:
@@ -383,18 +387,22 @@ def _load_history() -> List[str]:
     return []
 
 
-def _save_history(items: List[str]) -> List[str]:
+def _save_history(items: List[str], device_id: str = "default") -> List[str]:
     clean = [x.strip() for x in items if x and x.strip()][:MAX_HISTORY_ITEMS]
-    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-    HISTORY_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    hfile = _history_file(device_id)
+    hfile.parent.mkdir(parents=True, exist_ok=True)
+    tmp = hfile.with_name(hfile.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, hfile)
     return clean
 
 
 @youtube_bp.route("/history", methods=["GET", "POST", "DELETE"])
 def youtube_history():
     """Persist and share recent/favorite YouTube search terms between TV and Web Remote."""
+    device_id = device_from_request(request)
     with _history_lock:
-        hist = _load_history()
+        hist = _load_history(device_id)
         if request.method == "GET":
             return jsonify({"history": hist}), 200
 
@@ -403,18 +411,18 @@ def youtube_history():
 
         if request.method == "DELETE":
             if not q:
-                saved = _save_history([])
+                saved = _save_history([], device_id)
             else:
                 low = q.lower()
-                saved = _save_history([x for x in hist if x.lower() != low])
+                saved = _save_history([x for x in hist if x.lower() != low], device_id)
             return jsonify({"ok": True, "history": saved}), 200
 
         if not q:
             return jsonify({"ok": False, "error": "Informe 'query'"}), 400
         low = q.lower()
         next_list = [q] + [x for x in hist if x.lower() != low]
-        saved = _save_history(next_list)
-        trigger_async_feed_refresh(force=True)
+        saved = _save_history(next_list, device_id)
+        trigger_async_feed_refresh(force=True, device_id=device_id)
         return jsonify({"ok": True, "history": saved}), 200
 
 
@@ -425,8 +433,9 @@ def youtube_feed():
         limit = min(24, max(4, int(request.args.get("limit", "18"))))
     except ValueError:
         limit = 18
+    device_id = device_from_request(request)
     try:
-        feed = get_prepared_feed(limit=limit)
+        feed = get_prepared_feed(limit=limit, device_id=device_id)
         return jsonify(feed), 200
     except Exception as exc:
         print(f"[YouTube Feed] Error: {exc}")
@@ -436,8 +445,14 @@ def youtube_feed():
 @youtube_bp.route("/feed/refresh", methods=["POST"])
 def youtube_feed_refresh():
     """Force immediate rebuild of the personalized YouTube Home feed cache."""
+    device_id = device_from_request(request)
     try:
-        feed = refresh_feed_sync(_extract_search_from_html, _extract_watch_related, limit=18)
+        feed = refresh_feed_sync(
+            _extract_search_from_html,
+            _extract_watch_related,
+            limit=18,
+            device_id=device_id,
+        )
         return jsonify({"ok": True, **feed}), 200
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -446,27 +461,34 @@ def youtube_feed_refresh():
 @youtube_bp.route("/profile", methods=["GET", "DELETE"])
 def youtube_profile():
     """Inspect or clear learned favorite channels & watched video history."""
+    device_id = device_from_request(request)
     if request.method == "DELETE":
-        return jsonify({"ok": True, **clear_profile()}), 200
-    return jsonify(get_profile_summary()), 200
+        return jsonify({"ok": True, **clear_profile(device_id)}), 200
+    return jsonify(get_profile_summary(device_id)), 200
 
 
 @youtube_bp.route("/profile/channel", methods=["POST", "DELETE"])
 def youtube_profile_channel():
     """Manually add or remove a favorite channel in the TV profile."""
+    device_id = device_from_request(request)
     payload: Dict[str, Any] = request.get_json(silent=True) or {}
     if request.method == "DELETE":
         key = (payload.get("key") or request.args.get("key") or "").strip()
         if not key:
             return jsonify({"ok": False, "error": "Informe 'key'"}), 400
-        return jsonify({"ok": True, **remove_favorite_channel(key)}), 200
+        return jsonify({"ok": True, **remove_favorite_channel(key, device_id=device_id)}), 200
 
     name = (payload.get("name") or payload.get("channel") or "").strip()
     if not name:
         return jsonify({"ok": False, "error": "Informe o nome do canal"}), 400
-    record_watch(channel=name, channel_id=(payload.get("channel_id") or "").strip())
-    return jsonify({"ok": True, **get_profile_summary()}), 200
+    record_watch(
+        channel=name,
+        channel_id=(payload.get("channel_id") or "").strip(),
+        device_id=device_id,
+    )
+    return jsonify({"ok": True, **get_profile_summary(device_id)}), 200
 
 
 configure_feed_providers(_extract_search_from_html, _extract_watch_related)
-start_feed_scheduler()
+if not background_disabled():
+    start_feed_scheduler()

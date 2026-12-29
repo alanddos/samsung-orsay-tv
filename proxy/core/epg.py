@@ -329,10 +329,16 @@ def _collect_short_epg_targets(max_targets: int = 120) -> List[Tuple[str, str, s
     if pdir.is_dir():
         candidates.extend(sorted(pdir.glob("*.m3u*")))
 
+    watch_map = {}
     try:
         from core.iptv_profile import get_watch_map
         from core.channel_health import channel_id_for_url
-        watch_map = get_watch_map()
+        from core.device_scope import known_device_ids
+        for _dev in known_device_ids(include_default=True):
+            try:
+                watch_map.update(get_watch_map(_dev))
+            except Exception:
+                pass
     except Exception:
         watch_map = {}
         channel_id_for_url = None

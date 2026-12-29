@@ -13,4 +13,4 @@ ENV PLAYLISTS_DIR=/app/playlists
 
 EXPOSE 7833
 
-CMD ["gunicorn", "-w", "1", "--threads", "24", "-b", "0.0.0.0:7833", "--access-logfile", "-", "--error-logfile", "-", "server:app"]
+CMD ["gunicorn", "-w", "1", "--threads", "64", "-b", "0.0.0.0:7833", "--access-logfile", "-", "--error-logfile", "-", "server:app"]

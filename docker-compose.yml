@@ -5,11 +5,10 @@ services:
       dockerfile: Dockerfile
     container_name: orsay-proxy
     restart: unless-stopped
-    # gthread worker: every live relay keeps one request thread while the
-    # client is connected, so the pool must be larger than the number of
-    # simultaneous TVs/browsers. 8 threads let a handful of stale streams
-    # starve /health and every API call.
-    command: ["gunicorn", "-w", "1", "--threads", "32", "-b", "0.0.0.0:7833", "--access-logfile", "-", "--error-logfile", "-", "server:app"]
+    # gthread worker: each active stream and /api/iptv/events SSE holds one
+    # request thread while connected, so keep plenty of headroom beyond ~15
+    # concurrent viewers to avoid starving API/health calls.
+    command: ["gunicorn", "-w", "1", "--threads", "64", "-b", "0.0.0.0:7833", "--access-logfile", "-", "--error-logfile", "-", "server:app"]
     # Padrão: exposto na rede (proxy rodando no PC).
     # Para a TV usar só o Zenfone, defina PROXY_BIND=127.0.0.1 no .env.
     ports:
@@ -18,11 +17,13 @@ services:
       - PYTHONUNBUFFERED=1
       - SERVER_HOST=0.0.0.0
       - SERVER_PORT=7833
+      - APP_DIR=/app/app
       - PLAYLISTS_DIR=/app/playlists
       - CACHE_DIR=/app/cache
       - AUTO_CLEANUP_ENABLED=${AUTO_CLEANUP_ENABLED:-1}
     volumes:
       - ./proxy:/app
+      - ./app:/app/app:ro
       - ./cache:/app/cache
       - ./playlists:/app/playlists
       - ${MEDIA_VIDEOS_DIR:-./media/videos}:/media/videos:ro
@@ -58,3 +59,15 @@ services:
     command: ["node", "/app/server.js"]
     volumes:
       - .:/app:ro
+
+  meutv-tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: meutv-tunnel
+    restart: unless-stopped
+    # host network to reach the published orsay-proxy on localhost:7833
+    network_mode: host
+    command: tunnel --protocol http2 --config /etc/cloudflared/config-meutv.yml run
+    volumes:
+      - ${CLOUDFLARED_DIR:-/home/alan/.cloudflared}:/etc/cloudflared:ro
+    depends_on:
+      - orsay-proxy
