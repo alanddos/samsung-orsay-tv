@@ -9,6 +9,7 @@ from .iptv import iptv_bp
 from .local import local_bp
 from .logo import logo_bp
 from .mobile_remote import mobile_remote_bp
+from .play import play_bp
 from .music import music_bp
 from .remote import remote_bp
 from .stream import stream_bp
@@ -30,6 +31,7 @@ ALL_BLUEPRINTS = [
     local_bp,
     remote_bp,
     mobile_remote_bp,
+    play_bp,
     system_bp,
     weather_bp,
     thumbs_bp,

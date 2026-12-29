@@ -1,0 +1,546 @@
+"""Controlled IPTV direct offload resolve/lease APIs and the public /play page."""
+from __future__ import annotations
+
+import base64
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlsplit
+
+from flask import Blueprint, Response, g, jsonify, request
+
+from core import access, device_scope, iptv_offload, remote_control
+from core.sanitize import clean_text, is_safe_remote_url
+
+play_bp = Blueprint("play", __name__)
+
+_BROWSER_VOD_RE = re.compile(r"\.(?:mp4|m4v|webm|mov)(?:\?.*)?$", re.I)
+_UNSUPPORTED_VOD_RE = re.compile(r"\.(?:mkv|avi|flv|wmv|ts)(?:\?.*)?$", re.I)
+
+
+def _app_dir() -> Path:
+    return Path(os.environ.get("APP_DIR") or (Path(__file__).resolve().parents[2] / "app")).resolve()
+
+
+def _is_https(req) -> bool:
+    proto = (req.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    return bool(req.is_secure or proto == "https")
+
+
+def _public_host(req) -> str:
+    fwd_host = (req.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    host = fwd_host or (req.headers.get("Host") or req.host or "").strip()
+    if not host or not re.match(r"^[A-Za-z0-9.\-:\[\]]+$", host):
+        try:
+            host = urlsplit(access.public_url()).netloc
+        except Exception:
+            host = ""
+    return host
+
+
+def _parse_float(raw: Any, default: float = 0.0, lo: float = 0.0, hi: float = 86400.0) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if val != val or val in (float("inf"), float("-inf")):
+        return default
+    return max(lo, min(hi, val))
+
+
+def _parse_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool = False) -> Tuple[Optional[str], List[Dict[str, str]], bool, bool, str]:
+    """Choose upstream URL and classify browser-playable direct sources.
+
+    Returns (chosen_url, sources, is_vod, proxy_native_vod, swap_reason).
+    ``sources`` is ordered best-first; each entry carries its own player mode
+    (native / hls / mpegts) so the client can try Xtream HLS before raw TS.
+    """
+    from routes import stream as stream_mod
+
+    chosen, swap_reason = stream_mod._select_upstream_url(
+        url,
+        name=name,
+        start_sec=start_sec,
+        is_head=False,
+        range_hdr="",
+    )
+    if not chosen:
+        return None, [], False, False, swap_reason or "upstream_unavailable"
+    is_vod = bool(stream_mod._is_vod_url(chosen) or stream_mod._is_vod_url(url) or is_vod_hint)
+    candidates = stream_mod._candidate_upstream_urls(chosen)
+    if chosen not in candidates:
+        candidates = [chosen] + list(candidates)
+
+    def _mode_for(u: str) -> str:
+        if stream_mod._is_hls_url(u):
+            return "hls"
+        low = (u or "").lower()
+        if _BROWSER_VOD_RE.search(low):
+            return "native"
+        if is_vod:
+            # MKV/AVI/MPEG-TS movies need the proxy remux path.
+            if _UNSUPPORTED_VOD_RE.search(low):
+                return ""
+            return ""
+        # Live/unknown .ts or extensionless streams are MPEG-TS.
+        return "mpegts"
+
+    sources: List[Dict[str, str]] = []
+    seen = set()
+    for cand in candidates:
+        u = str(cand or "").strip()
+        if not u or u in seen:
+            continue
+        mode = _mode_for(u)
+        if not mode:
+            continue
+        seen.add(u)
+        sources.append({"url": u, "mode": mode})
+        if len(sources) >= 4:
+            break
+    proxy_native_vod = bool(
+        is_vod
+        and stream_mod._is_direct_browser_vod_url(chosen)
+        and not stream_mod._is_hls_url(chosen)
+    )
+    return chosen, sources, is_vod, proxy_native_vod, swap_reason or ""
+
+
+def _build_proxy_url(
+    url: str,
+    *,
+    name: str = "",
+    group: str = "",
+    logo: str = "",
+    device_id: str = "",
+    is_vod: bool = False,
+    proxy_native_vod: bool = False,
+    start_sec: float = 0.0,
+    lease_token: str = "",
+) -> str:
+    b64 = base64.b64encode(str(url or "").encode("utf-8")).decode("ascii")
+    params = [
+        "b64=" + quote(b64, safe=""),
+        "fmt=mp4",
+    ]
+    if name:
+        params.append("name=" + quote(str(name), safe=""))
+    if group:
+        params.append("group=" + quote(str(group), safe=""))
+    if logo:
+        params.append("logo=" + quote(str(logo), safe=""))
+    if device_id:
+        params.append("device=" + quote(str(device_id), safe=""))
+    if is_vod and not proxy_native_vod and start_sec > 0.5:
+        params.append("start=" + str(max(0, int(round(start_sec)))))
+    if lease_token:
+        params.append("lt=" + quote(str(lease_token), safe=""))
+    return "/stream.ts?" + "&".join(params)
+
+
+def _lease_payload(rec: Dict[str, Any]) -> Dict[str, Any]:
+    token = str(rec.get("lease_token") or "")
+    proxy_url = _build_proxy_url(
+        str(rec.get("url") or ""),
+        name=str(rec.get("name") or rec.get("title") or ""),
+        group=str(rec.get("group") or ""),
+        logo=str(rec.get("logo") or ""),
+        device_id=str(rec.get("device_id") or ""),
+        is_vod=bool(rec.get("is_vod")),
+        proxy_native_vod=bool(rec.get("proxy_native_vod")),
+        start_sec=float(rec.get("start_sec") or 0.0),
+        lease_token=token,
+    )
+    return {
+        "ok": True,
+        "lease_id": rec.get("id") or "",
+        "lease_token": token,
+        "ttl_sec": rec.get("ttl_sec") or iptv_offload.lease_ttl_sec(),
+        "heartbeat_interval": rec.get("heartbeat_interval") or iptv_offload.DEFAULT_HEARTBEAT_INTERVAL_SEC,
+        "sources": rec.get("sources") or [],
+        "mode": rec.get("mode") or "proxy",
+        "proxy_url": proxy_url,
+        "is_vod": bool(rec.get("is_vod")),
+        "is_live": bool(rec.get("is_live")),
+        "proxy_native_vod": bool(rec.get("proxy_native_vod")),
+        "start_sec": float(rec.get("start_sec") or 0.0),
+        "title": rec.get("title") or rec.get("name") or "MeuTV",
+        "name": rec.get("name") or rec.get("title") or "",
+        "group": rec.get("group") or "",
+        "quality": rec.get("quality") or "",
+        "badge": rec.get("badge") or "",
+        "kind": rec.get("kind") or "",
+        "device_id": rec.get("device_id") or "",
+        "expires_in": max(0.0, float(rec.get("expires_at") or 0.0) - time.time()),
+    }
+
+
+def _device_from_payload(payload: Dict[str, Any]) -> str:
+    raw = (
+        payload.get("device_id")
+        or payload.get("deviceId")
+        or request.headers.get(device_scope.DEVICE_ID_HEADER)
+        or request.args.get("device")
+        or ""
+    )
+    if device_scope.is_valid_device_id(raw):
+        return device_scope.normalize_device_id(raw)
+    return device_scope.resolve_device_id(request)
+
+
+def _caller_account() -> Tuple[str, str]:
+    tok = getattr(g, "access_token", None)
+    if isinstance(tok, dict):
+        return str(tok.get("id") or "").strip(), str(tok.get("name") or "").strip()
+    return "", ""
+
+
+@play_bp.route("/api/iptv/resolve", methods=["POST"])
+def resolve_iptv():
+    """Resolve an IPTV stream into browser-playable direct sources + a lease."""
+    payload = request.get_json(silent=True) or {}
+    raw_url = str(payload.get("url") or "").strip()
+    url = is_safe_remote_url(raw_url, schemes=("http", "https"))
+    if not url:
+        return jsonify({"ok": False, "error": "invalid_url"}), 400
+
+    device_id = _device_from_payload(payload)
+    acct_id, acct_name = _caller_account()
+    title = clean_text(payload.get("title") or payload.get("name") or "", 140, "IPTV")
+    name = clean_text(payload.get("name") or title, 140, title)
+    group = clean_text(payload.get("group") or "", 80)
+    logo = str(payload.get("logo") or "").strip()[:500]
+    quality = clean_text(payload.get("quality") or "", 16)
+    badge = clean_text(payload.get("badge") or "", 32)
+    cid = str(payload.get("cid") or "").strip()[:40]
+    kind = clean_text(payload.get("kind") or "", 24)
+    client = clean_text(payload.get("client") or ("tv" if device_id.startswith("tv-") else "web"), 20, "web")
+    is_series = _parse_bool(payload.get("is_series"))
+    start_sec = _parse_float(payload.get("start_sec"), 0.0, 0.0, 86400.0)
+
+    payload_is_vod = _parse_bool(payload.get("is_vod"))
+    chosen, sources, is_vod, proxy_native_vod, swap_reason = _classify_sources(
+        url, name, start_sec, is_vod_hint=payload_is_vod
+    )
+    if payload_is_vod:
+        is_vod = True
+    if not is_vod:
+        start_sec = 0.0
+    if not chosen or not sources:
+        reason = "upstream_unavailable" if not chosen else "unsupported"
+        return jsonify({
+            "ok": True,
+            "offload": False,
+            "mode": "proxy",
+            "reason": reason,
+            "sources": [],
+            "proxy_url": _build_proxy_url(
+                url,
+                name=name,
+                group=group,
+                logo=logo,
+                device_id=device_id,
+                is_vod=is_vod,
+                proxy_native_vod=proxy_native_vod,
+                start_sec=start_sec,
+            ),
+            "is_vod": is_vod,
+            "is_live": not is_vod,
+            "proxy_native_vod": proxy_native_vod,
+            "start_sec": start_sec,
+            "mixed_content": False,
+            "play_url": "",
+            "device_id": device_id,
+            "swapped": swap_reason,
+        }), 200
+
+    lease, err = iptv_offload.create_lease(
+        url=url,
+        upstream_url=chosen,
+        sources=sources,
+        mode=sources[0]["mode"],
+        device_id=device_id,
+        account_id=acct_id,
+        account_name=acct_name,
+        title=title,
+        name=name,
+        group=group,
+        logo=logo,
+        badge=badge or ("AO VIVO" if not is_vod else "VOD"),
+        kind=kind or ("vod" if is_vod else "iptv"),
+        quality=quality,
+        cid=cid,
+        client=client,
+        is_vod=is_vod,
+        is_live=not is_vod,
+        is_series=is_series,
+        start_sec=start_sec,
+        proxy_native_vod=proxy_native_vod,
+    )
+    if not lease:
+        reason = "line_budget" if err == "line_budget" else (err or "lease_error")
+        return jsonify({
+            "ok": True,
+            "offload": False,
+            "mode": "proxy",
+            "reason": reason,
+            "sources": [],
+            "proxy_url": _build_proxy_url(
+                url,
+                name=name,
+                group=group,
+                logo=logo,
+                device_id=device_id,
+                is_vod=is_vod,
+                proxy_native_vod=proxy_native_vod,
+                start_sec=start_sec,
+            ),
+            "is_vod": is_vod,
+            "is_live": not is_vod,
+            "proxy_native_vod": proxy_native_vod,
+            "start_sec": start_sec,
+            "mixed_content": False,
+            "play_url": "",
+            "device_id": device_id,
+            "swapped": swap_reason,
+        }), 200
+
+    token = str(lease.get("lease_token") or "")
+    page_https_raw = payload.get("page_https")
+    if isinstance(page_https_raw, bool):
+        https_page = page_https_raw
+    elif page_https_raw is not None:
+        https_page = _parse_bool(page_https_raw)
+    else:
+        https_page = _is_https(request)
+    has_http_source = any(str(s.get("url") or "").lower().startswith("http://") for s in sources)
+    needs_play_page = bool(https_page and has_http_source)
+    play_url = ""
+    if needs_play_page:
+        host = _public_host(request)
+        if host:
+            play_url = f"http://{host}/play#{token}"
+
+    data = _lease_payload(lease)
+    data.update({
+        "offload": True,
+        "reason": "",
+        "mixed_content": needs_play_page,
+        "play_url": play_url,
+        "device_id": device_id,
+        "swapped": swap_reason,
+    })
+    return jsonify(data), 200
+
+
+def _lease_account_active(rec: Dict[str, Any]) -> bool:
+    acct_id = str(rec.get("account_id") or "").strip()
+    if not acct_id:
+        return True
+    try:
+        tok = access.get_token(acct_id)
+    except Exception:
+        tok = None
+    if not tok:
+        return False
+    if str(tok.get("status") or "active") != "active":
+        return False
+    return not tok.get("revoked_at")
+
+
+@play_bp.route("/api/iptv/lease/open", methods=["POST"])
+def open_iptv_lease():
+    payload = request.get_json(silent=True) or {}
+    token = str(payload.get("lease_token") or request.args.get("lt") or "").strip()
+    rec = iptv_offload.open_lease(token)
+    if not rec:
+        return jsonify({"ok": False, "error": "lease_expired"}), 404
+    if not _lease_account_active(rec):
+        iptv_offload.release_lease(token)
+        return jsonify({"ok": False, "error": "access_revoked"}), 403
+    return jsonify(_lease_payload(rec)), 200
+
+
+def _record_lease_heartbeat(rec: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    dev_id = str(rec.get("device_id") or "").strip()
+    if not dev_id or not device_scope.is_valid_device_id(dev_id):
+        return
+    acct_id = str(rec.get("account_id") or "").strip()
+    acct_name = str(rec.get("account_name") or "").strip()
+    client = str(rec.get("client") or ("tv" if dev_id.startswith("tv-") else "web"))
+    p_in = payload.get("playing") if isinstance(payload.get("playing"), dict) else payload
+    paused = bool(p_in.get("paused"))
+    offload = bool(p_in.get("offload", True))
+    pos_sec = int(_parse_float(p_in.get("pos_sec"), 0.0, 0.0, 86400.0))
+    dur_sec = int(_parse_float(p_in.get("dur_sec"), 0.0, 0.0, 86400.0))
+    try:
+        volume = int(max(0, min(100, int(p_in.get("volume") if p_in.get("volume") is not None else 100))))
+    except (TypeError, ValueError):
+        volume = 100
+    muted = bool(p_in.get("muted"))
+    try:
+        if dev_id != device_scope.DEFAULT_DEVICE_ID:
+            device_scope.touch_device(
+                dev_id,
+                client=client,
+                account_id=acct_id,
+                account_name=acct_name,
+            )
+        if acct_id:
+            access.touch_token(acct_id, dev_id)
+    except Exception:
+        pass
+    hb_payload = {
+        "device_id": dev_id,
+        "client": client,
+        "view": "player",
+        "screen": "player",
+        "is_playing": True,
+        "playing": {
+            "title": rec.get("title") or rec.get("name") or "IPTV",
+            "subtitle": rec.get("group") or "",
+            "group": rec.get("group") or "",
+            "badge": rec.get("badge") or ("VOD" if rec.get("is_vod") else "AO VIVO"),
+            "kind": rec.get("kind") or ("vod" if rec.get("is_vod") else "iptv"),
+            "url": rec.get("url") or "",
+            "cid": rec.get("cid") or "",
+            "logo": rec.get("logo") or "",
+            "quality": rec.get("quality") or "",
+            "paused": paused,
+            "is_live": bool(rec.get("is_live")),
+            "is_series": bool(rec.get("is_series")),
+            "is_favorite": False,
+            "pos_sec": pos_sec,
+            "dur_sec": dur_sec,
+            "volume": volume,
+            "muted": muted,
+            "cast_mode": False,
+            "offload": offload,
+        },
+    }
+    try:
+        remote_control.update_heartbeat(
+            dev_id,
+            hb_payload,
+            account_name=acct_name,
+            account_id=acct_id,
+        )
+    except Exception:
+        pass
+
+
+@play_bp.route("/api/iptv/lease/heartbeat", methods=["POST"])
+def heartbeat_iptv_lease():
+    payload = request.get_json(silent=True) or {}
+    token = str(payload.get("lease_token") or request.args.get("lt") or "").strip()
+    rec = iptv_offload.heartbeat_lease(token, payload)
+    if not rec:
+        return jsonify({"ok": False, "error": "lease_expired"}), 404
+    if not _lease_account_active(rec):
+        iptv_offload.release_lease(token)
+        return jsonify({"ok": False, "error": "access_revoked"}), 403
+    _record_lease_heartbeat(rec, payload)
+    return jsonify({
+        "ok": True,
+        "lease_id": rec.get("id") or "",
+        "ttl_sec": rec.get("ttl_sec") or iptv_offload.lease_ttl_sec(),
+        "expires_in": max(0.0, float(rec.get("expires_at") or 0.0) - time.time()),
+    }), 200
+
+
+@play_bp.route("/api/iptv/lease/release", methods=["POST"])
+def release_iptv_lease():
+    payload = request.get_json(silent=True) or {}
+    token = str(payload.get("lease_token") or request.args.get("lt") or "").strip()
+    if not token:
+        data = request.get_data(as_text=True) or ""
+        if data:
+            try:
+                import json as _json
+
+                parsed = _json.loads(data)
+                if isinstance(parsed, dict):
+                    token = str(parsed.get("lease_token") or "").strip()
+            except Exception:
+                pass
+    released = iptv_offload.release_lease(token)
+    return jsonify({"ok": True, "released": bool(released)}), 200
+
+
+PLAY_PAGE_HTML = r"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>MeuTV</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  #pVideo { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; cursor: pointer; }
+  #pTop { position: fixed; left: 0; right: 0; top: 0; padding: 14px 18px; background: linear-gradient(180deg, rgba(0,0,0,.72), rgba(0,0,0,0)); pointer-events: none; opacity: 1; transition: opacity .25s; }
+  #pTop.hidden { opacity: 0; }
+  #pTitle { font-size: 18px; font-weight: 700; text-shadow: 0 2px 8px rgba(0,0,0,.8); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #pSub { margin-top: 3px; font-size: 12px; color: #cbd5e1; text-shadow: 0 1px 4px rgba(0,0,0,.8); }
+  #pMsg { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 86%; padding: 16px 20px; border-radius: 12px; background: rgba(8,12,20,.88); border: 1px solid rgba(96,165,250,.35); font-size: 15px; line-height: 1.45; text-align: center; z-index: 5; display: none; white-space: pre-line; }
+  #pMsg.show { display: block; }
+  #pMsg button { margin-top: 12px; padding: 9px 16px; border: 0; border-radius: 9px; background: #2563eb; color: #fff; font-size: 14px; font-weight: 700; cursor: pointer; }
+  #pMsg button:hover { background: #1d4ed8; }
+  #pBadge { position: fixed; right: 14px; bottom: 12px; font-size: 11px; color: rgba(226,232,240,.55); z-index: 4; pointer-events: none; }
+</style>
+</head>
+<body>
+  <video id="pVideo" playsinline webkit-playsinline preload="auto" controls autoplay></video>
+  <div id="pTop"><div id="pTitle">MeuTV</div><div id="pSub">Conectando...</div></div>
+  <div id="pMsg"></div>
+  <div id="pBadge">MeuTV</div>
+  <script type="text/javascript" src="/play/vendor/hls.min.js"></script>
+  <script type="text/javascript" src="/play/vendor/mpegts.min.js"></script>
+  <script type="text/javascript" src="/play/player.js"></script>
+</body>
+</html>
+"""
+
+
+def _serve_app_file(rel_path: str, mimetype: str) -> Response:
+    root = _app_dir()
+    candidate = (root / rel_path).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return Response("Forbidden", status=403)
+    if not candidate.is_file():
+        return Response("Not found", status=404)
+    data = candidate.read_bytes()
+    resp = Response(data, mimetype=mimetype)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+@play_bp.route("/play", methods=["GET"])
+def play_page():
+    resp = Response(PLAY_PAGE_HTML, mimetype="text/html; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+@play_bp.route("/play/player.js", methods=["GET"])
+def play_player_js():
+    return _serve_app_file("player.js", "application/javascript; charset=utf-8")
+
+
+@play_bp.route("/play/vendor/<path:asset>", methods=["GET"])
+def play_vendor_asset(asset: str):
+    if asset not in ("hls.min.js", "mpegts.min.js"):
+        return Response("Not found", status=404)
+    return _serve_app_file("vendor/" + asset, "application/javascript; charset=utf-8")

@@ -8,7 +8,7 @@ Provides network endpoints for the mobile casting controller and TV client:
 - DELETE /queue/<id>: Remove an item from the queue.
 - POST, GET /next: Skip to next media item in queue.
 - POST, GET /previous: Go back to previous media item in queue.
-- POST, GET /play: Resume playback.
+- POST /play: Resume playback (GET /play is the public offload player page).
 - POST, GET /pause: Pause playback.
 - POST, GET /playpause: Toggle play/pause.
 - GET /status: Polling endpoint for TV and mobile controller (includes lyrics, artist, media_type).
@@ -227,7 +227,7 @@ def previous_item():
     }), 200
 
 
-@cast_bp.route('/play', methods=['POST', 'GET'])
+@cast_bp.route('/play', methods=['POST'])
 def play():
     """Resume playback."""
     mgr = _cast_manager_for_request(request)

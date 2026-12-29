@@ -33,6 +33,7 @@ _active_relays: Dict[str, "StreamRelay"] = {}
 
 _active_vod_lock = threading.Lock()
 _active_vod_hosts: Dict[str, int] = {}
+_active_vod_urls: Dict[str, int] = {}
 
 _balanced_vod_lock = threading.Lock()
 _balanced_vod_cache: Dict[str, Tuple[str, float]] = {}
@@ -46,24 +47,39 @@ def _host_of(url: str) -> str:
         return ""
 
 
-def _track_vod_host_enter(url: str) -> str:
+def _track_vod_host_enter(url: str):
     host = _host_of(url)
     if not host:
         return ""
+    clean_url = str(url or "")
     with _active_vod_lock:
         _active_vod_hosts[host] = _active_vod_hosts.get(host, 0) + 1
-    return host
+        if clean_url:
+            _active_vod_urls[clean_url] = _active_vod_urls.get(clean_url, 0) + 1
+    return (host, clean_url)
 
 
-def _track_vod_host_exit(host: str) -> None:
-    if not host:
+def _track_vod_host_exit(handle) -> None:
+    if not handle:
         return
+    if isinstance(handle, tuple):
+        host = handle[0] if len(handle) > 0 else ""
+        url = handle[1] if len(handle) > 1 else ""
+    else:
+        host, url = str(handle or ""), ""
     with _active_vod_lock:
-        cur = _active_vod_hosts.get(host, 0)
-        if cur <= 1:
-            _active_vod_hosts.pop(host, None)
-        else:
-            _active_vod_hosts[host] = cur - 1
+        if host:
+            cur = _active_vod_hosts.get(host, 0)
+            if cur <= 1:
+                _active_vod_hosts.pop(host, None)
+            else:
+                _active_vod_hosts[host] = cur - 1
+        if url:
+            cur_u = _active_vod_urls.get(url, 0)
+            if cur_u <= 1:
+                _active_vod_urls.pop(url, None)
+            else:
+                _active_vod_urls[url] = cur_u - 1
 
 
 def _active_host_loads() -> Dict[str, int]:
@@ -84,6 +100,31 @@ def _active_host_loads() -> Dict[str, int]:
             if h and cnt > 0:
                 loads[h] = loads.get(h, 0) + int(cnt)
     return loads
+
+
+def active_upstream_connections() -> List[str]:
+    """Return one URL per active upstream connection (shared relays count once).
+
+    Used by the controlled offload budget: each relay process/VOD HTTP stream
+    consumes a connection slot on its IPTV line even if several viewers share
+    the same relay.
+    """
+    out: List[str] = []
+    with _relays_lock:
+        relay_urls = [
+            getattr(r, "url", "")
+            for r in _active_relays.values()
+            if r is not None and not getattr(r, "done", False) and getattr(r, "url", "")
+        ]
+    for ru in relay_urls:
+        out.append(ru)
+    with _active_vod_lock:
+        for u, cnt in _active_vod_urls.items():
+            if not u or cnt <= 0:
+                continue
+            for _ in range(int(cnt)):
+                out.append(u)
+    return out
 
 
 def _has_active_relay_for(url: str, start_sec: float = 0.0) -> bool:
@@ -2259,14 +2300,6 @@ def _stream_vod_fmp4(
             pass
 
     threading.Thread(target=drain_stderr, daemon=True).start()
-
-    vod_host = _track_vod_host_enter(url)
-    vod_released = [False]
-
-    def release_vod_host():
-        if not vod_released[0]:
-            vod_released[0] = True
-            _track_vod_host_exit(vod_host)
 
     start_wall = time.time()
     bytes_sent = [0]

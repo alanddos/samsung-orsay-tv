@@ -16,7 +16,7 @@ from typing import Optional
 
 from flask import Blueprint, Response, g, jsonify, redirect, request
 
-from core import access, device_scope
+from core import access, device_scope, iptv_offload
 
 access_bp = Blueprint("access", __name__)
 
@@ -30,8 +30,14 @@ _PUBLIC_EXACT = {
     "/api/access/enter",
     "/api/access/logout",
     "/api/access/setup-admin",
+    "/api/iptv/lease/open",
+    "/api/iptv/lease/heartbeat",
+    "/api/iptv/lease/release",
 }
 _PUBLIC_PREFIXES = ("/entrar/", "/parear/")
+_PUBLIC_PLAY_ASSETS = ("/play/player.js",)
+_PUBLIC_PLAY_VENDOR_PREFIX = "/play/vendor/"
+_STREAM_LEASE_PATHS = ("/stream.ts", "/stream.mp4")
 
 # Paths reserved for the administrator token (required on public AND LAN).
 ADMIN_EXACT = {"/admin", "/remote", "/api/devices"}
@@ -47,7 +53,6 @@ ADMIN_PREFIXES = (
     "/api/iptv/epg/refresh",
 )
 ADMIN_CONTROL_EXACT = {
-    "/play",
     "/pause",
     "/playpause",
     "/toggle",
@@ -198,6 +203,8 @@ def is_admin_path(path: str, method: str = "GET") -> bool:
     for pfx in ADMIN_PREFIXES:
         if p == pfx or p.startswith(pfx):
             return True
+    if p == "/play":
+        return m == "POST"
     if p in ADMIN_CONTROL_EXACT:
         return True
     if p.startswith("/queue/"):
@@ -205,6 +212,55 @@ def is_admin_path(path: str, method: str = "GET") -> bool:
     if p == "/queue" and m != "GET":
         return True
     return False
+
+
+def _is_public_request(path: str, method: str) -> bool:
+    """Pages/assets and lease-token APIs that must work without a session cookie.
+
+    ``/play`` GET is the public HTTP offload player page (authenticated by its
+    signed lease token); POST ``/play`` remains an admin cast control.
+    """
+    if path in _PUBLIC_EXACT or any(path.startswith(p) for p in _PUBLIC_PREFIXES):
+        return True
+    if str(method or "GET").upper() == "GET":
+        if path == "/play" or path in _PUBLIC_PLAY_ASSETS:
+            return True
+        if path.startswith(_PUBLIC_PLAY_VENDOR_PREFIX):
+            return True
+    return False
+
+
+def _account_for_lease(lease: dict) -> Optional[dict]:
+    acct_id = str(lease.get("account_id") or "").strip()
+    if not acct_id:
+        return {"id": "", "name": str(lease.get("account_name") or ""), "role": "family", "status": "active"}
+    try:
+        acct = access.get_token(acct_id)
+    except Exception:
+        acct = None
+    if not acct or str(acct.get("status") or "active") != "active":
+        return None
+    return acct
+
+
+def _lease_stream_auth(req, path: str) -> Optional[dict]:
+    """Authorize a public /stream request carrying a valid ``?lt=`` lease."""
+    if req.method not in ("GET", "HEAD") or path not in _STREAM_LEASE_PATHS:
+        return None
+    lt = (req.args.get("lt") or "").strip()
+    b64 = (req.args.get("b64") or "").strip()
+    if not lt or not b64:
+        return None
+    try:
+        lease = iptv_offload.authorize_proxy_stream_request(lt, b64)
+    except Exception:
+        lease = None
+    if not lease:
+        return None
+    acct = _account_for_lease(lease)
+    if not acct:
+        return None
+    return acct
 
 
 def _is_family_blocked_path(path: str) -> bool:
@@ -757,7 +813,7 @@ def guard():
     req = request
     path = req.path or "/"
 
-    if path in _PUBLIC_EXACT or any(path.startswith(p) for p in _PUBLIC_PREFIXES):
+    if _is_public_request(path, req.method):
         return None
 
     tok_val, via = _extract_session_token(req)
@@ -777,6 +833,16 @@ def guard():
         g.access_token = None
         g.access_role = ""
         g.access_tier = "lan" if not auth_required_for_request(req) else ""
+
+    # Public HTTP /play page has no session cookie; its proxy fallback authorizes
+    # only the exact stream URL bound to a signed, active lease.
+    lease_acct = None
+    if not rec and path in _STREAM_LEASE_PATHS:
+        lease_acct = _lease_stream_auth(req, path)
+        if lease_acct:
+            g.access_token = lease_acct
+            g.access_role = str(lease_acct.get("role") or "family")
+            g.access_tier = g.access_role
 
     # Admin/management endpoints ALWAYS require an active admin session (even on LAN).
     if is_admin_path(path, req.method) and g.access_role != "admin":
@@ -810,7 +876,7 @@ def guard():
         return resp
 
     # Unauthenticated access to TV player, streams & APIs requires a valid session.
-    if auth_required_for_request(req) and not rec:
+    if auth_required_for_request(req) and not rec and not lease_acct:
         if _wants_json(req):
             resp = jsonify({"ok": False, "error": "auth_required", "reason": reason})
             resp.status_code = 401

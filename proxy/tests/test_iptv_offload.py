@@ -1,0 +1,897 @@
+"""Tests for controlled IPTV direct offload, leases, guard and public /play page."""
+import base64
+import json
+import os
+import re
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PROXY_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROXY_DIR not in sys.path:
+    sys.path.insert(0, PROXY_DIR)
+
+_TEST_ROOT = tempfile.mkdtemp(prefix="meutv_iptv_offload_")
+os.environ["CACHE_DIR"] = _TEST_ROOT
+os.environ["PLAYLISTS_DIR"] = os.path.join(_TEST_ROOT, "playlists")
+os.environ["MEUTV_DISABLE_BACKGROUND"] = "1"
+
+from flask import Flask, g, jsonify  # noqa: E402
+
+from core import access, device_scope, iptv_offload, remote_control  # noqa: E402
+from core.cast_manager import reset_cast_managers  # noqa: E402
+from core.channel_health import stream_tracker  # noqa: E402
+from routes import stream as stream_mod  # noqa: E402
+from routes.access import access_bp, install_access_guard  # noqa: E402
+from routes.cast import cast_bp  # noqa: E402
+from routes.devices import devices_bp  # noqa: E402
+from routes.play import play_bp  # noqa: E402
+
+PUBLIC_BASE = "https://tv.agilsystem.com.br"
+LAN_BASE = "http://192.168.100.73:7833"
+TS_URL = "http://line.example/usuario/senha/12345.ts"
+MP4_URL = "http://cdn.example.org/media/Filme.mp4"
+MKV_URL = "http://cdn.example.org/media/Filme.mkv"
+HLS_URL = "https://cdn.example.org/live/canal.m3u8"
+
+
+def _make_app():
+    app = Flask(__name__)
+    install_access_guard(app)
+    for bp in (access_bp, devices_bp, cast_bp, play_bp):
+        app.register_blueprint(bp)
+
+    @app.route("/stream.ts", methods=["GET", "HEAD"])
+    def stream():
+        tok = getattr(g, "access_token", None)
+        return jsonify({
+            "ok": True,
+            "acct_id": (tok or {}).get("id", ""),
+            "acct_name": (tok or {}).get("name", ""),
+        })
+
+    return app
+
+
+def _reset_runtime_state():
+    iptv_offload.reset()
+    access._last_touch.clear()
+    device_scope._last_touch.clear()
+    with remote_control._LOCK:
+        remote_control._DEVICE_STATES.clear()
+        remote_control._CMD_QUEUES.clear()
+        remote_control._CMD_SEQ.clear()
+        remote_control._OFFLOAD_WATCH_LAST.clear()
+    with stream_tracker._lock:
+        stream_tracker._viewers.clear()
+    reset_cast_managers()
+
+
+class IptvOffloadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory(prefix="meutv_offload_case_")
+        self.tmp = Path(self.tmp_dir.name)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "CACHE_DIR": str(self.tmp),
+                "PLAYLISTS_DIR": str(self.tmp / "playlists"),
+                "MEUTV_DISABLE_BACKGROUND": "1",
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("MEUTV_IPTV_MAX_CONNECTIONS", None)
+        os.environ.pop("MEUTV_IPTV_LEASE_TTL_SEC", None)
+        self.addCleanup(self.tmp_dir.cleanup)
+        self.addCleanup(_reset_runtime_state)
+        _reset_runtime_state()
+
+        self.proxy_urls = []
+        self._real_active_upstream = stream_mod.active_upstream_connections
+        self.active_upstream_patch = mock.patch.object(
+            stream_mod,
+            "active_upstream_connections",
+            side_effect=lambda: list(self.proxy_urls),
+        )
+        self.active_upstream_patch.start()
+        self.addCleanup(self.active_upstream_patch.stop)
+
+        def _fake_safe_url(raw, schemes=("http", "https")):
+            s = str(raw or "").strip()
+            return s if s.startswith(("http://", "https://")) else ""
+
+        safe_patch = mock.patch("routes.play.is_safe_remote_url", side_effect=_fake_safe_url)
+        safe_patch.start()
+        self.addCleanup(safe_patch.stop)
+
+        self.app = _make_app()
+        extract_patch = mock.patch("core.cast_manager.CastManager._extract_worker", lambda *a, **k: None)
+        extract_patch.start()
+        self.addCleanup(extract_patch.stop)
+
+        self.admin_res = access.create_token("Admin Teste", role="admin")
+        self.family_res = access.create_token("Familia Teste", role="family", plan="familia")
+
+    def _login_client(self, token_res, base_url=PUBLIC_BASE):
+        client = self.app.test_client()
+        r = client.get(f"/entrar/{token_res['token']}", base_url=base_url)
+        self.assertEqual(r.status_code, 302)
+        return client
+
+    def _create_lease(self, *, device_id="web-test-1", url=TS_URL, options=None, **kwargs):
+        opts = {
+            "url": url,
+            "upstream_url": url,
+            "mode": "hls",
+            "sources": [
+                {"url": "http://line.example/live/usuario/senha/12345.m3u8", "mode": "hls"},
+                {"url": url, "mode": "mpegts"},
+            ],
+            "account_id": self.family_res["record"]["id"],
+            "account_name": "Familia Teste",
+            "title": "Canal Teste",
+            "name": "Canal Teste",
+            "group": "Testes",
+            "is_vod": False,
+            "is_live": True,
+            "device_id": device_id,
+        }
+        opts.update(kwargs)
+        lease, err = iptv_offload.create_lease(**opts)
+        self.assertIsNotNone(lease, err)
+        return lease
+
+    # ------------------------------------------------------------------ leases
+    def test_line_key_groups_xtream_credentials_without_storing_secrets(self):
+        a_ts = "http://Line.Example:8080/live/usuario/senha/12345.ts"
+        a_hls = "http://line.example:8080/live/usuario/senha/12345.m3u8"
+        a_movie = "http://line.example:8080/movie/usuario/senha/999.mp4"
+        b_creds = "http://line.example:8080/live/outro/segredo/12345.ts"
+        b_host = "http://other.example:8080/live/usuario/senha/12345.ts"
+
+        key_a = iptv_offload.line_key_for_url(a_ts)
+        self.assertEqual(key_a, iptv_offload.line_key_for_url(a_hls))
+        self.assertEqual(key_a, iptv_offload.line_key_for_url(a_movie))
+        self.assertTrue(key_a.startswith("xtream:line.example:8080:"))
+        self.assertNotIn("usuario", key_a)
+        self.assertNotIn("senha", key_a)
+        self.assertNotEqual(key_a, iptv_offload.line_key_for_url(b_creds))
+        self.assertNotEqual(key_a, iptv_offload.line_key_for_url(b_host))
+
+        # Xtream fallback style without /live prefix.
+        self.assertTrue(
+            iptv_offload.line_key_for_url("http://host.example/usuario/senha/77.ts").startswith("xtream:host.example:")
+        )
+        # Non-Xtream hosts fall back to the hostname.
+        self.assertEqual(iptv_offload.line_key_for_url("http://cdn.example.org/vod/filme.mp4"), "host:cdn.example.org")
+        self.assertEqual(iptv_offload.line_key_for_url(""), "host:unknown")
+
+    def test_lease_budget_replaces_per_device_and_counts_proxy_connections(self):
+        lk = iptv_offload.line_key_for_url(TS_URL)
+        self.assertEqual(iptv_offload.max_connections_per_line(), 0)
+
+        with mock.patch.dict(os.environ, {"MEUTV_IPTV_MAX_CONNECTIONS": "2"}):
+            lease_a = self._create_lease(device_id="web-a", now=1000.0, ttl_sec=30.0)
+            lease_b = self._create_lease(
+                device_id="web-b",
+                url="http://line.example/live/usuario/senha/555.ts",
+                now=1000.0,
+                ttl_sec=30.0,
+            )
+            self.assertEqual(iptv_offload.line_usage(lk, now=1000.0), 2)
+
+            # Third device on the same line is over budget -> proxy fallback.
+            lease_c, err_c = iptv_offload.create_lease(
+                url="http://line.example/live/usuario/senha/777.ts",
+                upstream_url="http://line.example/live/usuario/senha/777.ts",
+                sources=[{"url": "http://line.example/live/usuario/senha/777.ts", "mode": "mpegts"}],
+                mode="mpegts",
+                device_id="web-c",
+                now=1000.0,
+                ttl_sec=30.0,
+            )
+            self.assertIsNone(lease_c)
+            self.assertEqual(err_c, "line_budget")
+
+            # Switching channel on the same device replaces its own lease.
+            lease_a2 = self._create_lease(
+                device_id="web-a",
+                url="http://line.example/live/usuario/senha/444.ts",
+                now=1001.0,
+                ttl_sec=30.0,
+            )
+            self.assertNotEqual(lease_a["id"], lease_a2["id"])
+            self.assertIsNone(iptv_offload.get_lease(lease_a["lease_token"], now=1001.0))
+            self.assertIsNotNone(iptv_offload.get_lease(lease_a2["lease_token"], now=1001.0))
+            self.assertIsNotNone(iptv_offload.get_lease(lease_b["lease_token"], now=1001.0))
+            self.assertEqual(iptv_offload.line_usage(lk, now=1001.0), 2)
+            self.assertEqual(iptv_offload.line_usage(lk, exclude_device="web-a", now=1001.0), 1)
+
+            # Different credentials/host are a different line.
+            lease_other = self._create_lease(
+                device_id="web-other",
+                url="http://line.example/live/outro/segredo/1.ts",
+                now=1001.0,
+                ttl_sec=30.0,
+            )
+            self.assertTrue(lease_other["line_key"].startswith("xtream:line.example:"))
+            self.assertNotEqual(lease_other["line_key"], lk)
+
+            # An active proxy connection consumes a slot on its line too.
+            proxy_line_url = "http://proxyline.example/live/u/p/999.ts"
+            self.proxy_urls = []
+            with mock.patch.dict(os.environ, {"MEUTV_IPTV_MAX_CONNECTIONS": "1"}):
+                direct_ok = self._create_lease(
+                    device_id="web-e",
+                    url=proxy_line_url,
+                    now=1001.0,
+                    ttl_sec=30.0,
+                )
+                self.assertTrue(iptv_offload.release_lease(direct_ok["lease_token"]))
+                self.proxy_urls = [proxy_line_url]
+                blocked, err = iptv_offload.create_lease(
+                    url=proxy_line_url,
+                    upstream_url=proxy_line_url,
+                    sources=[{"url": proxy_line_url, "mode": "mpegts"}],
+                    mode="mpegts",
+                    device_id="web-f",
+                    now=1001.0,
+                    ttl_sec=30.0,
+                )
+            self.assertIsNone(blocked)
+            self.assertEqual(err, "line_budget")
+
+        # Unlimited (default 0) allows multiple devices/connections on the line.
+        unlimited_url = "http://unlimited.example/live/u/p/1.ts"
+        unlimited_lk = iptv_offload.line_key_for_url(unlimited_url)
+        for idx in range(3):
+            self._create_lease(
+                device_id=f"web-unlimited-{idx}",
+                url=unlimited_url,
+                now=1002.0,
+                ttl_sec=30.0,
+            )
+        self.assertEqual(iptv_offload.line_usage(unlimited_lk, now=1002.0), 3)
+
+    def test_lease_heartbeat_ttl_release_and_device_cleanup(self):
+        lease = self._create_lease(device_id="web-ttl", now=1000.0, ttl_sec=30.0)
+        token = lease["lease_token"]
+        lk = lease["line_key"]
+        self.assertTrue(token.startswith("ls-"))
+        self.assertIsNotNone(iptv_offload.get_lease(token, now=1029.0))
+        self.assertIsNone(iptv_offload.get_lease("ls-invalid.bad", now=1000.0))
+
+        # Heartbeat renews the sliding TTL and offload=false releases the direct slot.
+        hb = iptv_offload.heartbeat_lease(token, {"playing": {"offload": False}}, now=1029.0)
+        self.assertIsNotNone(hb)
+        self.assertFalse(hb["direct_active"])
+        self.assertEqual(iptv_offload.line_usage(lk, now=1030.0), 0)
+        self.assertIsNotNone(iptv_offload.get_lease(token, now=1058.0))
+
+        hb2 = iptv_offload.heartbeat_lease(token, {"playing": {"offload": True}}, now=1058.0)
+        self.assertIsNotNone(hb2)
+        self.assertTrue(hb2["direct_active"])
+        self.assertEqual(iptv_offload.line_usage(lk, now=1059.0), 1)
+
+        self.assertTrue(iptv_offload.release_lease(token, now=1060.0))
+        self.assertFalse(iptv_offload.release_lease(token, now=1060.0))
+        self.assertIsNone(iptv_offload.heartbeat_lease(token, {}, now=1060.0))
+
+        # Expiry sliding window without heartbeats.
+        expiring = self._create_lease(device_id="web-exp", now=1000.0, ttl_sec=30.0)
+        self.assertIsNotNone(iptv_offload.get_lease(expiring["lease_token"], now=1029.0))
+        self.assertIsNone(iptv_offload.get_lease(expiring["lease_token"], now=1031.0))
+
+        lease2 = self._create_lease(device_id="web-del", now=1100.0, ttl_sec=30.0)
+        lease3 = self._create_lease(device_id="web-keep", now=1100.0, ttl_sec=30.0)
+        self.assertEqual(iptv_offload.release_device_leases("web-del"), 1)
+        self.assertIsNone(iptv_offload.get_lease(lease2["lease_token"], now=1101.0))
+        self.assertIsNotNone(iptv_offload.get_lease(lease3["lease_token"], now=1101.0))
+
+    def test_authorize_proxy_stream_request_binds_exact_url_and_expiry(self):
+        lease = self._create_lease(device_id="web-auth", url=TS_URL, now=1000.0, ttl_sec=30.0)
+        token = lease["lease_token"]
+        good_b64 = base64.b64encode(TS_URL.encode("utf-8")).decode("ascii")
+        other_b64 = base64.b64encode(b"http://evil.example/other.ts").decode("ascii")
+
+        rec = iptv_offload.authorize_proxy_stream_request(token, good_b64, now=1001.0)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["url"], TS_URL)
+        self.assertIsNone(iptv_offload.authorize_proxy_stream_request(token, other_b64, now=1001.0))
+        self.assertIsNone(iptv_offload.authorize_proxy_stream_request("ls-bad.sig", good_b64, now=1001.0))
+        self.assertIsNone(iptv_offload.authorize_proxy_stream_request(token, "not-base64!!", now=1001.0))
+        self.assertIsNone(iptv_offload.authorize_proxy_stream_request(token, good_b64, now=1031.0))
+        iptv_offload.release_lease(token)
+        self.assertIsNone(iptv_offload.authorize_proxy_stream_request(token, good_b64, now=1001.0))
+
+    # ------------------------------------------------------------- resolve API
+    def test_resolve_classifies_sources_and_mixed_content_play_page_url(self):
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+        r = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={
+                "url": TS_URL,
+                "title": "Canal Teste",
+                "group": "Testes",
+                "device_id": "web-resolve-1",
+                "page_https": True,
+                "kind": "direct_ts",
+                "start_sec": 55,
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["offload"])
+        self.assertEqual(data["mode"], "hls")
+        self.assertFalse(data["is_vod"])
+        self.assertTrue(data["is_live"])
+        self.assertEqual(data["start_sec"], 0.0)
+        self.assertEqual([s["mode"] for s in data["sources"]], ["hls", "mpegts"])
+        self.assertEqual(
+            data["sources"][0]["url"],
+            "http://line.example/live/usuario/senha/12345.m3u8",
+        )
+        self.assertEqual(data["sources"][1]["url"], TS_URL)
+        self.assertEqual(data["device_id"], "web-resolve-1")
+        self.assertTrue(data["lease_token"].startswith("ls-"))
+        self.assertIn("lt=", data["proxy_url"])
+        self.assertIn("fmt=mp4", data["proxy_url"])
+        self.assertTrue(data["mixed_content"])
+        self.assertEqual(data["play_url"], f"http://tv.agilsystem.com.br/play#{data['lease_token']}")
+
+        # HTTP SPA playing an HTTP source does not need the /play page.
+        r_http = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": TS_URL, "title": "Canal", "device_id": "web-resolve-2", "page_https": False},
+        )
+        self.assertEqual(r_http.status_code, 200)
+        d_http = r_http.get_json()
+        self.assertTrue(d_http["offload"])
+        self.assertFalse(d_http["mixed_content"])
+        self.assertEqual(d_http["play_url"], "")
+
+        # HTTPS source on HTTPS page plays directly in the SPA.
+        r_https = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": HLS_URL, "title": "HLS", "device_id": "web-resolve-3", "page_https": True},
+        )
+        self.assertEqual(r_https.status_code, 200)
+        d_https = r_https.get_json()
+        self.assertTrue(d_https["offload"])
+        self.assertEqual(d_https["mode"], "hls")
+        self.assertEqual([s["mode"] for s in d_https["sources"]], ["hls"])
+        self.assertFalse(d_https["mixed_content"])
+        self.assertEqual(d_https["play_url"], "")
+
+        # Resolve requires authentication on the public domain.
+        anon = self.app.test_client()
+        self.assertIn(
+            anon.post("/api/iptv/resolve", base_url=PUBLIC_BASE, json={"url": TS_URL}).status_code,
+            (401, 403),
+        )
+        self.assertEqual(fam.post("/api/iptv/resolve", base_url=PUBLIC_BASE, json={"url": "file:///etc/passwd"}).status_code, 400)
+
+    def test_resolve_vod_native_remux_and_unsupported(self):
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+
+        native = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": MP4_URL, "title": "Filme", "is_vod": True, "start_sec": 120, "device_id": "web-vod-1"},
+        ).get_json()
+        self.assertTrue(native["offload"])
+        self.assertTrue(native["is_vod"])
+        self.assertFalse(native["is_live"])
+        self.assertTrue(native["proxy_native_vod"])
+        self.assertEqual(native["start_sec"], 120.0)
+        self.assertEqual([s["mode"] for s in native["sources"]], ["native"])
+        self.assertEqual(native["sources"][0]["url"], MP4_URL)
+        self.assertNotIn("start=", native["proxy_url"])
+        self.assertIn("lt=", native["proxy_url"])
+
+        mkv = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": MKV_URL, "title": "Filme MKV", "is_vod": True, "start_sec": 120, "device_id": "web-vod-2"},
+        ).get_json()
+        self.assertTrue(mkv["ok"])
+        self.assertFalse(mkv["offload"])
+        self.assertEqual(mkv["mode"], "proxy")
+        self.assertEqual(mkv["reason"], "unsupported")
+        self.assertEqual(mkv["sources"], [])
+        self.assertFalse(mkv["proxy_native_vod"])
+        self.assertIn("start=120", mkv["proxy_url"])
+        self.assertNotIn("lt=", mkv["proxy_url"])
+
+        series = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={
+                "url": "http://cdn.example.org/series/serie1/ep1.mp4",
+                "title": "Ep 1",
+                "is_vod": True,
+                "is_series": True,
+                "device_id": "web-vod-3",
+            },
+        ).get_json()
+        self.assertTrue(series["offload"])
+        self.assertTrue(series["is_vod"])
+
+    def test_resolve_line_budget_fallback_has_no_lease(self):
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+        with mock.patch.dict(os.environ, {"MEUTV_IPTV_MAX_CONNECTIONS": "1"}):
+            first = fam.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={"url": TS_URL, "title": "Canal 1", "device_id": "web-budget-1"},
+            ).get_json()
+            self.assertTrue(first["offload"])
+            self.assertIn("lt=", first["proxy_url"])
+
+            second = fam.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={
+                    "url": "http://line.example/live/usuario/senha/999.ts",
+                    "title": "Canal 2",
+                    "device_id": "web-budget-2",
+                },
+            ).get_json()
+            self.assertTrue(second["ok"])
+            self.assertFalse(second["offload"])
+            self.assertEqual(second["mode"], "proxy")
+            self.assertEqual(second["reason"], "line_budget")
+            self.assertEqual(second["sources"], [])
+            self.assertNotIn("lt=", second["proxy_url"])
+            self.assertFalse(second["mixed_content"])
+            self.assertEqual(second["play_url"], "")
+
+            # Another line (different credentials) is still allowed.
+            third = fam.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={
+                    "url": "http://line.example/live/outro/segredo/999.ts",
+                    "title": "Outra linha",
+                    "device_id": "web-budget-3",
+                },
+            ).get_json()
+            self.assertTrue(third["offload"])
+
+    # -------------------------------------------------------- lease endpoints
+    def test_lease_open_heartbeat_release_and_revocation_flow(self):
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+        resolved = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={
+                "url": MP4_URL,
+                "title": "Filme Teste",
+                "group": "Filmes",
+                "is_vod": True,
+                "start_sec": 90,
+                "device_id": "web-play-1",
+            },
+        ).get_json()
+        token = resolved["lease_token"]
+        anon = self.app.test_client()
+
+        opened = anon.post("/api/iptv/lease/open", base_url=PUBLIC_BASE, json={"lease_token": token})
+        self.assertEqual(opened.status_code, 200)
+        od = opened.get_json()
+        self.assertTrue(od["ok"])
+        self.assertEqual(od["lease_id"], resolved["lease_id"])
+        self.assertEqual(od["title"], "Filme Teste")
+        self.assertEqual(od["group"], "Filmes")
+        self.assertEqual(od["start_sec"], 90.0)
+        self.assertTrue(od["is_vod"])
+        self.assertTrue(od["proxy_native_vod"])
+        self.assertEqual([s["mode"] for s in od["sources"]], ["native"])
+        self.assertIn("lt=", od["proxy_url"])
+        self.assertIn("heartbeat_interval", od)
+        lk = iptv_offload.get_lease(token)["line_key"]
+
+        hb = anon.post(
+            "/api/iptv/lease/heartbeat",
+            base_url=PUBLIC_BASE,
+            json={
+                "lease_token": token,
+                "device_id": "web-play-1",
+                "offload": True,
+                "paused": False,
+                "pos_sec": 42,
+                "dur_sec": 3600,
+                "volume": 75,
+                "muted": False,
+            },
+        )
+        self.assertEqual(hb.status_code, 200)
+        self.assertTrue(hb.get_json()["ok"])
+        snap = remote_control.get_device_state("web-play-1")
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["playing"]["title"], "Filme Teste")
+        self.assertEqual(snap["playing"]["group"], "Filmes")
+        self.assertEqual(snap["playing"]["kind"], "vod")
+        self.assertEqual(snap["playing"]["pos_sec"], 42)
+        self.assertEqual(snap["playing"]["volume"], 75)
+        self.assertTrue(snap["playing"]["offload"])
+        self.assertEqual(iptv_offload.line_usage(lk), 1)
+
+        # Proxy fallback heartbeat frees the direct slot but keeps the lease.
+        hb_proxy = anon.post(
+            "/api/iptv/lease/heartbeat",
+            base_url=PUBLIC_BASE,
+            json={"lease_token": token, "device_id": "web-play-1", "offload": False, "paused": False},
+        )
+        self.assertEqual(hb_proxy.status_code, 200)
+        snap = remote_control.get_device_state("web-play-1")
+        self.assertFalse(snap["playing"]["offload"])
+        self.assertEqual(iptv_offload.line_usage(lk), 0)
+
+        # Device unload sends release via JSON or sendBeacon (also JSON body).
+        rel = anon.post(
+            "/api/iptv/lease/release",
+            base_url=PUBLIC_BASE,
+            data=json.dumps({"lease_token": token}),
+            content_type="application/json",
+        )
+        self.assertEqual(rel.status_code, 200)
+        self.assertTrue(rel.get_json()["released"])
+        rel2 = anon.post("/api/iptv/lease/release", base_url=PUBLIC_BASE, json={"lease_token": token})
+        self.assertFalse(rel2.get_json()["released"])
+        self.assertEqual(
+            anon.post("/api/iptv/lease/open", base_url=PUBLIC_BASE, json={"lease_token": token}).status_code,
+            404,
+        )
+        self.assertEqual(
+            anon.post("/api/iptv/lease/heartbeat", base_url=PUBLIC_BASE, json={"lease_token": token}).status_code,
+            404,
+        )
+
+        # Revoking the account makes open/heartbeat fail and drops the lease.
+        resolved2 = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": TS_URL, "title": "Canal Revogado", "device_id": "web-play-2"},
+        ).get_json()
+        token2 = resolved2["lease_token"]
+        access.revoke_token(self.family_res["record"]["id"])
+        revoked_open = anon.post("/api/iptv/lease/open", base_url=PUBLIC_BASE, json={"lease_token": token2})
+        self.assertEqual(revoked_open.status_code, 403)
+        self.assertEqual(revoked_open.get_json()["error"], "access_revoked")
+        self.assertIsNone(iptv_offload.get_lease(token2))
+
+    def test_offload_watch_credit_shared_between_device_and_lease_heartbeats(self):
+        from core import iptv_profile
+
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+        resolved = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={
+                "url": TS_URL,
+                "title": "Canal Credito",
+                "group": "Ao Vivo",
+                "device_id": "web-credit-1",
+                "page_https": False,
+            },
+        ).get_json()
+        token = resolved["lease_token"]
+        lk = iptv_offload.get_lease(token)["line_key"]
+        acct_scope = f"acct_{self.family_res['record']['id']}"
+        payload = {
+            "device_id": "web-credit-1",
+            "client": "web",
+            "view": "player",
+            "is_playing": True,
+            "lease_token": token,
+            "playing": {
+                "title": "Canal Credito",
+                "group": "Ao Vivo",
+                "url": TS_URL,
+                "paused": False,
+                "offload": True,
+            },
+        }
+        cid = iptv_profile.channel_id_for_url(TS_URL)
+
+        with mock.patch.object(remote_control.time, "time", return_value=2000.0):
+            self.assertEqual(fam.post("/api/device/heartbeat", base_url=PUBLIC_BASE, json=payload).status_code, 200)
+        self.assertEqual(iptv_profile.get_watch_map(acct_scope), {})
+
+        with mock.patch.object(remote_control.time, "time", return_value=2012.0):
+            r_dev = fam.post("/api/device/heartbeat", base_url=PUBLIC_BASE, json=payload)
+        self.assertEqual(r_dev.status_code, 200)
+        wm = iptv_profile.get_watch_map(acct_scope)
+        self.assertIn(cid, wm)
+        self.assertGreaterEqual(wm[cid]["watch_sec"], 11.0)
+        after_dev = wm[cid]["watch_sec"]
+
+        # The public /play lease heartbeat at the same timestamp uses the same
+        # _OFFLOAD_WATCH_LAST entry, so it must not credit the same elapsed window twice.
+        lease_hb_payload = {
+            "lease_token": token,
+            "device_id": "web-credit-1",
+            "offload": True,
+            "paused": False,
+            "pos_sec": 12,
+        }
+        with mock.patch.object(remote_control.time, "time", return_value=2012.0):
+            r_lease = fam.post("/api/iptv/lease/heartbeat", base_url=PUBLIC_BASE, json=lease_hb_payload)
+        self.assertEqual(r_lease.status_code, 200)
+        after_lease = iptv_profile.get_watch_map(acct_scope)[cid]["watch_sec"]
+        self.assertEqual(after_lease, after_dev)
+
+        # Proxy fallback (offload=false) clears the direct-credit baseline and
+        # must not credit watch time via heartbeat.
+        proxy_payload = dict(payload)
+        proxy_payload["playing"] = dict(payload["playing"], offload=False)
+        with mock.patch.object(remote_control.time, "time", return_value=2030.0):
+            fam.post("/api/device/heartbeat", base_url=PUBLIC_BASE, json=proxy_payload)
+            proxy_lease = dict(lease_hb_payload, offload=False)
+            fam.post("/api/iptv/lease/heartbeat", base_url=PUBLIC_BASE, json=proxy_lease)
+        self.assertEqual(iptv_profile.get_watch_map(acct_scope)[cid]["watch_sec"], after_dev)
+        self.assertEqual(iptv_offload.line_usage(lk), 0)
+
+    def test_heartbeat_endpoint_renews_lease_and_device_removal(self):
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+        resolved = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={
+                "url": TS_URL,
+                "title": "Canal Direto",
+                "group": "Ao Vivo",
+                "device_id": "web-hb-1",
+                "page_https": False,
+            },
+        ).get_json()
+        token = resolved["lease_token"]
+        lk = iptv_offload.get_lease(token)["line_key"]
+
+        hb = fam.post(
+            "/api/device/heartbeat",
+            base_url=PUBLIC_BASE,
+            json={
+                "device_id": "web-hb-1",
+                "client": "web",
+                "view": "player",
+                "is_playing": True,
+                "lease_token": token,
+                "playing": {
+                    "title": "Canal Direto",
+                    "url": TS_URL,
+                    "paused": False,
+                    "offload": True,
+                    "pos_sec": 10,
+                },
+            },
+        )
+        self.assertEqual(hb.status_code, 200)
+        self.assertTrue(hb.get_json().get("lease_ok"))
+        self.assertIsNotNone(iptv_offload.get_lease(token))
+        self.assertEqual(iptv_offload.line_usage(lk), 1)
+        snap = remote_control.get_device_state("web-hb-1")
+        self.assertTrue(snap["playing"]["offload"])
+
+        hb_proxy = fam.post(
+            "/api/device/heartbeat",
+            base_url=PUBLIC_BASE,
+            json={
+                "device_id": "web-hb-1",
+                "client": "web",
+                "view": "player",
+                "is_playing": True,
+                "lease_token": token,
+                "playing": {
+                    "title": "Canal Direto",
+                    "url": TS_URL,
+                    "paused": False,
+                    "offload": False,
+                    "pos_sec": 15,
+                },
+            },
+        )
+        self.assertEqual(hb_proxy.status_code, 200)
+        self.assertTrue(hb_proxy.get_json().get("lease_ok"))
+        self.assertEqual(iptv_offload.line_usage(lk), 0)
+        self.assertFalse(remote_control.get_device_state("web-hb-1")["playing"]["offload"])
+
+        hb_bad = fam.post(
+            "/api/device/heartbeat",
+            base_url=PUBLIC_BASE,
+            json={"device_id": "web-hb-1", "lease_token": "ls-bad.sig", "view": "player"},
+        )
+        self.assertEqual(hb_bad.status_code, 200)
+        self.assertFalse(hb_bad.get_json().get("lease_ok"))
+
+        # Deleting the device also releases its lease.
+        adm = self._login_client(self.admin_res, PUBLIC_BASE)
+        dele = adm.delete("/api/devices/web-hb-1", base_url=PUBLIC_BASE)
+        self.assertEqual(dele.status_code, 200)
+        self.assertTrue(dele.get_json()["ok"])
+        self.assertIsNone(iptv_offload.get_lease(token))
+
+    # -------------------------------------------------------- guard and /play
+    def test_public_play_page_assets_and_stream_lease_guard(self):
+        anon = self.app.test_client()
+        page = anon.get("/play", base_url=PUBLIC_BASE)
+        self.assertEqual(page.status_code, 200)
+        html = page.get_data(as_text=True)
+        self.assertEqual(page.headers.get("Referrer-Policy"), "no-referrer")
+        for token in (
+            'id="pVideo"',
+            "controls",
+            'name="referrer" content="no-referrer"',
+            "/play/vendor/hls.min.js",
+            "/play/vendor/mpegts.min.js",
+            "/play/player.js",
+        ):
+            self.assertIn(token, html)
+
+        player = anon.get("/play/player.js", base_url=PUBLIC_BASE)
+        self.assertEqual(player.status_code, 200)
+        pjs = player.get_data(as_text=True)
+        for token in (
+            "/api/iptv/lease/open",
+            "/api/iptv/lease/heartbeat",
+            "/api/iptv/lease/release",
+            "window.location.hash",
+            "offload: !st.usingProxy",
+            "proxy_native_vod",
+            "window.Hls",
+            "window.mpegts",
+            "navigator.sendBeacon",
+            "heartbeat_interval",
+        ):
+            self.assertIn(token, pjs)
+        # New player must stay ES5-compatible (WebKit/Orsay class devices).
+        self.assertIsNone(re.search(r"\b(?:const|let)\s+|=>|`", pjs))
+
+        self.assertEqual(anon.get("/play/vendor/hls.min.js", base_url=PUBLIC_BASE).status_code, 200)
+        self.assertEqual(anon.get("/play/vendor/mpegts.min.js", base_url=PUBLIC_BASE).status_code, 200)
+        self.assertEqual(anon.get("/play/vendor/evil.js", base_url=PUBLIC_BASE).status_code, 404)
+
+        # POST /play is still the admin cast control.
+        anon_play = anon.post("/play", base_url=PUBLIC_BASE, json={})
+        self.assertIn(anon_play.status_code, (401, 403))
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+        self.assertEqual(fam.post("/play", base_url=PUBLIC_BASE, json={}).status_code, 403)
+        adm = self._login_client(self.admin_res, PUBLIC_BASE)
+        adm_play = adm.post("/play?device=web-cast-1", base_url=PUBLIC_BASE, json={})
+        self.assertEqual(adm_play.status_code, 200)
+        self.assertEqual(adm_play.get_json()["playback_state"], "playing")
+
+        # Resolve a family lease and authorize an anonymous /stream.ts?lt=...
+        resolved = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": TS_URL, "title": "Canal Proxy", "device_id": "web-proxy-1"},
+        ).get_json()
+        token = resolved["lease_token"]
+        proxy_url = resolved["proxy_url"]
+        self.assertIn("lt=", proxy_url)
+        self.assertIn("b64=", proxy_url)
+
+        streamed = anon.get(proxy_url, base_url=PUBLIC_BASE)
+        self.assertEqual(streamed.status_code, 200)
+        sd = streamed.get_json()
+        self.assertEqual(sd["acct_id"], self.family_res["record"]["id"])
+        self.assertEqual(sd["acct_name"], "Familia Teste")
+        self.assertEqual(anon.head(proxy_url, base_url=PUBLIC_BASE).status_code, 200)
+
+        # Same lease also works on LAN/anonymous when LAN allows it.
+        lan_stream = anon.get(proxy_url, base_url=LAN_BASE)
+        self.assertEqual(lan_stream.status_code, 200)
+
+        # Lease token can only proxy the exact URL bound to it.
+        wrong_b64 = base64.b64encode(b"http://evil.example/other.ts").decode("ascii")
+        tampered = proxy_url.replace(
+            proxy_url.split("b64=")[1].split("&")[0],
+            wrong_b64,
+        )
+        self.assertNotEqual(anon.get(tampered, base_url=PUBLIC_BASE).status_code, 200)
+        self.assertNotEqual(
+            anon.get(proxy_url.replace("lt=", "lt=bad", 1), base_url=PUBLIC_BASE).status_code,
+            200,
+        )
+        self.assertNotEqual(
+            anon.get(proxy_url.split("&lt=")[0], base_url=PUBLIC_BASE).status_code,
+            200,
+        )
+
+        # Revoking the account invalidates the lease-authorized proxy stream.
+        access.revoke_token(self.family_res["record"]["id"])
+        self.assertNotEqual(anon.get(proxy_url, base_url=PUBLIC_BASE).status_code, 200)
+
+    # ------------------------------------------------------ UI / stream hooks
+    def test_spa_offload_hooks_and_active_upstream_tracking(self):
+        app_root = None
+        for cand in (
+            Path(os.environ.get("APP_DIR") or ""),
+            Path(__file__).resolve().parents[1] / "app",
+            Path(__file__).resolve().parents[2] / "app",
+        ):
+            if cand.is_dir() and (cand / "app.js").is_file():
+                app_root = cand
+                break
+        self.assertIsNotNone(app_root, "app.js directory not found")
+        app_js = (app_root / "app.js").read_text(encoding="utf-8")
+        for token in (
+            "shouldResolveOffload: function",
+            "_startOffloadResolve: function",
+            '"/api/iptv/resolve"',
+            "_beginOffloadPlayback: function",
+            "_playOffloadSource: function",
+            "_handleOffloadDirectError: function",
+            "_fallbackOffloadToProxy: function",
+            "_releaseOffloadLease: function",
+            "_loadVendorScript: function",
+            "hls.min.js",
+            "mpegts.min.js",
+            "res.mixed_content && res.play_url",
+            "res.mixed_content && !res.play_url",
+            "keepOffloadLease",
+            "body.lease_token",
+            "navigator.sendBeacon",
+            "offload: !!this._offloadActive",
+            "canDirectOffloadStream: function",
+            "_offloadProxyFallback",
+        ):
+            self.assertIn(token, app_js)
+
+        # Active proxy upstream tracking used by the line budget.
+        saved_relays = dict(stream_mod._active_relays)
+        saved_hosts = dict(stream_mod._active_vod_hosts)
+        saved_urls = dict(stream_mod._active_vod_urls)
+        try:
+            with stream_mod._relays_lock:
+                stream_mod._active_relays.clear()
+                stream_mod._active_relays["relay-1"] = types.SimpleNamespace(url=TS_URL, done=False)
+                stream_mod._active_relays["relay-2"] = types.SimpleNamespace(
+                    url="http://dead.example/live/a/b/2.ts", done=True
+                )
+            with stream_mod._active_vod_lock:
+                stream_mod._active_vod_hosts.clear()
+                stream_mod._active_vod_urls.clear()
+
+            handle1 = stream_mod._track_vod_host_enter(MP4_URL)
+            handle2 = stream_mod._track_vod_host_enter(MP4_URL)
+            self.assertEqual(handle1, ("cdn.example.org", MP4_URL))
+            urls = self._real_active_upstream()
+            self.assertEqual(urls.count(TS_URL), 1)
+            self.assertEqual(urls.count(MP4_URL), 2)
+            self.assertNotIn("http://dead.example/live/a/b/2.ts", urls)
+            self.assertEqual(stream_mod._active_vod_hosts, {"cdn.example.org": 2})
+            self.assertEqual(stream_mod._active_vod_urls, {MP4_URL: 2})
+
+            stream_mod._track_vod_host_exit(handle1)
+            self.assertEqual(stream_mod._active_vod_hosts, {"cdn.example.org": 1})
+            self.assertEqual(stream_mod._active_vod_urls, {MP4_URL: 1})
+            # Legacy string handle release still decrements the host counter.
+            stream_mod._track_vod_host_exit("cdn.example.org")
+            self.assertEqual(stream_mod._active_vod_hosts, {})
+            self.assertEqual(self._real_active_upstream().count(MP4_URL), 1)
+            stream_mod._track_vod_host_exit(handle2)
+            self.assertEqual(stream_mod._active_vod_urls, {})
+        finally:
+            with stream_mod._relays_lock:
+                stream_mod._active_relays.clear()
+                stream_mod._active_relays.update(saved_relays)
+            with stream_mod._active_vod_lock:
+                stream_mod._active_vod_hosts.clear()
+                stream_mod._active_vod_hosts.update(saved_hosts)
+                stream_mod._active_vod_urls.clear()
+                stream_mod._active_vod_urls.update(saved_urls)
+
+
+if __name__ == "__main__":
+    unittest.main()

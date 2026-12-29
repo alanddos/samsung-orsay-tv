@@ -3,7 +3,7 @@ import re
 
 from flask import Blueprint, g, jsonify, request, Response
 
-from core import access, device_scope, remote_control
+from core import access, device_scope, iptv_offload, remote_control
 from core.cast_manager import drop_cast_manager
 
 devices_bp = Blueprint("devices", __name__)
@@ -105,13 +105,23 @@ def device_heartbeat():
                 access.touch_token(acct_id, dev_id)
             except Exception:
                 pass
+    lease_tok = str(payload.get("lease_token") or payload.get("lt") or "").strip()
+    lease_rec = None
+    if lease_tok:
+        try:
+            lease_rec = iptv_offload.heartbeat_lease(lease_tok, payload)
+        except Exception:
+            lease_rec = None
     snap = remote_control.update_heartbeat(
         dev_id,
         payload,
         account_name=acct_name,
         account_id=acct_id,
     )
-    return jsonify({"ok": True, "device_id": snap["device_id"]}), 200
+    out = {"ok": True, "device_id": snap["device_id"]}
+    if lease_tok:
+        out["lease_ok"] = bool(lease_rec)
+    return jsonify(out), 200
 
 
 @devices_bp.route("/api/device/pair", methods=["POST"])
@@ -218,6 +228,10 @@ def manage_registered_device(dev_id: str):
         removed = device_scope.remove_device(norm)
         remote_control.forget_device(norm)
         drop_cast_manager(norm)
+        try:
+            iptv_offload.release_device_leases(norm)
+        except Exception:
+            pass
         return jsonify({"ok": True, "removed": removed, "device_id": norm}), 200
     payload = request.get_json(silent=True) or {}
     new_name = str(payload.get("name") or "").strip()
