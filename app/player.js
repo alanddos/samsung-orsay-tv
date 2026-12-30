@@ -154,7 +154,15 @@
         });
     }
 
+    function clearPrebuf() {
+        if (st.prebufTimer) {
+            clearTimeout(st.prebufTimer);
+            st.prebufTimer = null;
+        }
+    }
+
     function destroyEngine() {
+        clearPrebuf();
         var eng = st.engine;
         st.engine = null;
         st.engineKind = "";
@@ -345,12 +353,30 @@
         st.watchdogTimer = setTimeout(function() {
             st.watchdogTimer = null;
             if (attempt !== st.attempt || st.usingProxy || st.forcingProxy) return;
+            if (st.started) return;
             var v = video;
             if (!v) return;
             if (st.playGateShown && v.paused) return;
-            if (v.readyState >= 2 || (isFinite(v.currentTime) && v.currentTime > 0.15)) return;
+            if (isFinite(v.currentTime) && v.currentTime > 0.15) return;
             directFailed("watchdog_" + mode + "_" + idx + "_" + total);
-        }, 15000);
+        }, 12000);
+    }
+
+    function bufferedAhead(v) {
+        if (!v) return 0;
+        try {
+            var b = v.buffered;
+            var ct = v.currentTime || 0;
+            if (b && b.length > 0) {
+                for (var i = 0; i < b.length; i++) {
+                    if (ct >= b.start(i) - 0.5 && ct <= b.end(i)) {
+                        return Math.max(0, b.end(i) - ct);
+                    }
+                }
+                return Math.max(0, b.end(b.length - 1) - ct);
+            }
+        } catch (e) {}
+        return 0;
     }
 
     function directFailed(reason) {
@@ -452,12 +478,31 @@
                 try {
                     var hls = new HlsCtor({
                         enableWorker: true,
-                        lowLatencyMode: false
+                        lowLatencyMode: false,
+                        maxBufferLength: 35,
+                        maxMaxBufferLength: 60,
+                        backBufferLength: 20,
+                        manifestLoadingMaxRetry: 3,
+                        levelLoadingMaxRetry: 3,
+                        fragLoadingMaxRetry: 5,
+                        fragLoadingRetryDelay: 700
                     });
+                    var lastHlsRecoverTs = 0;
                     st.engine = { kind: "hls", inst: hls };
                     st.engineKind = "hls";
                     hls.on(HlsCtor.Events.ERROR, function(evt, data) {
                         if (!data || !data.fatal) return;
+                        var now = nowMs();
+                        if (st.started && (now - lastHlsRecoverTs) > 15000 && HlsCtor.ErrorTypes) {
+                            if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && typeof hls.recoverMediaError === "function") {
+                                lastHlsRecoverTs = now;
+                                try { hls.recoverMediaError(); return; } catch (er1) {}
+                            }
+                            if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR && typeof hls.startLoad === "function") {
+                                lastHlsRecoverTs = now;
+                                try { hls.startLoad(); return; } catch (er2) {}
+                            }
+                        }
                         fail("hls_" + (data.type || "error"));
                     });
                     hls.on(HlsCtor.Events.MANIFEST_PARSED, function() {
@@ -518,13 +563,33 @@
                 });
                 player.attachMediaElement(video);
                 player.load();
-                if (typeof player.play === "function") {
-                    try {
-                        var mp = player.play();
-                        if (mp && typeof mp.catch === "function") mp.catch(function() {});
-                    } catch (emp) {}
+                var startMpegtsPlay = function() {
+                    if (typeof player.play === "function") {
+                        try {
+                            var mp = player.play();
+                            if (mp && typeof mp.catch === "function") mp.catch(function() {});
+                        } catch (emp) {}
+                    }
+                    tryPlay();
+                };
+                if (!st.isVod) {
+                    var prebufStart = nowMs();
+                    var stepLivePrebuf = function() {
+                        st.prebufTimer = null;
+                        if (attempt !== st.attempt || st.usingProxy || st.forcingProxy || st.dead) return;
+                        var ahead = bufferedAhead(video);
+                        var ready = (video && video.readyState) ? video.readyState : 0;
+                        var elapsed = nowMs() - prebufStart;
+                        if ((ahead >= 2.2 && ready >= 2) || (elapsed >= 2800 && ahead > 0.1 && ready >= 2) || elapsed >= 4500) {
+                            startMpegtsPlay();
+                            return;
+                        }
+                        st.prebufTimer = setTimeout(stepLivePrebuf, 100);
+                    };
+                    stepLivePrebuf();
+                } else {
+                    startMpegtsPlay();
                 }
-                tryPlay();
             } catch (em) {
                 fail("mpegts_init");
                 return;

@@ -17,7 +17,8 @@ MAX_IPTV_PROFILE_CHANNELS = 300
 MAX_IPTV_RESUMES = 80
 MIN_WATCH_SESSION_SEC = 8.0
 
-_INTERNAL_LOGO_RE = re.compile(r"^/logo\?b64=[A-Za-z0-9+/=%]+$")
+_INTERNAL_LOGO_RE = re.compile(r"^/logo\?b64=[A-Za-z0-9+/=%_-]+$")
+_EMBEDDED_INTERNAL_LOGO_RE = re.compile(r"^(?:https?://[^/\s]+)+(/logo\?b64=[A-Za-z0-9+/=%_-]+)$", re.IGNORECASE)
 _EP_SUFFIX_RE = re.compile(r"\s*(?:[ST]\d{1,2}\s*E\d{1,3}|\d{1,2}\s*x\s*\d{1,3}|\b(?:ep\.?|epis[oó]dio)\s*\d+).*$", re.I)
 _EP_NUM_RE = re.compile(r"(?:[ST](\d{1,2})\s*E(\d{1,3})|(\d{1,2})\s*x\s*(\d{1,3})|(?:ep\.?|epis[oó]dio)\s*(\d{1,3}))", re.I)
 _EP_YEAR_RE = re.compile(r"\s*\(\s*\d{4}\s*\)")
@@ -63,6 +64,9 @@ def _clean_logo(raw: object) -> str:
     txt = str(raw or "").strip()
     if txt and _INTERNAL_LOGO_RE.match(txt):
         return txt
+    m = _EMBEDDED_INTERNAL_LOGO_RE.match(txt) if txt else None
+    if m:
+        return m.group(1)
     return clean_http_url(txt, 1200)
 
 _lock = threading.RLock()
@@ -105,6 +109,13 @@ def _load_profile_locked(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
                     data["resumes"] = {}
                 if not isinstance(data.get("hidden"), dict):
                     data["hidden"] = {}
+                for ch in data.get("channels", {}).values():
+                    if isinstance(ch, dict) and ch.get("logo"):
+                        fixed_logo = _clean_logo(ch.get("logo"))
+                        if fixed_logo:
+                            ch["logo"] = fixed_logo
+                        else:
+                            ch.pop("logo", None)
                 return data
     except Exception:
         pass
@@ -245,8 +256,9 @@ def update_channel_meta(url: str, name: str = "", group: str = "", logo: str = "
         if group and cur.get("group") != group:
             cur["group"] = group.strip()
             changed = True
-        if logo and cur.get("logo") != logo:
-            cur["logo"] = logo.strip()
+        clean_logo = _clean_logo(logo)
+        if clean_logo and cur.get("logo") != clean_logo:
+            cur["logo"] = clean_logo
             changed = True
         if changed:
             _save_profile_locked(data, device_id)

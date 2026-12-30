@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from core.channel_health import (
     channel_id_for_url,
@@ -226,6 +226,31 @@ def ensure_schema(path: Optional[Path] = None) -> None:
 
                 CREATE INDEX IF NOT EXISTS idx_host_health_bad
                     ON host_health(status, next_check);
+
+                CREATE TABLE IF NOT EXISTS vod_host_health (
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 80,
+                    scope TEXT NOT NULL DEFAULT 'vod',
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    last_ok INTEGER NOT NULL DEFAULT 0,
+                    last_check INTEGER NOT NULL DEFAULT 0,
+                    next_check INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(host, port, scope)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_vod_host_health_bad
+                    ON vod_host_health(status, next_check);
+
+                CREATE TABLE IF NOT EXISTS xtream_series_expanded (
+                    host TEXT NOT NULL,
+                    series_id TEXT NOT NULL,
+                    expanded_at INTEGER NOT NULL DEFAULT 0,
+                    ep_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT '',
+                    first_ep_url TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(host, series_id)
+                );
                 """
             )
             conn.execute(
@@ -233,6 +258,32 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(SCHEMA_VERSION),),
             )
+            # Migrate legacy 2-column vod_host_health tables to scoped (movie/series/vod) health.
+            vhcols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(vod_host_health)").fetchall()
+            }
+            if "scope" not in vhcols:
+                conn.execute("DROP TABLE IF EXISTS vod_host_health")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS vod_host_health (
+                        host TEXT NOT NULL,
+                        port INTEGER NOT NULL DEFAULT 80,
+                        scope TEXT NOT NULL DEFAULT 'vod',
+                        status TEXT NOT NULL DEFAULT 'unknown',
+                        fail_count INTEGER NOT NULL DEFAULT 0,
+                        last_ok INTEGER NOT NULL DEFAULT 0,
+                        last_check INTEGER NOT NULL DEFAULT 0,
+                        next_check INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(host, port, scope)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_vod_host_health_bad "
+                    "ON vod_host_health(status, next_check)"
+                )
             # Tiny in-place migrations for DBs created by earlier builds.
             cols = {
                 str(r[1]) for r in conn.execute("PRAGMA table_info(sources)").fetchall()
@@ -1058,6 +1109,9 @@ _STATS_CACHE: Dict[str, Tuple[float, Dict[str, int]]] = {}
 _HOST_CACHE: Dict[str, Tuple[float, List[str]]] = {}
 _HOST_FAIL_STREAK: Dict[Tuple[str, int], Tuple[float, set]] = {}
 _HOST_SAMPLE_VERIFIED_AT: Dict[Tuple[str, int], float] = {}
+_VOD_HOST_CACHE: Dict[str, Tuple[float, Dict[str, List[str]]]] = {}
+_VOD_HOST_FAIL_STREAK: Dict[Tuple[str, int, str], Tuple[float, set]] = {}
+_VOD_HOST_VERIFIED_AT: Dict[Tuple[str, int, str], float] = {}
 _HOST_LOCK = threading.Lock()
 _QUERY_CACHE_TTL = 20.0
 _FACETS_TTL = 300.0
@@ -1072,29 +1126,163 @@ def _db_key(path: Optional[Path] = None) -> str:
     return str(Path(path) if path else db_path())
 
 
-def get_dead_hosts(path: Optional[Path] = None) -> List[str]:
-    """Return hostnames quarantined in host_health (cached briefly)."""
+def vod_scope_of_url(url: str) -> str:
+    """Return VOD quarantine scope ('movie', 'series', 'vod') or '' for live URLs."""
+    low = (url or "").lower().split("?", 1)[0]
+    if "/movie/" in low:
+        return "movie"
+    if "/series/" in low:
+        return "series"
+    if low.endswith((".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm")):
+        return "vod"
+    return ""
+
+
+def _is_vod_url_str(url: str) -> bool:
+    return bool(vod_scope_of_url(url))
+
+
+def _get_quarantined_hosts(
+    table: str,
+    cache_dict: Dict[str, Tuple[float, List[str]]],
+    path: Optional[Path] = None,
+) -> List[str]:
     if not db_exists(path):
         return []
     key = _db_key(path)
     now = time.time()
     with _HOST_LOCK:
-        cached = _HOST_CACHE.get(key)
+        cached = cache_dict.get(key)
         if cached and (now - cached[0]) < _HOST_CACHE_TTL:
             return list(cached[1])
     hosts: List[str] = []
     try:
         with _connect(path) as conn:
             rows = conn.execute(
-                "SELECT DISTINCT host FROM host_health WHERE status='bad' AND next_check > ?",
+                f"SELECT DISTINCT host FROM {table} WHERE status='bad' AND next_check > ?",
                 (int(now),),
             ).fetchall()
             hosts = [str(r[0]) for r in rows if r and r[0]]
     except Exception:
         hosts = []
     with _HOST_LOCK:
-        _HOST_CACHE[key] = (now, hosts)
+        cache_dict[key] = (now, hosts)
     return list(hosts)
+
+
+def get_dead_hosts(path: Optional[Path] = None) -> List[str]:
+    """Return hostnames quarantined in host_health (cached briefly)."""
+    return _get_quarantined_hosts("host_health", _HOST_CACHE, path=path)
+
+
+def get_dead_vod_hosts_by_scope(path: Optional[Path] = None) -> Dict[str, List[str]]:
+    """Return quarantined VOD hostnames grouped by scope ('movie', 'series', 'vod')."""
+    empty: Dict[str, List[str]] = {"movie": [], "series": [], "vod": []}
+    if not db_exists(path):
+        return empty
+    key = _db_key(path)
+    now = time.time()
+    with _HOST_LOCK:
+        cached = _VOD_HOST_CACHE.get(key)
+        if cached and (now - cached[0]) < _HOST_CACHE_TTL:
+            return {k: list(v) for k, v in cached[1].items()}
+    by_scope: Dict[str, List[str]] = {"movie": [], "series": [], "vod": []}
+    try:
+        with _connect(path) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT scope, host FROM vod_host_health WHERE status='bad' AND next_check > ?",
+                (int(now),),
+            ).fetchall()
+            for r in rows:
+                if not r or not r[1]:
+                    continue
+                sc = str(r[0] or "vod").lower()
+                bucket = sc if sc in ("movie", "series") else "vod"
+                h = str(r[1])
+                if h not in by_scope[bucket]:
+                    by_scope[bucket].append(h)
+    except Exception:
+        by_scope = {"movie": [], "series": [], "vod": []}
+    with _HOST_LOCK:
+        _VOD_HOST_CACHE[key] = (now, by_scope)
+    return {k: list(v) for k, v in by_scope.items()}
+
+
+def get_dead_vod_hosts(path: Optional[Path] = None, scope: str = "") -> List[str]:
+    """Return hostnames whose VOD endpoints are quarantined, optionally filtered by scope."""
+    by_scope = get_dead_vod_hosts_by_scope(path)
+    sc = (scope or "").strip().lower()
+    if sc in ("movie", "series", "vod"):
+        return sorted(set(by_scope.get(sc, ())) | set(by_scope.get("vod", ())))
+    return sorted({h for hs in by_scope.values() for h in hs})
+
+
+def _normalize_dead_vod_scopes(
+    dead_hosts: Sequence[str],
+    dead_vod_hosts: Union[Sequence[str], Dict[str, Sequence[str]]],
+) -> Tuple[List[str], List[str], List[str]]:
+    """Return non-overlapping (movie_only, series_only, generic_vod_only) dead host lists."""
+    dead_set = {h for h in dead_hosts if h}
+    if isinstance(dead_vod_hosts, dict):
+        gen_only = sorted({h for h in dead_vod_hosts.get("vod", ()) if h and h not in dead_set})
+        skip = dead_set | set(gen_only)
+        movie_only = sorted({h for h in dead_vod_hosts.get("movie", ()) if h and h not in skip})
+        series_only = sorted({h for h in dead_vod_hosts.get("series", ()) if h and h not in skip})
+        return movie_only, series_only, gen_only
+    gen_only = sorted({h for h in dead_vod_hosts if h and h not in dead_set})
+    return [], [], gen_only
+
+
+def _vod_only_bad_sql(
+    dead_hosts: Sequence[str],
+    dead_vod_hosts: Union[Sequence[str], Dict[str, Sequence[str]]],
+) -> Tuple[str, List[Any]]:
+    """Build non-overlapping SQL condition matching active rows hidden solely by VOD quarantine."""
+    movie_only, series_only, gen_only = _normalize_dead_vod_scopes(dead_hosts, dead_vod_hosts)
+    parts: List[str] = []
+    params: List[Any] = []
+    if gen_only:
+        parts.append(f"c.host IN ({','.join('?' for _ in gen_only)})")
+        params.extend(gen_only)
+    if movie_only:
+        parts.append(f"(c.media_type='movie' AND c.host IN ({','.join('?' for _ in movie_only)}))")
+        params.extend(movie_only)
+    if series_only:
+        parts.append(f"(c.media_type='series' AND c.host IN ({','.join('?' for _ in series_only)}))")
+        params.extend(series_only)
+    if not parts:
+        return "", []
+    return f"c.kind='vod' AND ({' OR '.join(parts)})", params
+
+
+def _host_visibility_clauses(
+    dead_hosts: Sequence[str],
+    dead_vod_hosts: Union[Sequence[str], Dict[str, Sequence[str]]],
+) -> Tuple[List[str], List[Any]]:
+    """Build SQL host exclusion clauses covering whole-host and scoped VOD quarantines."""
+    clauses: List[str] = []
+    params: List[Any] = []
+    dead_list = [h for h in dead_hosts if h]
+    if dead_list:
+        clauses.append(f"c.host NOT IN ({','.join('?' for _ in dead_list)})")
+        params.extend(dead_list)
+    movie_only, series_only, gen_only = _normalize_dead_vod_scopes(dead_list, dead_vod_hosts)
+    if gen_only:
+        clauses.append(
+            f"(c.kind <> 'vod' OR c.host NOT IN ({','.join('?' for _ in gen_only)}))"
+        )
+        params.extend(gen_only)
+    if movie_only:
+        clauses.append(
+            f"(c.kind <> 'vod' OR c.media_type <> 'movie' OR c.host NOT IN ({','.join('?' for _ in movie_only)}))"
+        )
+        params.extend(movie_only)
+    if series_only:
+        clauses.append(
+            f"(c.kind <> 'vod' OR c.media_type <> 'series' OR c.host NOT IN ({','.join('?' for _ in series_only)}))"
+        )
+        params.extend(series_only)
+    return clauses, params
 
 
 def get_host_health_summary(path: Optional[Path] = None) -> Dict[str, Any]:
@@ -1131,7 +1319,10 @@ def latest_host_probe_at(path: Optional[Path] = None) -> int:
         return 0
 
 
-def mark_host_health(
+def _mark_quarantine_table(
+    table: str,
+    cache_dict: Dict[str, Tuple[float, List[str]]],
+    streak_dict: Dict[Tuple[str, int], Tuple[float, set]],
     host: str,
     port: int = 80,
     status: str = "bad",
@@ -1139,7 +1330,6 @@ def mark_host_health(
     ttl_sec: int = _DEAD_HOST_TTL_SEC,
     path: Optional[Path] = None,
 ) -> None:
-    """Persist host-level health ('ok' or 'bad') and refresh visibility caches."""
     clean_host = (host or "").strip().lower()
     if not clean_host or not db_exists(path):
         return
@@ -1149,13 +1339,13 @@ def mark_host_health(
     last_ok = now if status == "ok" else 0
     with _connect(path) as conn:
         conn.execute(
-            """
-            INSERT INTO host_health(host, port, status, fail_count, last_ok, last_check, next_check)
+            f"""
+            INSERT INTO {table}(host, port, status, fail_count, last_ok, last_check, next_check)
             VALUES(?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(host, port) DO UPDATE SET
                 status=excluded.status,
                 fail_count=excluded.fail_count,
-                last_ok=CASE WHEN excluded.last_ok > 0 THEN excluded.last_ok ELSE host_health.last_ok END,
+                last_ok=CASE WHEN excluded.last_ok > 0 THEN excluded.last_ok ELSE {table}.last_ok END,
                 last_check=excluded.last_check,
                 next_check=excluded.next_check
             """,
@@ -1164,9 +1354,72 @@ def mark_host_health(
         conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
         conn.commit()
     with _HOST_LOCK:
-        _HOST_CACHE.pop(_db_key(path), None)
+        cache_dict.pop(_db_key(path), None)
         if status == "ok":
-            _HOST_FAIL_STREAK.pop((clean_host, int(port or 80)), None)
+            streak_dict.pop((clean_host, int(port or 80)), None)
+    invalidate_query_cache()
+
+
+def mark_host_health(
+    host: str,
+    port: int = 80,
+    status: str = "bad",
+    fail_count: int = 1,
+    ttl_sec: int = _DEAD_HOST_TTL_SEC,
+    path: Optional[Path] = None,
+) -> None:
+    """Persist host-level health ('ok' or 'bad') and refresh visibility caches."""
+    _mark_quarantine_table(
+        "host_health",
+        _HOST_CACHE,
+        _HOST_FAIL_STREAK,
+        host=host,
+        port=port,
+        status=status,
+        fail_count=fail_count,
+        ttl_sec=ttl_sec,
+        path=path,
+    )
+
+
+def mark_vod_host_health(
+    host: str,
+    port: int = 80,
+    status: str = "bad",
+    fail_count: int = 1,
+    ttl_sec: int = _DEAD_HOST_TTL_SEC,
+    path: Optional[Path] = None,
+    scope: str = "vod",
+) -> None:
+    """Persist scoped VOD host health ('movie', 'series', 'vod') without affecting live TV."""
+    clean_host = (host or "").strip().lower()
+    clean_scope = scope if scope in ("movie", "series") else "vod"
+    if not clean_host or not db_exists(path):
+        return
+    ensure_schema(path)
+    now = int(time.time())
+    nxt = (now + max(60, int(ttl_sec))) if status == "bad" else 0
+    last_ok = now if status == "ok" else 0
+    with _connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO vod_host_health(host, port, scope, status, fail_count, last_ok, last_check, next_check)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(host, port, scope) DO UPDATE SET
+                status=excluded.status,
+                fail_count=excluded.fail_count,
+                last_ok=CASE WHEN excluded.last_ok > 0 THEN excluded.last_ok ELSE vod_host_health.last_ok END,
+                last_check=excluded.last_check,
+                next_check=excluded.next_check
+            """,
+            (clean_host, int(port or 80), clean_scope, status, int(fail_count), last_ok, now, nxt),
+        )
+        conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
+        conn.commit()
+    with _HOST_LOCK:
+        _VOD_HOST_CACHE.pop(_db_key(path), None)
+        if status == "ok":
+            _VOD_HOST_FAIL_STREAK.pop((clean_host, int(port or 80), clean_scope), None)
     invalidate_query_cache()
 
 
@@ -1175,12 +1428,16 @@ def clear_host_health(path: Optional[Path] = None) -> None:
         _HOST_CACHE.clear()
         _HOST_FAIL_STREAK.clear()
         _HOST_SAMPLE_VERIFIED_AT.clear()
+        _VOD_HOST_CACHE.clear()
+        _VOD_HOST_FAIL_STREAK.clear()
+        _VOD_HOST_VERIFIED_AT.clear()
     if not db_exists(path):
         return
     try:
         ensure_schema(path)
         with _connect(path) as conn:
             conn.execute("DELETE FROM host_health")
+            conn.execute("DELETE FROM vod_host_health")
             conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
             conn.commit()
     except Exception:
@@ -1194,13 +1451,26 @@ def _sample_urls_for_host(
     port: int,
     exclude_url: str = "",
     limit: int = 4,
+    kind: str = "",
+    media_type: str = "",
 ) -> List[str]:
     """Pick bounded sample URLs for a host via idx_channels_host (active+0 avoids active-index scans)."""
     urls: List[str] = []
     seen: set = {exclude_url} if exclude_url else set()
+    kind_sql = " AND kind=?" if kind else ""
+    mt_sql = ""
+    q_params: List[Any] = [host, int(port or 80)]
+    if kind:
+        q_params.append(kind)
+    if media_type in ("movie", "series"):
+        mt_sql = " AND media_type=?"
+        q_params.append(media_type)
+    elif media_type == "other":
+        mt_sql = " AND COALESCE(media_type,'') NOT IN ('movie','series')"
+    q_params.append(int(limit) + (1 if exclude_url else 0))
     rows = conn.execute(
-        "SELECT url FROM channels WHERE host=? AND port=? AND active+0=1 LIMIT ?",
-        (host, int(port or 80), int(limit) + (1 if exclude_url else 0)),
+        f"SELECT url FROM channels WHERE host=? AND port=? AND active+0=1{kind_sql}{mt_sql} LIMIT ?",
+        q_params,
     ).fetchall()
     for r in rows:
         u = str(r[0] or "")
@@ -1226,30 +1496,51 @@ def note_host_probe(
         return
     now = time.time()
     key = (host, port)
+    vscope = vod_scope_of_url(url)
+    is_vod = bool(vscope)
+    vkey = (host, port, vscope)
     if ok:
         was_bad = host in get_dead_hosts(path)
+        was_vod_bad = is_vod and (host in get_dead_vod_hosts(path, scope=vscope))
         with _HOST_LOCK:
             _HOST_FAIL_STREAK.pop(key, None)
             _HOST_SAMPLE_VERIFIED_AT[key] = now
+            if is_vod:
+                _VOD_HOST_FAIL_STREAK.pop(vkey, None)
+                _VOD_HOST_VERIFIED_AT[vkey] = now
         if was_bad:
             mark_host_health(host, port=port, status="ok", fail_count=0, path=path)
+        if was_vod_bad:
+            mark_vod_host_health(host, port=port, status="ok", fail_count=0, path=path, scope=vscope)
         return
 
     with _HOST_LOCK:
         last_verified = float(_HOST_SAMPLE_VERIFIED_AT.get(key) or 0.0)
         if (now - last_verified) < 60.0:
             _HOST_FAIL_STREAK.pop(key, None)
-            return
-        ts0, urls = _HOST_FAIL_STREAK.get(key, (now, set()))
-        if (now - ts0) > 600.0:
-            ts0, urls = now, set()
-        urls.add(str(url)[:180])
-        _HOST_FAIL_STREAK[key] = (ts0, urls)
-        count = len(urls)
+            count = 0
+        else:
+            ts0, urls = _HOST_FAIL_STREAK.get(key, (now, set()))
+            if (now - ts0) > 600.0:
+                ts0, urls = now, set()
+            urls.add(str(url)[:180])
+            _HOST_FAIL_STREAK[key] = (ts0, urls)
+            count = len(urls)
+
+        vod_count = 0
+        if is_vod:
+            last_vod_ok = float(_VOD_HOST_VERIFIED_AT.get(vkey) or 0.0)
+            if (now - last_vod_ok) < 60.0:
+                _VOD_HOST_FAIL_STREAK.pop(vkey, None)
+            else:
+                vts0, vurls = _VOD_HOST_FAIL_STREAK.get(vkey, (now, set()))
+                if (now - vts0) > 600.0:
+                    vts0, vurls = now, set()
+                vurls.add(str(url)[:180])
+                _VOD_HOST_FAIL_STREAK[vkey] = (vts0, vurls)
+                vod_count = len(vurls)
+
     if count >= 3:
-        # Before quarantining the entire host, verify other sample items on this host
-        # so a partial catalog with occasional dead items (e.g. one deleted series)
-        # never gets whole-host suppressed.
         sample_urls: List[str] = []
         try:
             with _connect(path) as conn:
@@ -1258,19 +1549,70 @@ def note_host_probe(
                 )
         except Exception:
             sample_urls = []
-        if sample_urls:
-            any_ok = False
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(sample_urls))) as ex:
-                for ok_res, _code in ex.map(lambda su: _probe_single_url(su, timeout=2.5), sample_urls):
-                    if ok_res:
-                        any_ok = True
-                        break
-            if any_ok:
-                with _HOST_LOCK:
-                    _HOST_SAMPLE_VERIFIED_AT[key] = time.time()
-                    _HOST_FAIL_STREAK.pop(key, None)
-                return
-        mark_host_health(host, port=port, status="bad", fail_count=count, path=path)
+        any_ok = False
+        for su in sample_urls:
+            ok_res, _code = _probe_single_url(su, timeout=2.5)
+            if ok_res:
+                any_ok = True
+                break
+        if any_ok:
+            with _HOST_LOCK:
+                _HOST_SAMPLE_VERIFIED_AT[key] = time.time()
+                _HOST_FAIL_STREAK.pop(key, None)
+        else:
+            mark_host_health(host, port=port, status="bad", fail_count=count, path=path)
+
+    if is_vod and vod_count >= 2:
+        vod_samples: List[str] = []
+        sample_mt = vscope if vscope in ("movie", "series") else "other"
+        try:
+            with _connect(path) as conn:
+                vod_samples = _sample_urls_for_host(
+                    conn, host, port, exclude_url=url, limit=3, kind="vod", media_type=sample_mt
+                )
+                if not vod_samples and sample_mt == "other":
+                    vod_samples = _sample_urls_for_host(
+                        conn, host, port, exclude_url=url, limit=3, kind="vod"
+                    )
+        except Exception:
+            vod_samples = []
+        vod_ok = False
+        for vs in vod_samples:
+            ok_v, _code = _probe_vod_candidate(vs, timeout=2.5, path=path)
+            if ok_v:
+                vod_ok = True
+                break
+        if vod_ok:
+            with _HOST_LOCK:
+                _VOD_HOST_VERIFIED_AT[vkey] = time.time()
+                _VOD_HOST_FAIL_STREAK.pop(vkey, None)
+        else:
+            mark_vod_host_health(host, port=port, status="bad", fail_count=vod_count, path=path, scope=vscope)
+
+
+def _probe_vod_candidate(
+    url: str,
+    timeout: float = 4.5,
+    path: Optional[Path] = None,
+) -> Tuple[bool, int]:
+    """Probe a stream URL, verifying episode IDs when a series URL is an Xtream series_id stub."""
+    from core import xtream_series
+
+    if xtream_series.parse_xtream_series_url(url):
+        is_stub = True
+        if db_exists(path):
+            try:
+                with _connect(path) as conn:
+                    row = conn.execute(
+                        "SELECT name FROM channels WHERE url=? LIMIT 1", (url,)
+                    ).fetchone()
+                    if row:
+                        is_stub = xtream_series.is_xtream_series_stub(row[0] or "", url)
+            except Exception:
+                pass
+        if is_stub:
+            return xtream_series.probe_series_url(url, _probe_single_url, timeout=timeout)
+    return _probe_single_url(url, timeout=timeout)
 
 
 def _probe_single_url(url: str, timeout: float = 4.5) -> Tuple[bool, int]:
@@ -1301,7 +1643,7 @@ def _probe_single_url(url: str, timeout: float = 4.5) -> Tuple[bool, int]:
 
 def probe_all_hosts(
     max_workers: int = 24,
-    timeout: float = 3.0,
+    timeout: float = 4.5,
     path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Quickly test sample URLs per distinct host to quarantine dead servers in seconds."""
@@ -1318,7 +1660,28 @@ def probe_all_hosts(
             ORDER BY cnt DESC
             """
         ).fetchall()
+        vod_groups = conn.execute(
+            """
+            SELECT host, port, media_type, MIN(url) AS u1, MAX(url) AS u2
+            FROM channels
+            WHERE active=1 AND host <> '' AND kind='vod'
+            GROUP BY host, port, media_type
+            """
+        ).fetchall()
         samples: Dict[Tuple[str, int], List[str]] = {}
+        vod_samples: Dict[Tuple[str, int], Dict[str, List[str]]] = {}
+        for vg in vod_groups:
+            vh, vp = str(vg[0]), int(vg[1] or 80)
+            vmt = str(vg[2] or "").lower()
+            vsc = vmt if vmt in ("movie", "series") else "vod"
+            sc_map = vod_samples.setdefault((vh, vp), {})
+            bucket = sc_map.setdefault(vsc, [])
+            for vc in (vg[3], vg[4]):
+                vu = str(vc or "")
+                if vu and vu not in bucket:
+                    bucket.append(vu)
+            sc_map[vsc] = bucket[:2]
+
         for r in groups:
             h, p, cnt = str(r[0]), int(r[1] or 80), int(r[2] or 0)
             ulist: List[str] = []
@@ -1334,41 +1697,84 @@ def probe_all_hosts(
                         "SELECT url FROM channels WHERE host=? AND port=? AND active+0=1 LIMIT 1 OFFSET ?",
                         (h, p, off),
                     ).fetchone()
-                    if extra and extra[0] and str(extra[0]) not in ulist:
-                        ulist.append(str(extra[0]))
-            for sample_kind in ("live", "vod"):
-                krow = conn.execute(
-                    "SELECT url FROM channels WHERE host=? AND port=? AND active+0=1 AND kind=? LIMIT 1",
-                    (h, p, sample_kind),
-                ).fetchone()
-                if krow and krow[0] and str(krow[0]) not in ulist:
-                    ulist.append(str(krow[0]))
+                    if extra and extra[0]:
+                        eu = str(extra[0])
+                        if eu not in ulist:
+                            ulist.append(eu)
+            krow = conn.execute(
+                "SELECT url FROM channels WHERE host=? AND port=? AND active+0=1 AND kind='live' LIMIT 1",
+                (h, p),
+            ).fetchone()
+            if krow and krow[0]:
+                ku = str(krow[0])
+                if ku not in ulist:
+                    ulist.append(ku)
             if ulist:
-                samples[(h, p)] = ulist[:5]
+                # Probe live streams first and cap per-host samples to avoid upstream rate limits.
+                ulist.sort(key=lambda u: 0 if "/live/" in u.lower() else 1)
+                samples[(h, p)] = ulist[:4]
 
     if not samples:
         return {"hosts_checked": 0, "hosts_ok": 0, "hosts_bad": 0, "bad_host_list": []}
 
-    tasks: List[Tuple[Tuple[str, int], str]] = [
-        (hp, u) for hp, ulist in samples.items() for u in ulist
-    ]
-    results: Dict[Tuple[str, int], Tuple[int, int]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        fut_map = {ex.submit(_probe_single_url, u, timeout): hp for hp, u in tasks}
-        for fut in concurrent.futures.as_completed(fut_map):
-            hp = fut_map[fut]
-            ok_cnt, fail_cnt = results.get(hp, (0, 0))
+    def _probe_host(
+        hp: Tuple[str, int], ulist: List[str]
+    ) -> Tuple[int, int, Dict[str, Tuple[int, int]]]:
+        ok_cnt = 0
+        fail_cnt = 0
+        checked_cache: Dict[str, bool] = {}
+        for u in ulist:
             try:
-                ok, _ = fut.result()
+                ok, _ = (
+                    _probe_vod_candidate(u, timeout, path=path)
+                    if "/series/" in u.lower()
+                    else _probe_single_url(u, timeout)
+                )
+                checked_cache[u] = ok
                 if ok:
                     ok_cnt += 1
-                else:
-                    fail_cnt += 1
-            except Exception:
+                    break
                 fail_cnt += 1
-            results[hp] = (ok_cnt, fail_cnt)
+            except Exception:
+                checked_cache[u] = False
+                fail_cnt += 1
 
-    total_ok_probes = sum(v[0] for v in results.values())
+        vod_scope_res: Dict[str, Tuple[int, int]] = {}
+        for sc, vurls in (vod_samples.get(hp) or {}).items():
+            vod_ok_cnt = 0
+            vod_fail_cnt = 0
+            for vu in vurls:
+                if vu in checked_cache:
+                    v_ok = checked_cache[vu]
+                else:
+                    try:
+                        v_ok, _ = _probe_vod_candidate(vu, timeout, path=path)
+                        checked_cache[vu] = v_ok
+                    except Exception:
+                        v_ok = False
+                if v_ok:
+                    vod_ok_cnt += 1
+                    break
+                vod_fail_cnt += 1
+            vod_scope_res[sc] = (vod_ok_cnt, vod_fail_cnt)
+        return ok_cnt, fail_cnt, vod_scope_res
+
+    results: Dict[Tuple[str, int], Tuple[int, int, Dict[str, Tuple[int, int]]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(samples)))) as ex:
+        fut_map = {ex.submit(_probe_host, hp, ulist): hp for hp, ulist in samples.items()}
+        for fut in concurrent.futures.as_completed(fut_map):
+            hp = fut_map[fut]
+            try:
+                results[hp] = fut.result()
+            except Exception:
+                fallback_scopes = {
+                    sc: (0, len(vurls)) for sc, vurls in (vod_samples.get(hp) or {}).items()
+                }
+                results[hp] = (0, len(samples.get(hp) or ()), fallback_scopes)
+
+    total_ok_probes = sum(
+        v[0] + sum(sc_res[0] for sc_res in v[2].values()) for v in results.values()
+    )
     if total_ok_probes < 2:
         # Local network looks offline; avoid quarantining valid lists.
         return {"hosts_checked": len(results), "hosts_ok": 0, "hosts_bad": 0, "bad_host_list": [], "aborted": True}
@@ -1378,7 +1784,7 @@ def probe_all_hosts(
     ok_hosts = 0
     bad_host_names: List[str] = []
     with _connect(path) as conn:
-        for (h, p), (ok_cnt, fail_cnt) in results.items():
+        for (h, p), (ok_cnt, fail_cnt, vod_scope_res) in results.items():
             if ok_cnt > 0:
                 ok_hosts += 1
                 conn.execute(
@@ -1403,11 +1809,36 @@ def probe_all_hosts(
                     """,
                     (h, p, fail_cnt, now, nxt_bad),
                 )
+            for sc, (vod_ok_cnt, vod_fail_cnt) in vod_scope_res.items():
+                if vod_ok_cnt > 0:
+                    conn.execute(
+                        """
+                        INSERT INTO vod_host_health(host, port, scope, status, fail_count, last_ok, last_check, next_check)
+                        VALUES(?, ?, ?, 'ok', 0, ?, ?, 0)
+                        ON CONFLICT(host, port, scope) DO UPDATE SET
+                            status='ok', fail_count=0, last_ok=excluded.last_ok,
+                            last_check=excluded.last_check, next_check=0
+                        """,
+                        (h, p, sc, now, now),
+                    )
+                elif vod_fail_cnt > 0:
+                    conn.execute(
+                        """
+                        INSERT INTO vod_host_health(host, port, scope, status, fail_count, last_ok, last_check, next_check)
+                        VALUES(?, ?, ?, 'bad', ?, 0, ?, ?)
+                        ON CONFLICT(host, port, scope) DO UPDATE SET
+                            status='bad', fail_count=excluded.fail_count,
+                            last_check=excluded.last_check, next_check=excluded.next_check
+                        """,
+                        (h, p, sc, vod_fail_cnt, now, nxt_bad),
+                    )
         conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
         conn.commit()
     with _HOST_LOCK:
         _HOST_CACHE.pop(_db_key(path), None)
         _HOST_FAIL_STREAK.clear()
+        _VOD_HOST_CACHE.pop(_db_key(path), None)
+        _VOD_HOST_FAIL_STREAK.clear()
     invalidate_query_cache()
     bad_unique = sorted(set(bad_host_names))
     return {
@@ -1416,6 +1847,113 @@ def probe_all_hosts(
         "hosts_bad": len(bad_unique),
         "bad_host_list": bad_unique,
     }
+
+
+def reprobe_dead_hosts(
+    max_workers: int = 16,
+    timeout: float = 4.5,
+    min_recheck_sec: int = 300,
+    path: Optional[Path] = None,
+) -> Dict[str, int]:
+    """Re-probe quarantined hosts/VOD-scopes periodically so recovered servers return quickly."""
+    if not db_exists(path):
+        return {"checked": 0, "recovered": 0}
+    ensure_schema(path)
+    now = int(time.time())
+    cutoff = now - max(60, int(min_recheck_sec))
+    targets: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    with _connect(path) as conn:
+        for r in conn.execute(
+            "SELECT host, port FROM host_health WHERE status='bad' AND last_check <= ?",
+            (cutoff,),
+        ).fetchall():
+            hp = (str(r[0]), int(r[1] or 80))
+            entry = targets.setdefault(hp, {"live_bad": False, "live_urls": [], "vod_scopes": {}})
+            entry["live_bad"] = True
+            entry["live_urls"] = _sample_urls_for_host(conn, hp[0], hp[1], limit=3)
+
+        for r in conn.execute(
+            "SELECT host, port, scope FROM vod_host_health WHERE status='bad' AND last_check <= ?",
+            (cutoff,),
+        ).fetchall():
+            hp = (str(r[0]), int(r[1] or 80))
+            sc = str(r[2] or "vod")
+            entry = targets.setdefault(hp, {"live_bad": False, "live_urls": [], "vod_scopes": {}})
+            sample_mt = sc if sc in ("movie", "series") else ""
+            entry["vod_scopes"][sc] = _sample_urls_for_host(
+                conn, hp[0], hp[1], limit=2, kind="vod", media_type=sample_mt
+            )
+
+    if not targets:
+        return {"checked": 0, "recovered": 0}
+
+    def _check(hp: Tuple[str, int], meta: Dict[str, Any]) -> Tuple[bool, Dict[str, bool]]:
+        live_ok = False
+        if meta["live_bad"]:
+            for u in meta["live_urls"]:
+                ok, _ = _probe_vod_candidate(u, timeout, path=path)
+                if ok:
+                    live_ok = True
+                    break
+        vod_res: Dict[str, bool] = {}
+        for sc, vurls in (meta.get("vod_scopes") or {}).items():
+            sc_ok = False
+            for u in vurls:
+                ok, _ = _probe_vod_candidate(u, timeout, path=path)
+                if ok:
+                    sc_ok = True
+                    break
+            vod_res[sc] = sc_ok
+        return live_ok, vod_res
+
+    outcomes: Dict[Tuple[str, int], Tuple[bool, Dict[str, bool]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(targets)))) as ex:
+        futs = {ex.submit(_check, hp, meta): hp for hp, meta in targets.items()}
+        for fut in concurrent.futures.as_completed(futs):
+            hp = futs[fut]
+            try:
+                outcomes[hp] = fut.result()
+            except Exception:
+                outcomes[hp] = (False, {sc: False for sc in targets[hp].get("vod_scopes") or {}})
+
+    recovered = 0
+    nxt_bad = now + _DEAD_HOST_TTL_SEC
+    with _connect(path) as conn:
+        for (h, p), (live_ok, vod_res) in outcomes.items():
+            meta = targets[(h, p)]
+            if meta["live_bad"]:
+                if live_ok:
+                    recovered += 1
+                    conn.execute(
+                        "UPDATE host_health SET status='ok', fail_count=0, last_ok=?, last_check=?, next_check=0 WHERE host=? AND port=?",
+                        (now, now, h, p),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE host_health SET last_check=?, next_check=? WHERE host=? AND port=?",
+                        (now, nxt_bad, h, p),
+                    )
+            for sc, sc_ok in vod_res.items():
+                if sc_ok:
+                    recovered += 1
+                    conn.execute(
+                        "UPDATE vod_host_health SET status='ok', fail_count=0, last_ok=?, last_check=?, next_check=0 WHERE host=? AND port=? AND scope=?",
+                        (now, now, h, p, sc),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE vod_host_health SET last_check=?, next_check=? WHERE host=? AND port=? AND scope=?",
+                        (now, nxt_bad, h, p, sc),
+                    )
+        if recovered > 0:
+            conn.execute("DELETE FROM meta WHERE key=?", (_SERIES_META_KEY,))
+        conn.commit()
+    with _HOST_LOCK:
+        _HOST_CACHE.pop(_db_key(path), None)
+        _VOD_HOST_CACHE.pop(_db_key(path), None)
+    if recovered > 0:
+        invalidate_query_cache()
+    return {"checked": len(outcomes), "recovered": recovered}
 
 
 def invalidate_query_cache() -> None:
@@ -1427,6 +1965,7 @@ def invalidate_query_cache() -> None:
     _SERIES_CACHE.clear()
     with _HOST_LOCK:
         _HOST_CACHE.clear()
+        _VOD_HOST_CACHE.clear()
     try:
         with _connect() as conn:
             conn.execute("DELETE FROM meta WHERE key='base_facets_v1'")
@@ -1434,9 +1973,48 @@ def invalidate_query_cache() -> None:
             conn.execute("DELETE FROM meta WHERE key='base_facets_v3'")
             conn.execute("DELETE FROM meta WHERE key='base_facets_v4'")
             conn.execute("DELETE FROM meta WHERE key='series_cache_v1'")
+            conn.execute("DELETE FROM meta WHERE key='series_cache_v2'")
             conn.commit()
     except Exception:
         pass
+
+
+def invalidate_series_category_cache(
+    category: str,
+    path: Optional[Path] = None,
+    delta_count: int = 0,
+) -> None:
+    """Refresh series/query caches for one category without rebuilding base_facets."""
+    cat_str = (category or "").strip()
+    cat_norm = norm_text(cat_str)
+    db_str = str(path or db_path())
+    _SERIES_CACHE.pop((db_str, cat_norm), None)
+    _FILTERED_CATS_CACHE.clear()
+    _STATS_CACHE.clear()
+    if delta_count and cat_str:
+        for cache_dict in (_FACETS_CACHE, _BASE_FACETS_CACHE):
+            for entry in list(cache_dict.values()):
+                if not isinstance(entry, tuple) or len(entry) != 2 or not isinstance(entry[1], dict):
+                    continue
+                cats = entry[1].get("categories")
+                if isinstance(cats, dict):
+                    for ck in list(cats.keys()):
+                        if ck.lower() == cat_str.lower():
+                            cats[ck] = max(0, int(cats[ck] or 0) + int(delta_count))
+                            break
+                mtypes = entry[1].get("media_types")
+                if isinstance(mtypes, dict) and "series" in mtypes:
+                    mtypes["series"] = max(0, int(mtypes["series"] or 0) + int(delta_count))
+    if db_exists(path):
+        try:
+            with _connect(path) as conn:
+                stored = _series_cache_read(conn)
+                if cat_norm in stored:
+                    stored.pop(cat_norm, None)
+                    _series_cache_write(conn, stored)
+                    conn.commit()
+        except Exception:
+            pass
 
 
 def invalidate_health_cache() -> None:
@@ -1654,6 +2232,7 @@ def facets(
         quals = dict(base[1]["qualities"])
         mtypes = dict(base[1].get("media_types") or {})
         dead_hosts = get_dead_hosts(path) if hide_bad else []
+        dead_vod_map = get_dead_vod_hosts_by_scope(path) if hide_bad else {}
         by_lower = {str(k).lower(): str(k) for k in cats}
         if dead_hosts:
             placeholders = ",".join("?" for _ in dead_hosts)
@@ -1674,22 +2253,39 @@ def facets(
                     quals[q] = max(0, quals[q] - n)
                 if mt in mtypes:
                     mtypes[mt] = max(0, mtypes[mt] - n)
+        vod_bad_sql, vod_bad_params = _vod_only_bad_sql(dead_hosts, dead_vod_map)
+        if vod_bad_sql:
+            vdrows = conn.execute(
+                f"SELECT c.group_name, c.quality, c.media_type, COUNT(*) "
+                f"FROM channels c WHERE c.active=1 AND {vod_bad_sql} "
+                f"GROUP BY c.group_name COLLATE NOCASE, c.quality, c.media_type",
+                vod_bad_params,
+            ).fetchall()
+            for r in vdrows:
+                n = int(r[3] or 0)
+                gkey = by_lower.get(str(r[0] or "").lower())
+                q = str(r[1] or "")
+                mt = str(r[2] or "")
+                if gkey and gkey in cats:
+                    cats[gkey] = max(0, cats[gkey] - n)
+                if q in quals:
+                    quals[q] = max(0, quals[q] - n)
+                if mt in mtypes:
+                    mtypes[mt] = max(0, mtypes[mt] - n)
         excluded = set()
         if hide_bad:
             excluded.add("bad")
         if hide_unstable:
             excluded.add("unstable")
         if excluded:
-            host_excl_sql = (
-                f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
-                if dead_hosts else ""
-            )
+            h_clauses, h_params = _host_visibility_clauses(dead_hosts, dead_vod_map)
+            host_excl_sql = (" AND " + " AND ".join(h_clauses)) if h_clauses else ""
             rows = conn.execute(
                 f"SELECT c.group_name, c.quality, c.media_type, h.status, COUNT(*) "
                 f"FROM channel_health h CROSS JOIN channels c "
                 f"WHERE c.id=h.channel_id AND c.active=1{host_excl_sql} "
                 f"GROUP BY c.group_name COLLATE NOCASE, c.quality, c.media_type, h.status",
-                dead_hosts,
+                h_params,
             ).fetchall()
             for r in rows:
                 status = str(r[3] or "unknown")
@@ -1776,6 +2372,8 @@ def filtered_category_counts(
     ensure_schema(path)
     by_lower = {str(k).lower(): str(k) for k in base_cats}
     dead_hosts = get_dead_hosts(path) if hide_bad else []
+    dead_vod_hosts = get_dead_vod_hosts_by_scope(path) if hide_bad else {}
+    host_clauses, host_params = _host_visibility_clauses(dead_hosts, dead_vod_hosts)
 
     # Fast subtraction paths for negative predicates (`codec <> 'hevc'` or
     # `audio <> 'leg'`) avoid scanning all 970k+ active rows when possible.
@@ -1788,11 +2386,8 @@ def filtered_category_counts(
     with _connect(path) as conn:
         if neg_sub_clause:
             counts = dict(base_cats)
-            clauses = ["c.active=1", neg_sub_clause]
-            params: List[Any] = []
-            if dead_hosts:
-                clauses.append(f"c.host NOT IN ({','.join('?' for _ in dead_hosts)})")
-                params.extend(dead_hosts)
+            clauses = ["c.active=1", neg_sub_clause] + list(host_clauses)
+            params: List[Any] = list(host_params)
             if hide_bad:
                 clauses.append("COALESCE(h.status,'unknown') <> 'bad'")
             if hide_unstable:
@@ -1810,11 +2405,8 @@ def filtered_category_counts(
             _FILTERED_CATS_CACHE[fkey] = (time.time(), counts)
             return dict(counts)
 
-        clauses = ["c.active=1"]
-        params = []
-        if dead_hosts:
-            clauses.append(f"c.host NOT IN ({','.join('?' for _ in dead_hosts)})")
-            params.extend(dead_hosts)
+        clauses = ["c.active=1"] + list(host_clauses)
+        params = list(host_params)
         need_health_join = bool(hide_bad or hide_unstable)
         qf, qparams = _quality_clause(q_norm)
         if qf:
@@ -1941,10 +2533,9 @@ def fallbacks_for_channels(
         "WHEN 'ok' THEN 0 WHEN 'unknown' THEN 1 WHEN 'unstable' THEN 2 ELSE 3 END"
     )
     dead_hosts = get_dead_hosts(path)
-    host_filter_sql = (
-        f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
-        if dead_hosts else ""
-    )
+    dead_vod_hosts = get_dead_vod_hosts_by_scope(path)
+    h_clauses, h_params = _host_visibility_clauses(dead_hosts, dead_vod_hosts)
+    host_filter_sql = (" AND " + " AND ".join(h_clauses)) if h_clauses else ""
     ensure_schema(path)
     if keys:
         for start in range(0, len(keys), 400):
@@ -1962,7 +2553,7 @@ def fallbacks_for_channels(
                     ORDER BY c.group_key, {health_rank_sql}, c.priority ASC, c.name COLLATE NOCASE ASC
                     LIMIT ?
                     """,
-                    dead_hosts + chunk + [max(50, len(chunk) * per_group * 4)],
+                    h_params + chunk + [max(50, len(chunk) * per_group * 4)],
                 ).fetchall()
             for r in found:
                 if str(r["id"]) in current_ids or str(r["health"] or "") == "bad":
@@ -2013,7 +2604,7 @@ def fallbacks_for_channels(
                     ORDER BY {health_rank_sql}, c.priority ASC, c.id ASC
                     LIMIT ?
                     """,
-                    dead_hosts + chunk_n + [max(80, len(chunk_n) * per_group * 5)],
+                    h_params + chunk_n + [max(80, len(chunk_n) * per_group * 5)],
                 ).fetchall()
             # Group candidate mirrors by (name_norm, kind), preferring distinct hosts.
             by_nk: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
@@ -2606,12 +3197,13 @@ def list_channels(
     simple_clauses: List[str] = ["c.active=1"]
     simple_params: List[Any] = []
     dead_hosts = get_dead_hosts(path) if hide_bad else []
-    if dead_hosts:
-        hc = f"c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
-        clauses.append(hc)
-        params.extend(dead_hosts)
-        simple_clauses.append(hc)
-        simple_params.extend(dead_hosts)
+    dead_vod_hosts = get_dead_vod_hosts_by_scope(path) if hide_bad else {}
+    host_clauses, host_params = _host_visibility_clauses(dead_hosts, dead_vod_hosts)
+    if host_clauses:
+        clauses.extend(host_clauses)
+        params.extend(host_params)
+        simple_clauses.extend(host_clauses)
+        simple_params.extend(host_params)
     if cat and cat.lower() != "todas":
         clauses.append("c.group_name = ? COLLATE NOCASE")
         params.append(cat)
@@ -2743,7 +3335,7 @@ def list_channels(
 
 _SERIES_CACHE: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]] = {}
 _SERIES_CACHE_TTL = 3600.0
-_SERIES_META_KEY = "series_cache_v1"
+_SERIES_META_KEY = "series_cache_v2"
 
 
 def _series_cache_read(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -2789,6 +3381,7 @@ def list_series(
     quality: str = "",
     audio: str = "",
     codec: str = "",
+    hide_bad: bool = True,
 ) -> Dict[str, Any]:
     """Distinct shows in a category, with episode counts.
 
@@ -2800,8 +3393,12 @@ def list_series(
         return {"shows": [], "total": 0}
     ensure_schema(path)
     has_extra = bool((quality and quality.lower() != "todas") or audio or codec)
+    dead_hosts = get_dead_hosts(path) if hide_bad else []
+    dead_vod_map = get_dead_vod_hosts_by_scope(path) if hide_bad else {}
+    host_clauses, host_params = _host_visibility_clauses(dead_hosts, dead_vod_map)
+    use_cache = not has_extra and not host_clauses
     cache_key = (str(path or db_path()), norm_text(cat))
-    if not has_extra:
+    if use_cache:
         hit = _SERIES_CACHE.get(cache_key)
         if hit and (time.time() - hit[0]) < _SERIES_CACHE_TTL:
             shows = hit[1]
@@ -2810,10 +3407,10 @@ def list_series(
                 "total": len(shows),
             }
     with _connect(path) as conn:
-        stored = _series_cache_read(conn) if not has_extra else {}
+        stored = _series_cache_read(conn) if use_cache else {}
         entry = stored.get(cache_key[1])
         if (
-            not has_extra
+            use_cache
             and isinstance(entry, dict)
             and isinstance(entry.get("shows"), list)
             and (time.time() - float(entry.get("at") or 0)) < _SERIES_CACHE_TTL
@@ -2824,12 +3421,11 @@ def list_series(
                 "shows": shows[:limit] if limit > 0 else shows,
                 "total": len(shows),
             }
-        dead_hosts = get_dead_hosts(path)
         extra_sql = ""
         extra_params: List[Any] = [cat]
-        if dead_hosts:
-            extra_sql += f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
-            extra_params.extend(dead_hosts)
+        if host_clauses:
+            extra_sql += " AND " + " AND ".join(host_clauses)
+            extra_params.extend(host_params)
         if has_extra:
             qf, qparams = _quality_clause(quality)
             if qf and "h." not in qf and "COALESCE" not in qf:
@@ -2839,8 +3435,10 @@ def list_series(
             for mc in mclauses:
                 extra_sql += f" AND {mc}"
             extra_params.extend(mparams)
+        from core import xtream_series
+
         rows = conn.execute(
-            f"SELECT c.name, c.logo FROM channels c "
+            f"SELECT c.name, c.logo, c.url FROM channels c "
             f"WHERE c.active=1 AND c.group_name = ? COLLATE NOCASE{extra_sql}",
             extra_params,
         ).fetchall()
@@ -2849,25 +3447,31 @@ def list_series(
             key = series_show_key(row[0] or "")
             if not key:
                 continue
+            row_is_stub = xtream_series.is_xtream_series_stub(row[0] or "", row[2] or "")
             item = shows_map.get(key)
             if item is None:
-                shows_map[key] = {
+                entry = {
                     "title": key,
                     "count": 1,
                     "logo": _logo_proxy_url(row[1] or ""),
                 }
+                if row_is_stub:
+                    entry["stub"] = True
+                shows_map[key] = entry
             else:
                 item["count"] += 1
+                if not row_is_stub:
+                    item.pop("stub", None)
                 if not item["logo"] and row[1]:
                     item["logo"] = _logo_proxy_url(row[1])
         shows = sorted(
             shows_map.values(),
             key=lambda s: (-int(s.get("count") or 0), norm_text(s.get("title") or "")),
         )
-        if not has_extra:
+        if use_cache:
             stored[cache_key[1]] = {"at": int(time.time()), "shows": shows}
             _series_cache_write(conn, stored)
-    if not has_extra:
+    if use_cache:
         _SERIES_CACHE[cache_key] = (time.time(), shows)
     return {
         "shows": shows[:limit] if limit > 0 else shows,
@@ -2919,23 +3523,37 @@ def get_channels_by_urls(
     return out
 
 
+_MIRROR_PREFIX_RE = re.compile(r"^[+\-]\s+")
+
+
+def _strip_mirror_prefix(nn: str) -> str:
+    return _MIRROR_PREFIX_RE.sub("", nn).strip()
+
+
 def find_mirrors_by_names(
     names: Sequence[str], path: Optional[Path] = None
 ) -> Dict[str, Dict[str, Any]]:
-    """Fast batched lookup of healthy channels/VODs matching exact normalized names."""
+    """Fast batched lookup of healthy channels/VODs matching normalized names (including +/- prefixes)."""
     norms = sorted({norm_text(n) for n in names if norm_text(n)})
     if not norms or not db_exists(path):
         return {}
     ensure_schema(path)
+    req_by_clean: Dict[str, set] = {}
+    query_norms_set: set = set()
+    for nn in norms:
+        clean = _strip_mirror_prefix(nn) or nn
+        req_by_clean.setdefault(clean, set()).update((nn, clean))
+        query_norms_set.update((nn, clean, f"- {clean}", f"+ {clean}"))
+    query_norms = sorted(q for q in query_norms_set if q)
+
     dead_hosts = get_dead_hosts(path)
-    host_excl = (
-        f" AND c.host NOT IN ({','.join('?' for _ in dead_hosts)})"
-        if dead_hosts else ""
-    )
+    dead_vod_hosts = get_dead_vod_hosts_by_scope(path)
+    h_clauses, h_params = _host_visibility_clauses(dead_hosts, dead_vod_hosts)
+    host_excl = (" AND " + " AND ".join(h_clauses)) if h_clauses else ""
     rows_by_norm: Dict[str, sqlite3.Row] = {}
     with _connect(path) as conn:
-        for start in range(0, len(norms), 200):
-            chunk = norms[start : start + 200]
+        for start in range(0, len(query_norms), 200):
+            chunk = query_norms[start : start + 200]
             rows = conn.execute(
                 f"""
                 {_SELECT_CHANNEL.replace('FROM channels c', 'FROM channels c INDEXED BY idx_channels_active_name_norm', 1)}
@@ -2948,7 +3566,7 @@ def find_mirrors_by_names(
                   c.priority ASC,
                   CASE c.kind WHEN 'live' THEN 0 ELSE 1 END
                 """,
-                dead_hosts + chunk,
+                h_params + chunk,
             ).fetchall()
             for r in rows:
                 nn = str(r["name_norm"] or "")
@@ -2957,11 +3575,56 @@ def find_mirrors_by_names(
     if not rows_by_norm:
         return {}
     hydrated = _channels_with_fallbacks(list(rows_by_norm.values()), path=path)
-    out: Dict[str, Dict[str, Any]] = {}
+    health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
     for ch in hydrated:
         nn = norm_text(ch.get("name") or "")
-        if nn and nn not in out:
-            out[nn] = ch
+        clean = _strip_mirror_prefix(nn) or nn
+        if clean:
+            buckets.setdefault(clean, []).append(ch)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for clean_nn, bucket in buckets.items():
+        # Prefer healthy streams, then exact unprefixed titles over "- "/"+ " panel variants, then priority/kind.
+        bucket.sort(
+            key=lambda ch: (
+                health_rank.get(str(ch.get("health") or "unknown").lower(), 1),
+                0 if norm_text(ch.get("name") or "") == clean_nn else 1,
+                int(ch.get("priority") or 0),
+                0 if ch.get("kind") == "live" else 1,
+            )
+        )
+        primary = bucket[0]
+        seen_urls = {str(primary.get("url") or "").strip()}
+        merged_fbs = list(primary.get("fallbacks") or [])
+        for fb in merged_fbs:
+            fb_u = str(fb.get("url") or "").strip()
+            if fb_u:
+                seen_urls.add(fb_u)
+        for extra in bucket[1:]:
+            extra_u = str(extra.get("url") or "").strip()
+            if extra_u and extra_u not in seen_urls:
+                seen_urls.add(extra_u)
+                merged_fbs.append({
+                    "id": extra.get("id") or "",
+                    "url": extra_u,
+                    "quality": extra.get("quality") or "Auto",
+                    "health": extra.get("health") or "unknown",
+                    "priority": int(extra.get("priority") or 0),
+                })
+            for fb in (extra.get("fallbacks") or []):
+                fb_u = str(fb.get("url") or "").strip()
+                if fb_u and fb_u not in seen_urls:
+                    seen_urls.add(fb_u)
+                    merged_fbs.append(fb)
+        if merged_fbs:
+            primary["fallbacks"] = merged_fbs
+        keys = set(req_by_clean.get(clean_nn, ()))
+        keys.add(clean_nn)
+        keys.add(norm_text(primary.get("name") or ""))
+        for k in keys:
+            if k and k not in out:
+                out[k] = primary
     return out
 
 

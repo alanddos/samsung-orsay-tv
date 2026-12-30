@@ -630,6 +630,31 @@ def _catalog_list_channels():
         has_epg=has_epg,
     )
 
+    if query and len(query) >= 2 and offset == 0 and page["channels"]:
+        from core import xtream_series
+
+        max_exp = 3 if category_filter else 1
+        if xtream_series.expand_matching_stubs(page["channels"], query=query, max_expand=max_exp):
+            page = catalog_db.list_channels(
+                category=category_filter,
+                quality=quality_filter,
+                query=query,
+                hide_bad=hide_bad,
+                hide_unstable=hide_unstable,
+                allowed_health=allowed_health,
+                favorite_cids=favorite_cids,
+                limit=limit,
+                offset=offset,
+                fast_order=fast_path,
+                skip_total=fast_path,
+                media_type=media_type,
+                audio=audio_filter,
+                codec=codec_filter,
+                genre=genre_filter,
+                year=year_filter,
+                has_epg=has_epg,
+            )
+
     is_fav_filter = category_filter.lower() == "favoritos"
     for ch in page["channels"]:
         w_entry = watch_map.get(ch.get("id") or "")
@@ -1090,7 +1115,10 @@ def list_series_shows():
         qual = (request.args.get("qual") or "").strip().lower()
         audio = (request.args.get("audio") or "").strip().lower()
         codec = "no_hevc" if request.args.get("no_hevc") == "1" else (request.args.get("codec") or "").strip().lower()
-        result = catalog_db.list_series(category_filter, limit=limit, quality=qual, audio=audio, codec=codec)
+        hide_bad = request.args.get("hide_bad", "1") != "0"
+        result = catalog_db.list_series(
+            category_filter, limit=limit, quality=qual, audio=audio, codec=codec, hide_bad=hide_bad
+        )
         return jsonify(result), 200
     all_channels, _errors = _collect_all_channels()
     hide_bad = request.args.get("hide_bad", "1") != "0"

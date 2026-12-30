@@ -733,8 +733,8 @@ class ChannelHealthRegistry:
                         self.iptv_event = f"{rec.get('name') or 'Canal'} qualificado como lento"
                         changed_visible = True
             elif evt in ("error", "bad", "mark_bad"):
-                rec["errors"] = int(rec.get("errors", 0)) + (3 if evt == "mark_bad" else 1)
-                if evt == "mark_bad" or rec["errors"] >= 2:
+                rec["errors"] = int(rec.get("errors", 0)) + (3 if evt in ("bad", "mark_bad") else 1)
+                if evt in ("bad", "mark_bad") or rec["errors"] >= 2:
                     rec["status"] = "bad"
                     if notify:
                         self.iptv_version += 1
@@ -1093,6 +1093,14 @@ class ChannelHealthRegistry:
                             self.iptv_version += 1
                             self.iptv_event = summary
                             self._event_cond.notify_all()
+            else:
+                rres = catalog_db.reprobe_dead_hosts()
+                out["dead_host_reprobe"] = rres
+                if rres.get("recovered", 0) > 0:
+                    with self._lock:
+                        self.iptv_version += 1
+                        self.iptv_event = ""
+                        self._event_cond.notify_all()
         if (time.time() - self._last_auto_run) >= min_interval and not viewers_active():
             stale: List[Dict[str, str]] = []
             if self._catalog_ready():

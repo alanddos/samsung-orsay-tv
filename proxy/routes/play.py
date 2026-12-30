@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 import re
 import time
@@ -56,7 +57,33 @@ def _parse_bool(raw: Any) -> bool:
     return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool = False) -> Tuple[Optional[str], List[Dict[str, str]], bool, bool, str]:
+def _is_lan_request(req) -> bool:
+    """Return True when the caller connects directly over local LAN HTTP."""
+    if _is_https(req):
+        return False
+    host = _public_host(req)
+    hostname = host.split(":", 1)[0].strip("[]").lower()
+    if not hostname or hostname == "localhost" or hostname.endswith((".local", ".lan")):
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _offload_enabled_for_request(req) -> Tuple[bool, str]:
+    mode = (os.environ.get("MEUTV_IPTV_OFFLOAD") or "").strip().lower()
+    if mode in ("0", "false", "no", "off", "disabled"):
+        return False, "offload_disabled"
+    if mode in ("all", "force"):
+        return True, ""
+    if _is_lan_request(req):
+        return False, "lan_proxy"
+    return True, ""
+
+
+def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool = False, is_tv: bool = False) -> Tuple[Optional[str], List[Dict[str, str]], bool, bool, str]:
     """Choose upstream URL and classify browser-playable direct sources.
 
     Returns (chosen_url, sources, is_vod, proxy_native_vod, swap_reason).
@@ -75,6 +102,13 @@ def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool =
     if not chosen:
         return None, [], False, False, swap_reason or "upstream_unavailable"
     is_vod = bool(stream_mod._is_vod_url(chosen) or stream_mod._is_vod_url(url) or is_vod_hint)
+    needs_transcode = bool(
+        is_vod
+        and (not is_tv)
+        and stream_mod._is_direct_browser_vod_url(chosen)
+        and not stream_mod._is_hls_url(chosen)
+        and stream_mod._vod_needs_browser_transcode(chosen)
+    )
     candidates = stream_mod._candidate_upstream_urls(chosen)
     if chosen not in candidates:
         candidates = [chosen] + list(candidates)
@@ -84,7 +118,7 @@ def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool =
             return "hls"
         low = (u or "").lower()
         if _BROWSER_VOD_RE.search(low):
-            return "native"
+            return "" if needs_transcode else "native"
         if is_vod:
             # MKV/AVI/MPEG-TS movies need the proxy remux path.
             if _UNSUPPORTED_VOD_RE.search(low):
@@ -108,10 +142,21 @@ def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool =
             break
     proxy_native_vod = bool(
         is_vod
+        and (not needs_transcode)
         and stream_mod._is_direct_browser_vod_url(chosen)
         and not stream_mod._is_hls_url(chosen)
     )
     return chosen, sources, is_vod, proxy_native_vod, swap_reason or ""
+
+
+def _normalize_logo(raw: object) -> str:
+    txt = str(raw or "").strip()[:500]
+    if not txt:
+        return ""
+    idx = txt.rfind("/logo?b64=")
+    if idx > 0 and txt[:idx].lower().startswith(("http://", "https://")):
+        return txt[idx:]
+    return txt
 
 
 def _build_proxy_url(
@@ -127,6 +172,7 @@ def _build_proxy_url(
     lease_token: str = "",
 ) -> str:
     b64 = base64.b64encode(str(url or "").encode("utf-8")).decode("ascii")
+    logo = _normalize_logo(logo)
     params = [
         "b64=" + quote(b64, safe=""),
         "fmt=mp4",
@@ -139,6 +185,8 @@ def _build_proxy_url(
         params.append("logo=" + quote(str(logo), safe=""))
     if device_id:
         params.append("device=" + quote(str(device_id), safe=""))
+    if is_vod and not proxy_native_vod:
+        params.append("remux=1")
     if is_vod and not proxy_native_vod and start_sec > 0.5:
         params.append("start=" + str(max(0, int(round(start_sec)))))
     if lease_token:
@@ -216,8 +264,14 @@ def resolve_iptv():
     acct_id, acct_name = _caller_account()
     title = clean_text(payload.get("title") or payload.get("name") or "", 140, "IPTV")
     name = clean_text(payload.get("name") or title, 140, title)
+
+    from core import xtream_series
+
+    resolved_ep = xtream_series.resolve_playable_series_url(url, name=name)
+    if resolved_ep:
+        url = resolved_ep
     group = clean_text(payload.get("group") or "", 80)
-    logo = str(payload.get("logo") or "").strip()[:500]
+    logo = _normalize_logo(payload.get("logo") or "")
     quality = clean_text(payload.get("quality") or "", 16)
     badge = clean_text(payload.get("badge") or "", 32)
     cid = str(payload.get("cid") or "").strip()[:40]
@@ -227,15 +281,17 @@ def resolve_iptv():
     start_sec = _parse_float(payload.get("start_sec"), 0.0, 0.0, 86400.0)
 
     payload_is_vod = _parse_bool(payload.get("is_vod"))
+    is_tv = bool(device_id.startswith("tv-") or client == "tv")
     chosen, sources, is_vod, proxy_native_vod, swap_reason = _classify_sources(
-        url, name, start_sec, is_vod_hint=payload_is_vod
+        url, name, start_sec, is_vod_hint=payload_is_vod, is_tv=is_tv
     )
     if payload_is_vod:
         is_vod = True
     if not is_vod:
         start_sec = 0.0
-    if not chosen or not sources:
-        reason = "upstream_unavailable" if not chosen else "unsupported"
+    offload_ok, offload_reason = _offload_enabled_for_request(request)
+    if (not offload_ok) or (not chosen) or (not sources):
+        reason = offload_reason or ("upstream_unavailable" if not chosen else "unsupported")
         return jsonify({
             "ok": True,
             "offload": False,

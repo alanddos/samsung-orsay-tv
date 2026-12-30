@@ -845,8 +845,32 @@ class IptvOffloadTests(unittest.TestCase):
             "offload: !!this._offloadActive",
             "canDirectOffloadStream: function",
             "_offloadProxyFallback",
+            "findBufferedSeekRange: function",
+            "_loadFmp4MseStream: function",
+            "_teardownMseSession: function",
+            "_extractFmp4Mime: function",
+            "_findMoovEndOffset: function",
+            "_kickMsePump: function",
+            "_shouldFallbackChronicLiveStall: function",
+            "_getVideoBufferedAhead: function",
+            "stepLivePrebuf",
+            "remux=1",
         ):
             self.assertIn(token, app_js)
+        self.assertNotIn("hide_bad=0", app_js)
+
+        ui_js = (app_root / "ui.js").read_text(encoding="utf-8")
+        self.assertNotIn("hide_bad=0", ui_js)
+
+        player_js = (app_root / "player.js").read_text(encoding="utf-8")
+        for token in ("stepLivePrebuf", "maxBufferLength: 35", "fragLoadingMaxRetry: 5"):
+            self.assertIn(token, player_js)
+
+        from routes.play import _normalize_logo
+        self.assertEqual(
+            _normalize_logo("http://192.168.100.73:7833http://192.168.100.73:7833/logo?b64=abc=="),
+            "/logo?b64=abc==",
+        )
 
         # Active proxy upstream tracking used by the line budget.
         saved_relays = dict(stream_mod._active_relays)
@@ -891,6 +915,98 @@ class IptvOffloadTests(unittest.TestCase):
                 stream_mod._active_vod_hosts.update(saved_hosts)
                 stream_mod._active_vod_urls.clear()
                 stream_mod._active_vod_urls.update(saved_urls)
+
+    def test_xtream_live_path_candidates_and_no_live_readrate(self):
+        # Classic /user/pass/id.ts panels offer /live/user/pass/id.m3u8 first.
+        cands_classic = stream_mod._candidate_upstream_urls("http://line.example/usuario/senha/12345.ts")
+        self.assertEqual(
+            cands_classic,
+            [
+                "http://line.example/live/usuario/senha/12345.m3u8",
+                "http://line.example/usuario/senha/12345.ts",
+            ],
+        )
+        # Panels already using /live/user/pass/id.ts stay on continuous TS (slow/403 HLS segments).
+        self.assertEqual(
+            stream_mod._candidate_upstream_urls("http://dorencdn.online:80/live/43663121/43491296/2176537.ts"),
+            ["http://dorencdn.online:80/live/43663121/43491296/2176537.ts"],
+        )
+        relay = stream_mod.StreamRelay.__new__(stream_mod.StreamRelay)
+        relay.start_offset = 0.0
+        live_cmd = relay._build_ffmpeg_cmd("http://dorencdn.online:80/live/43663121/43491296/2176537.ts", stdin_pipe=False)
+        self.assertNotIn("-readrate", live_cmd)
+
+    def test_lan_proxy_default_and_eac3_mp4_forces_transcode_proxy(self):
+        # LAN HTTP skips client offload and routes reliably through local proxy.
+        fam_lan = self._login_client(self.family_res, LAN_BASE)
+        r_lan = fam_lan.post(
+            "/api/iptv/resolve",
+            base_url=LAN_BASE,
+            json={"url": MP4_URL, "title": "Anime AAC", "is_vod": True, "device_id": "web-lan-1"},
+        ).get_json()
+        self.assertFalse(r_lan["offload"])
+        self.assertEqual(r_lan["mode"], "proxy")
+        self.assertEqual(r_lan["reason"], "lan_proxy")
+        self.assertTrue(r_lan["proxy_native_vod"])
+        self.assertNotIn("remux=1", r_lan["proxy_url"])
+
+        # EAC3/AC3 audio inside .mp4 must never offload or raw-passthrough on browsers (silent audio).
+        fam_pub = self._login_client(self.family_res, PUBLIC_BASE)
+        with mock.patch("routes.stream._probe_vod_codecs", return_value=("h264", "eac3")):
+            r_eac3 = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={"url": MP4_URL, "title": "Anime EAC3", "is_vod": True, "start_sec": 95, "device_id": "web-pub-1"},
+            ).get_json()
+            self.assertFalse(r_eac3["offload"])
+            self.assertFalse(r_eac3["proxy_native_vod"])
+            self.assertIn("remux=1", r_eac3["proxy_url"])
+            self.assertIn("start=95", r_eac3["proxy_url"])
+
+            # Samsung TV hardware supports EAC3 natively so passthrough remains allowed for tv-* clients.
+            r_tv = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={"url": MP4_URL, "title": "Anime EAC3 TV", "is_vod": True, "device_id": "tv-orsay-1"},
+            ).get_json()
+            self.assertTrue(r_tv["proxy_native_vod"])
+
+        # Explicit MEUTV_IPTV_OFFLOAD=0 disables offload cleanly even on public WAN.
+        with mock.patch.dict(os.environ, {"MEUTV_IPTV_OFFLOAD": "0"}):
+            r_off = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={"url": TS_URL, "title": "Canal Offload Desligado", "device_id": "web-off-1"},
+            ).get_json()
+            self.assertFalse(r_off["offload"])
+            self.assertEqual(r_off["reason"], "offload_disabled")
+
+    def test_stream_route_transcodes_eac3_mp4_for_web_not_tv(self):
+        from flask import Response as FlaskResponse
+
+        stream_app = Flask(__name__)
+        stream_app.register_blueprint(stream_mod.stream_bp)
+
+        b64 = base64.b64encode(MP4_URL.encode("utf-8")).decode("ascii")
+        client = stream_app.test_client()
+        with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
+             mock.patch("routes.stream._select_upstream_url", return_value=(MP4_URL, "")), \
+             mock.patch("routes.stream._get_cached_dead_vod", return_value=None), \
+             mock.patch("routes.stream._ensure_vod_fmp4_reachable", return_value=None), \
+             mock.patch("routes.stream._probe_vod_codecs", return_value=("h264", "eac3")), \
+             mock.patch("routes.stream._stream_vod_passthrough", return_value=FlaskResponse(b"PASSTHROUGH", status=200)) as pt, \
+             mock.patch("routes.stream._stream_vod_fmp4", return_value=FlaskResponse(b"FMP4_AAC", status=200)) as fm:
+            r_web = client.get(f"/stream.ts?b64={b64}&fmt=mp4&device=web-test-1", base_url=LAN_BASE)
+            self.assertEqual(r_web.get_data(), b"FMP4_AAC")
+            fm.assert_called_once()
+            pt.assert_not_called()
+
+            fm.reset_mock()
+            pt.reset_mock()
+            r_tv = client.get(f"/stream.ts?b64={b64}&fmt=mp4&device=tv-orsay-1", base_url=LAN_BASE)
+            self.assertEqual(r_tv.get_data(), b"PASSTHROUGH")
+            pt.assert_called_once()
+            fm.assert_not_called()
 
 
 if __name__ == "__main__":

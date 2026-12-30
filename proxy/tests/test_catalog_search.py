@@ -420,7 +420,8 @@ class CatalogSearchTests(unittest.TestCase):
 
     def test_probe_all_hosts_checks_live_and_vod_so_live_keeps_host_alive(self):
         lines = ["#EXTM3U"]
-        # Give the host 30 broken VODs and 1 working live channel positioned in the middle
+        # Give mixed.example.org 30 broken VODs and 1 working live channel positioned in the middle,
+        # and give doren.example.org working Live + working Movie + failing Series (403).
         for idx in range(15):
             lines.append(f'#EXTINF:-1 group-title="Filmes",Filme A{idx}')
             lines.append(f"http://mixed.example.org/movie/a{idx}.mp4")
@@ -429,6 +430,12 @@ class CatalogSearchTests(unittest.TestCase):
         for idx in range(15, 30):
             lines.append(f'#EXTINF:-1 group-title="Filmes",Filme B{idx}')
             lines.append(f"http://mixed.example.org/movie/b{idx}.mp4")
+        lines.append('#EXTINF:-1 group-title="Canais Novelas",Novela Viva')
+        lines.append("http://doren.example.org/live/nov1.ts")
+        lines.append('#EXTINF:-1 group-title="Filmes | Ação",Filme Doren')
+        lines.append("http://doren.example.org/movie/ok1.mp4")
+        lines.append('#EXTINF:-1 group-title="Séries | AnimesPLUS",Anime Ep 1')
+        lines.append("http://doren.example.org/series/an1.mp4")
         lines.append('#EXTINF:-1 group-title="CANAIS",Outro Vivo')
         lines.append("http://other.example.org/live/ok.ts")
 
@@ -440,18 +447,108 @@ class CatalogSearchTests(unittest.TestCase):
             path=self.db_path,
         )
         orig_probe = catalog_db._probe_single_url
+        in_flight = {}
+        max_concurrent = {}
+        probed_urls = []
+        import threading
+        probe_lock = threading.Lock()
         try:
             def _fake_probe(url, timeout=4.5):
-                if "/live/" in url:
-                    return True, 200
-                return False, 404
+                from urllib.parse import urlsplit
+                host = urlsplit(url).netloc
+                with probe_lock:
+                    cur = in_flight.get(host, 0) + 1
+                    in_flight[host] = cur
+                    if cur > max_concurrent.get(host, 0):
+                        max_concurrent[host] = cur
+                    probed_urls.append(url)
+                try:
+                    if "/live/" in url:
+                        return True, 200
+                    if "doren.example.org/movie/" in url:
+                        return True, 206
+                    if "doren.example.org/series/" in url:
+                        return False, 403
+                    return False, 404
+                finally:
+                    with probe_lock:
+                        in_flight[host] = max(0, in_flight.get(host, 1) - 1)
 
             catalog_db._probe_single_url = _fake_probe
             res = catalog_db.probe_all_hosts(path=self.db_path)
             self.assertEqual(res["hosts_bad"], 0)
             self.assertEqual(catalog_db.get_dead_hosts(self.db_path), [])
+            # Each host is probed sequentially (max 1 concurrent probe): live keeps host_health OK,
+            # while broken VOD scopes are quarantined in vod_host_health independently (movie vs series).
+            self.assertEqual(max_concurrent.get("mixed.example.org"), 1)
+            self.assertEqual(max_concurrent.get("doren.example.org"), 1)
+            mixed_calls = [u for u in probed_urls if "mixed.example.org" in u]
+            self.assertEqual(mixed_calls[0], "http://mixed.example.org/live/pb.ts")
+            self.assertIn("mixed.example.org", catalog_db.get_dead_vod_hosts(self.db_path))
+            self.assertEqual(catalog_db.list_channels(category="Adultos", path=self.db_path, hide_bad=True)["total"], 1)
+            self.assertEqual(catalog_db.list_channels(category="Filmes", path=self.db_path, hide_bad=True)["total"], 0)
+
+            # doren.example.org has live=OK, movie=OK, series=403 -> keep live & movies, hide broken series!
+            self.assertNotIn("doren.example.org", catalog_db.get_dead_vod_hosts(self.db_path, scope="movie"))
+            self.assertIn("doren.example.org", catalog_db.get_dead_vod_hosts(self.db_path, scope="series"))
+            self.assertEqual(catalog_db.list_channels(category="Canais Novelas", path=self.db_path, hide_bad=True)["total"], 1)
+            self.assertEqual(catalog_db.list_channels(category="Filmes | Ação", path=self.db_path, hide_bad=True)["total"], 1)
+            self.assertEqual(catalog_db.list_channels(category="Séries | AnimesPLUS", path=self.db_path, hide_bad=True)["total"], 0)
+            self.assertEqual(catalog_db.list_series(category="Séries | AnimesPLUS", path=self.db_path, hide_bad=True)["total"], 0)
+            facets_cats = catalog_db.facets(hide_bad=True, path=self.db_path).get("categories") or {}
+            self.assertEqual(facets_cats.get("Séries | AnimesPLUS", 0), 0)
+            self.assertEqual(facets_cats.get("Filmes | Ação", 0), 1)
+
+            # Once VOD recovers, reprobe_dead_hosts restores both movie & series visibility promptly.
+            with catalog_db._connect(self.db_path) as conn:
+                conn.execute("UPDATE vod_host_health SET last_check = 1")
+                conn.commit()
+            catalog_db._probe_single_url = lambda url, timeout=4.5: (True, 200)
+            rec_res = catalog_db.reprobe_dead_hosts(min_recheck_sec=60, path=self.db_path)
+            self.assertGreaterEqual(rec_res["recovered"], 2)
+            self.assertEqual(catalog_db.get_dead_vod_hosts(self.db_path), [])
+            self.assertGreater(catalog_db.list_channels(category="Filmes", path=self.db_path, hide_bad=True)["total"], 0)
+            self.assertGreater(catalog_db.list_channels(category="Séries | AnimesPLUS", path=self.db_path, hide_bad=True)["total"], 0)
         finally:
             catalog_db._probe_single_url = orig_probe
+
+        # Even if a series host enters dead_hosts, hide_bad=False keeps all shows visible
+        # and does not poison series_cache_v1 with empty results.
+        ser_db = self.db_path.parent / "series_quarantine.db"
+        catalog_db.import_text(
+            "\n".join([
+                "#EXTM3U",
+                '#EXTINF:-1 group-title="SÉRIES | ANIME",The Hidden Dungeon Only I Can Enter S01E01',
+                "http://serbad.example.org/series/u/p/101.mp4",
+                '#EXTINF:-1 group-title="SÉRIES | ANIME",The Hidden Dungeon Only I Can Enter S01E02',
+                "http://serbad.example.org/series/u/p/102.mp4",
+                '#EXTINF:-1 group-title="CANAIS",Live OK',
+                "http://serok.example.org/live/u/p/1.ts",
+            ]),
+            label="Ser",
+            source_key="remote:ser",
+            source_url="http://serbad.example.org/list.m3u",
+            path=ser_db,
+        )
+        catalog_db.note_host_probe("http://serbad.example.org/series/u/p/101.mp4", ok=False, path=ser_db)
+        catalog_db.note_host_probe("http://serbad.example.org/series/u/p/102.mp4", ok=False, path=ser_db)
+        with catalog_db._connect(ser_db) as conn:
+            conn.execute(
+                "INSERT INTO host_health(host, port, status, fail_count, last_ok, last_check, next_check) "
+                "VALUES('serbad.example.org', 80, 'bad', 3, 0, ?, ?) "
+                "ON CONFLICT(host, port) DO UPDATE SET status='bad', next_check=excluded.next_check",
+                (1, 9999999999),
+            )
+            conn.commit()
+        catalog_db._HOST_CACHE.clear()
+        catalog_db._SERIES_CACHE.clear()
+
+        hidden_res = catalog_db.list_series("SÉRIES | ANIME", path=ser_db, hide_bad=True)
+        self.assertEqual(hidden_res["shows"], [])
+        shown_res = catalog_db.list_series("SÉRIES | ANIME", path=ser_db, hide_bad=False)
+        self.assertEqual(len(shown_res["shows"]), 1)
+        self.assertEqual(shown_res["shows"][0]["title"], "The Hidden Dungeon Only I Can Enter")
+        self.assertEqual(shown_res["shows"][0]["count"], 2)
 
     def test_categories_inherit_watch_usage_suppress_redundant_dead_and_demote_collections(self):
         import os

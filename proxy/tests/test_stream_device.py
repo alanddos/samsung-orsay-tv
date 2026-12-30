@@ -1219,7 +1219,8 @@ class StreamDeviceTests(unittest.TestCase):
                     with stream_mod._balanced_vod_lock:
                         stream_mod._balanced_vod_cache.clear()
 
-        # Dead host quarantine swaps even if host-a has load 0, and returns None if all mirrors are dead.
+        # Dead host quarantine swaps when an alive mirror exists, and falls back to the
+        # direct upstream URL instead of blind-returning None when no mirror is alive.
         with mock.patch.dict(stream_mod._active_relays, {}, clear=True), \
              mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
              mock.patch("routes.stream.catalog_db.db_exists", return_value=True), \
@@ -1234,6 +1235,72 @@ class StreamDeviceTests(unittest.TestCase):
             rescued, r_reason = stream_mod._select_upstream_url("https://dead-a.example/live/3.ts", name="Canal C")
             self.assertEqual(rescued, "https://alive-c.example/live/3.ts")
             self.assertEqual(r_reason, "dead_host")
+
+        with mock.patch.dict(stream_mod._active_relays, {}, clear=True), \
+             mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
+             mock.patch("routes.stream.catalog_db.db_exists", return_value=True), \
+             mock.patch("routes.stream.catalog_db.get_dead_hosts", return_value=["dead-a.example"]), \
+             mock.patch("routes.stream.catalog_db.find_mirrors_by_names", return_value={}), \
+             mock.patch("routes.stream.catalog_db.get_channels_by_urls", return_value=[]):
+            fallback_u, fb_reason = stream_mod._select_upstream_url("https://dead-a.example/series/1.mp4", name="Serie X")
+            self.assertEqual(fallback_u, "https://dead-a.example/series/1.mp4")
+            self.assertEqual(fb_reason, "")
+
+    def test_iptv_profile_normalizes_duplicated_logo_origin(self):
+        dirty = "http://192.168.100.73:7833http://192.168.100.73:7833/logo?b64=aHR0cDovL3gveS5wbmc="
+        self.assertEqual(iptv_profile._clean_logo(dirty), "/logo?b64=aHR0cDovL3gveS5wbmc=")
+        iptv_profile.record_iptv_watch(
+            "http://example.com/series/1.mp4",
+            delta_sec=10,
+            name="Ep 1",
+            group="Anime",
+            logo=dirty,
+            device_id="tv-logo-fix",
+        )
+        iptv_profile.update_channel_meta(
+            "http://example.com/series/1.mp4",
+            logo="http://192.168.100.73:7833/logo?b64=aHR0cDovL3gveS5wbmc=",
+            device_id="tv-logo-fix",
+        )
+        prof = iptv_profile._load_profile_locked("tv-logo-fix")
+        ch = next(iter(prof["channels"].values()))
+        self.assertEqual(ch["logo"], "/logo?b64=aHR0cDovL3gveS5wbmc=")
+        favs = iptv_profile.get_favorites_summary(device_id="tv-logo-fix")
+        self.assertEqual(len(favs), 1)
+        self.assertEqual(favs[0]["logo"], "/logo?b64=aHR0cDovL3gveS5wbmc=")
+
+    def test_vod_403_marks_channel_bad_quietly_without_spawning_fmp4_or_sse_toast(self):
+        import base64
+        import urllib.error
+        from flask import Flask
+        from core.channel_health import health_registry
+
+        vod_url = "http://cdn.example.net/series/u/p/5460731.mp4"
+        with health_registry._lock:
+            saved_event = health_registry.iptv_event
+        health_registry.iptv_event = ""
+        try:
+            test_app = Flask("vod403test")
+            test_app.register_blueprint(stream_mod.stream_bp)
+            b64 = base64.b64encode(vod_url.encode("utf-8")).decode("ascii")
+            err403 = urllib.error.HTTPError(vod_url, 403, "Forbidden", {}, None)
+            with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
+                 mock.patch("routes.stream.catalog_db.get_dead_hosts", return_value=[]), \
+                 mock.patch("routes.stream.catalog_db.get_dead_vod_hosts", return_value=[]), \
+                 mock.patch("routes.stream.catalog_db.note_host_probe"), \
+                 mock.patch("routes.stream.urllib.request.urlopen", side_effect=err403), \
+                 mock.patch("routes.stream._stream_vod_fmp4") as mock_fmp4:
+                with test_app.test_client() as client:
+                    resp = client.get(f"/stream.ts?b64={b64}&fmt=mp4&preview=0")
+                self.assertEqual(resp.status_code, 403)
+                mock_fmp4.assert_not_called()
+
+            rec = health_registry.get_record(vod_url)
+            self.assertEqual(rec.get("status"), "bad")
+            self.assertNotIn("indisponivel", health_registry.iptv_event)
+        finally:
+            with health_registry._lock:
+                health_registry.iptv_event = saved_event
 
 
 if __name__ == "__main__":

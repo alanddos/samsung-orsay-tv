@@ -1565,8 +1565,29 @@ var UI = {
         return "";
     },
 
+    formatSeriesShowCard: function(s) {
+        s = s || {};
+        var title = s.title || "";
+        var count = parseInt(s.count, 10) || 0;
+        var logo = s.logo || "";
+        return {
+            id: "show:" + title,
+            title: title,
+            count: count,
+            sub: s.stub ? "Ver episódios" : (count + (count === 1 ? " episódio" : " episódios")),
+            isShow: true,
+            showKey: title,
+            source: "iptv",
+            kind: "direct_ts",
+            thumb: logo ? (/^https?:\/\//i.test(logo) ? logo : ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + logo) : (PROXY_URL + logo))) : "",
+            fallbackThumb: ""
+        };
+    },
+
     isSeriesCategory: function(name) {
-        if (this.categoryMediaType(name) === "series") return true;
+        var mt = this.categoryMediaType(name);
+        if (mt === "series") return true;
+        if (mt === "live" || mt === "movie" || mt === "radio") return false;
         return /s[eé]rie|series|novela|dorama|turca|crunch|anime/i.test(name || "");
     },
 
@@ -1949,22 +1970,8 @@ var UI = {
                         var d = JSON.parse(txt) || {};
                         var raw = d.shows || [];
                         for (var i = 0; i < raw.length; i++) {
-                            var s = raw[i] || {};
-                            var title = s.title || "";
-                            if (!title) continue;
-                            var count = parseInt(s.count, 10) || 0;
-                            var logo = s.logo || "";
-                            shows.push({
-                                id: "show:" + title,
-                                title: title,
-                                sub: count + (count === 1 ? " episódio" : " episódios"),
-                                isShow: true,
-                                showKey: title,
-                                source: "iptv",
-                                kind: "direct_ts",
-                                thumb: logo ? (/^https?:\/\//i.test(logo) ? logo : ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + logo) : (PROXY_URL + logo))) : "",
-                                fallbackThumb: ""
-                            });
+                            if (!raw[i] || !raw[i].title) continue;
+                            shows.push(self.formatSeriesShowCard(raw[i]));
                         }
                         row.total = (typeof d.total === "number") ? d.total : shows.length;
                     } catch (e) { shows = []; }
@@ -2330,20 +2337,8 @@ var UI = {
                     var raw = d.shows || [];
                     var shows = [];
                     for (var i = 0; i < raw.length; i++) {
-                        var s = raw[i] || {};
-                        var title = s.title || "";
-                        if (!title) continue;
-                        var count = parseInt(s.count, 10) || 0;
-                        var logo = s.logo || "";
-                        shows.push({
-                            id: "show:" + title,
-                            title: title,
-                            count: count,
-                            isShow: true,
-                            sub: count + (count === 1 ? " episódio" : " episódios"),
-                            thumb: logo ? (/^https?:\/\//i.test(logo) ? logo : ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + logo) : (PROXY_URL + logo))) : "",
-                            fallbackThumb: ""
-                        });
+                        if (!raw[i] || !raw[i].title) continue;
+                        shows.push(self.formatSeriesShowCard(raw[i]));
                     }
                     self.app.catShows = shows;
                 } catch (e) { self.app.catShows = []; }

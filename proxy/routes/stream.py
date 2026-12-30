@@ -215,8 +215,11 @@ def _select_upstream_url(
         return url, ""
 
     dead_hosts = set(catalog_db.get_dead_hosts())
-    req_dead = req_host in dead_hosts
     is_vod = _is_vod_url(url)
+    if is_vod:
+        vscope = catalog_db.vod_scope_of_url(url)
+        dead_hosts |= set(catalog_db.get_dead_vod_hosts(scope=vscope))
+    req_dead = req_host in dead_hosts
 
     if not req_dead:
         if is_head or start_sec > 0:
@@ -239,35 +242,45 @@ def _select_upstream_url(
         loads = _active_host_loads()
         req_load = loads.get(req_host, 0)
 
-    primary_qual, primary_health, raw_cands = _collect_mirror_candidates(url, name)
     health_rank_map = {"ok": 0, "unknown": 1, "unstable": 2}
-    scored: List[Tuple[int, int, int, str]] = []
 
-    for idx, c in enumerate(raw_cands):
-        safe_u = is_safe_remote_url(c["url"], schemes=("http", "https", "rtsp"))
-        if not safe_u:
-            continue
-        ch = _host_of(safe_u)
-        if not ch or ch in dead_hosts:
-            continue
-        h_stat = c.get("health") or "unknown"
-        if h_stat == "bad":
-            continue
-        if not req_dead:
-            if h_stat == "unstable" and primary_health != "unstable":
+    def _score_candidates(cands: List[Dict[str, str]]) -> List[Tuple[int, int, int, str]]:
+        out_scored: List[Tuple[int, int, int, str]] = []
+        for idx, c in enumerate(cands):
+            safe_u = is_safe_remote_url(c["url"], schemes=("http", "https", "rtsp"))
+            if not safe_u:
                 continue
-            c_qual = c.get("quality") or ""
-            if primary_qual and primary_qual != "Auto" and c_qual and c_qual != "Auto" and c_qual != primary_qual:
+            ch = _host_of(safe_u)
+            if not ch or ch in dead_hosts:
                 continue
-        c_load = loads.get(ch, 0)
-        if not req_dead and c_load >= req_load:
-            continue
-        hr = health_rank_map.get(h_stat, 1)
-        scored.append((c_load, hr, idx, safe_u))
+            h_stat = c.get("health") or "unknown"
+            if h_stat == "bad":
+                continue
+            if not req_dead:
+                if h_stat == "unstable" and primary_health != "unstable":
+                    continue
+                c_qual = c.get("quality") or ""
+                if primary_qual and primary_qual != "Auto" and c_qual and c_qual != "Auto" and c_qual != primary_qual:
+                    continue
+            c_load = loads.get(ch, 0)
+            if not req_dead and c_load >= req_load:
+                continue
+            hr = health_rank_map.get(h_stat, 1)
+            out_scored.append((c_load, hr, idx, safe_u))
+        return out_scored
+
+    primary_qual, primary_health, raw_cands = _collect_mirror_candidates(url, name)
+    scored = _score_candidates(raw_cands)
+    if not scored and req_dead and is_vod and name and catalog_db.db_exists():
+        from core import xtream_series
+
+        if xtream_series.expand_show_for_episode_name(name) > 0:
+            primary_qual, primary_health, raw_cands = _collect_mirror_candidates(url, name)
+            scored = _score_candidates(raw_cands)
 
     if not scored:
-        if req_dead:
-            return None, "dead_host"
+        # Attempt the direct upstream URL rather than blind-failing with 404 when
+        # no healthy mirror exists; host_health entries can reflect transient flaps.
         return url, ""
 
     scored.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -287,7 +300,7 @@ _ok_vod_cache: Dict[str, float] = {}
 
 _resolved_vod_lock = threading.Lock()
 _resolved_vod_cache: Dict[str, Tuple[str, float]] = {}
-_RESOLVED_VOD_TTL = 1800.0
+_RESOLVED_VOD_TTL = 120.0
 
 
 def _get_cached_vod_final_url(url: str) -> str:
@@ -405,7 +418,11 @@ def _ensure_vod_fmp4_reachable(url: str) -> Optional[int]:
     if last_code in (404, 410):
         _record_vod_status(url, status_code=last_code, ok=False)
         catalog_db.note_host_probe(url, ok=False, status_code=last_code)
-        health_registry.record_feedback(url=url, event="error")
+        health_registry.record_feedback(url=url, event="bad", notify=False)
+        return last_code
+    if last_code in (401, 403):
+        catalog_db.note_host_probe(url, ok=False, status_code=last_code)
+        health_registry.record_feedback(url=url, event="bad", notify=False)
         return last_code
     if last_code == 502:
         catalog_db.note_host_probe(url, ok=False, status_code=502)
@@ -445,7 +462,7 @@ def _is_direct_browser_vod_url(url: str) -> bool:
     return bool(_BROWSER_VOD_EXT_RE.search(lower))
 
 
-def _probe_vod_codecs(url: str, timeout: float = 5.0) -> Tuple[str, str]:
+def _probe_vod_codecs(url: str, timeout: float = 10.0) -> Tuple[str, str]:
     """Return cached (video_codec, audio_codec) for a VOD URL via ffprobe."""
     now = time.time()
     with _duration_lock:
@@ -458,7 +475,9 @@ def _probe_vod_codecs(url: str, timeout: float = 5.0) -> Tuple[str, str]:
             [
                 "ffprobe", "-v", "error",
                 "-user_agent", _VOD_BROWSER_UA,
-                "-rw_timeout", "5000000",
+                "-rw_timeout", "8000000",
+                "-probesize", "2000000",
+                "-analyzeduration", "2000000",
                 "-show_entries", "format=duration:stream=codec_type,codec_name",
                 "-of", "json",
                 url,
@@ -491,6 +510,16 @@ def _probe_vod_codecs(url: str, timeout: float = 5.0) -> Tuple[str, str]:
                 for key, _ in oldest:
                     _codec_cache.pop(key, None)
     return v_codec, a_codec
+
+
+def _vod_needs_browser_transcode(url: str) -> bool:
+    """Return True when VOD streams require transcoding (e.g. EAC3/AC3 audio or HEVC video) for browsers."""
+    v_codec, a_codec = _probe_vod_codecs(url, timeout=10.0)
+    if v_codec and v_codec not in ('h264', 'vp8', 'vp9', 'av1'):
+        return True
+    if a_codec and a_codec not in ('aac', 'mp3', 'opus'):
+        return True
+    return False
 
 
 def _candidate_upstream_urls(url: str) -> List[str]:
@@ -746,6 +775,7 @@ class StreamRelay:
         self.sid: int = 0
         self.err_lines: deque = deque(maxlen=6)
         self._stop_flag = False
+        self._stop_event = threading.Event()
         self._clean_stop = False
         self._offline_timeout = False
         self._start_wall = time.time()
@@ -786,9 +816,12 @@ class StreamRelay:
                 '-i', 'pipe:0',
             ])
         else:
+            if _is_vod_url(target_url) or self.start_offset > 0:
+                ffmpeg_cmd.extend([
+                    '-readrate', '1.0',
+                    '-readrate_initial_burst', '8',
+                ])
             ffmpeg_cmd.extend([
-                '-readrate', '1.0',
-                '-readrate_initial_burst', '8',
                 '-timeout', '6000000',
                 '-rw_timeout', '6000000',
             ])
@@ -807,8 +840,8 @@ class StreamRelay:
                     '-reconnect_on_http_error', '5xx',
                 ])
             ffmpeg_cmd.extend([
-                '-probesize', '800000',
-                '-analyzeduration', '1200000',
+                '-probesize', '2000000' if _is_vod_url(target_url) else '350000',
+                '-analyzeduration', '2000000' if _is_vod_url(target_url) else '800000',
                 '-user_agent', user_agent,
                 '-i', target_url,
             ])
@@ -995,7 +1028,7 @@ class StreamRelay:
                         highest_seq = None
 
                 if first_poll:
-                    init_keep = 3 if target_dur <= 5.0 else 2
+                    init_keep = 3
                     if len(segments) > init_keep:
                         segments = segments[-init_keep:]
                 first_poll = False
@@ -1035,6 +1068,10 @@ class StreamRelay:
             writer_thread.join(timeout=1.5)
 
     def _sleep_interruptible(self, seconds: float) -> None:
+        ev = getattr(self, "_stop_event", None)
+        if ev is not None:
+            ev.wait(max(0.0, float(seconds or 0.0)))
+            return
         end_t = time.monotonic() + seconds
         while not self._stop_flag and time.monotonic() < end_t:
             time.sleep(min(0.25, max(0.0, end_t - time.monotonic())))
@@ -1176,14 +1213,19 @@ class StreamRelay:
             self._finish()
 
     def _reap_loop(self) -> None:
+        ev = getattr(self, "_stop_event", None)
         while not self.done and not self._stop_flag:
-            time.sleep(0.5)
+            if ev is not None:
+                ev.wait(0.5)
+            else:
+                time.sleep(0.5)
             should_stop = False
             with self.lock:
                 now = time.time()
                 alive_ts = getattr(self, "_upstream_alive_ts", self._start_wall)
                 if self.subscribers <= 0 and self.empty_since is not None:
-                    if (now - self.empty_since) >= 2.5:
+                    empty_grace = 0.4 if not self._saw_real_subscriber else 1.8
+                    if (now - self.empty_since) >= empty_grace:
                         self._clean_stop = True
                         should_stop = True
                 elif self.seq == 0 and (
@@ -1196,6 +1238,8 @@ class StreamRelay:
                     should_stop = True
             if should_stop:
                 self._stop_flag = True
+                if ev is not None:
+                    ev.set()
                 if self.proc:
                     unregister_stream(self.proc)
                     if self._offline_timeout:
@@ -1203,6 +1247,9 @@ class StreamRelay:
                 break
 
     def _finish(self) -> None:
+        ev = getattr(self, "_stop_event", None)
+        if ev is not None:
+            ev.set()
         with self.cond:
             if self.done:
                 return
@@ -1245,7 +1292,7 @@ class StreamRelay:
                 if self.start_offset <= 0:
                     reason = "Canal nao respondeu em 10s (offline)" if self._offline_timeout else "Canal offline ou fora do ar"
                     stream_tracker.mark_offline(cid=stats.get("cid") or "", url=self.url, reason=reason)
-                    health_registry.record_feedback(url=self.url, event="error")
+                    health_registry.record_feedback(url=self.url, event="error", notify=False)
                     catalog_db.note_host_probe(self.url, ok=False)
             elif not self._stop_flag and (stalls >= 2 or ttfb_ms > 4500 or (elapsed >= 6.0 and avg_kbps < 450.0)):
                 catalog_db.note_host_probe(self.url, ok=True)
@@ -1254,6 +1301,7 @@ class StreamRelay:
                     event="stall",
                     kbps=avg_kbps,
                     ttfb_ms=ttfb_ms,
+                    notify=False,
                 )
             elif not self._stop_flag and elapsed >= 10.0 and stalls == 0 and avg_kbps >= 450.0:
                 catalog_db.note_host_probe(self.url, ok=True)
@@ -1342,6 +1390,9 @@ class StreamRelay:
 
     def force_stop(self) -> None:
         self._stop_flag = True
+        ev = getattr(self, "_stop_event", None)
+        if ev is not None:
+            ev.set()
         self._clean_stop = True
         proc = self.proc
         if proc:
@@ -1495,13 +1546,15 @@ def media_duration():
             [
                 "ffprobe", "-v", "error",
                 "-user_agent", _VOD_BROWSER_UA,
-                "-rw_timeout", "6000000",
+                "-rw_timeout", "4500000",
+                "-probesize", "500000",
+                "-analyzeduration", "1000000",
                 "-show_entries", "format=duration",
                 "-of", "default=nw=1:nk=1",
                 url,
             ],
             stderr=subprocess.DEVNULL,
-            timeout=8,
+            timeout=6,
         ).decode("utf-8", errors="ignore").strip()
         value = float((out.splitlines() or ["0"])[0])
         if 0 < value < 24 * 3600:
@@ -1634,9 +1687,9 @@ def _parse_content_range_header(value: str):
     return start, end, total
 
 
-_VOD_STITCH_WORKERS = 4
-_VOD_STITCH_WINDOW = 1024 * 1024
-_VOD_STITCH_PREFETCH = 8 * 1024 * 1024
+_VOD_STITCH_WORKERS = 1
+_VOD_STITCH_WINDOW = 2 * 1024 * 1024
+_VOD_STITCH_PREFETCH = 4 * 1024 * 1024
 _VOD_STITCH_CHUNK = 32768
 
 
@@ -1781,7 +1834,11 @@ def _stream_vod_passthrough(
         if err_code in (404, 410):
             _record_vod_status(url, status_code=err_code, ok=False)
             catalog_db.note_host_probe(url, ok=False, status_code=err_code)
-            health_registry.record_feedback(url=url, event="error")
+            health_registry.record_feedback(url=url, event="bad", notify=False)
+            return Response(b"", status=err_code, headers={"Access-Control-Allow-Origin": "*"})
+        if err_code in (401, 403):
+            catalog_db.note_host_probe(url, ok=False, status_code=err_code)
+            health_registry.record_feedback(url=url, event="bad", notify=False)
             return Response(b"", status=err_code, headers={"Access-Control-Allow-Origin": "*"})
         return None
 
@@ -2133,6 +2190,8 @@ def _stream_vod_passthrough(
         f = win_start
         resp_obj = preopened_resp
         last_progress = time.time()
+        win_read_start = last_progress
+        win_bytes = 0
         no_progress_reads = 0
         try:
             while f <= win_end:
@@ -2155,6 +2214,7 @@ def _stream_vod_passthrough(
                 except Exception:
                     _close_resp(resp_obj)
                     resp_obj = None
+                    _forget_vod_final_url(url)
                     no_progress_reads += 1
                     time.sleep(min(0.5, 0.05 * no_progress_reads))
                     continue
@@ -2162,12 +2222,15 @@ def _stream_vod_passthrough(
                     _close_resp(resp_obj)
                     resp_obj = None
                     no_progress_reads += 1
+                    if no_progress_reads >= 2:
+                        _forget_vod_final_url(url)
                     if (time.time() - last_progress) > 15.0:
                         _mark_fatal(f"no progress at {f}")
                         return
                     time.sleep(min(0.5, 0.05 * no_progress_reads))
                     continue
                 no_progress_reads = 0
+                win_bytes += len(chunk)
                 stop_after = False
                 with cond:
                     if closed_flag[0]:
@@ -2183,6 +2246,9 @@ def _stream_vod_passthrough(
                     _close_resp(resp_obj)
                     return
         finally:
+            dt_win = time.time() - win_read_start
+            if win_bytes >= 65536 and dt_win > 4.0 and (win_bytes / dt_win) < 90000:
+                _forget_vod_final_url(url)
             _close_resp(resp_obj)
 
     def worker_loop():
@@ -2269,15 +2335,7 @@ def _stream_vod_fmp4(
     viewer_meta: Optional[Dict[str, str]] = None,
 ) -> Response:
     """Single-stage direct VOD -> fragmented MP4 remux (for seek/MKV/codec fallback)."""
-    v_codec, a_codec = ("", "")
-    path_low = urllib.parse.urlsplit(url).path.lower()
-    if force_probe or (not path_low.endswith(('.mp4', '.m4v'))):
-        v_codec, a_codec = _probe_vod_codecs(url)
-    else:
-        with _duration_lock:
-            cached = _codec_cache.get(url)
-        if cached:
-            v_codec, a_codec = cached[0], cached[1]
+    v_codec, a_codec = _probe_vod_codecs(url, timeout=10.0)
 
     cmd = _build_direct_vod_fmp4_cmd(url, start_offset=start_sec, v_codec=v_codec, a_codec=a_codec)
     popen_kwargs = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
@@ -2358,7 +2416,7 @@ def _stream_vod_fmp4(
                 print(f"[IPTV Direct fMP4 Error] {url[:80]} -> {' | '.join(err_lines)}")
             catalog_db.note_host_probe(url, ok=False)
             if not preview:
-                health_registry.record_feedback(url=url, event="error")
+                health_registry.record_feedback(url=url, event="error", notify=False)
         flush_fmp4_watch(force_final=True)
 
     def gen_fmp4():
@@ -2419,6 +2477,12 @@ def stream():
     device_id = device_from_request(request)
     viewer_meta = _current_viewer_meta()
 
+    from core import xtream_series
+
+    resolved_ep = xtream_series.resolve_playable_series_url(url, name=name)
+    if resolved_ep:
+        url = resolved_ep
+
     chosen_url, swap_reason = _select_upstream_url(
         url,
         name=name,
@@ -2443,18 +2507,20 @@ def stream():
         cached_dead = _get_cached_dead_vod(url)
         if cached_dead:
             return Response(b'', status=cached_dead, headers={'Access-Control-Allow-Origin': '*'})
+        is_tv_dev = device_id.startswith("tv-")
         if start_sec <= 0 and not remux and _is_direct_browser_vod_url(url):
-            direct_resp = _stream_vod_passthrough(
-                url,
-                device_id=device_id,
-                name=name,
-                group=group,
-                logo=logo,
-                preview=preview,
-                viewer_meta=viewer_meta,
-            )
-            if direct_resp is not None:
-                return direct_resp
+            if is_tv_dev or not _vod_needs_browser_transcode(url):
+                direct_resp = _stream_vod_passthrough(
+                    url,
+                    device_id=device_id,
+                    name=name,
+                    group=group,
+                    logo=logo,
+                    preview=preview,
+                    viewer_meta=viewer_meta,
+                )
+                if direct_resp is not None:
+                    return direct_resp
         if request.method == 'HEAD':
             return Response(b'', status=200, headers={'Accept-Ranges': 'none', 'Access-Control-Allow-Origin': '*'}, mimetype='video/mp4')
         pre_err = _ensure_vod_fmp4_reachable(url)
