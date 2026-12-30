@@ -4601,6 +4601,14 @@ var Main = {
         this.castErrorOpen = false;
         this.isPlaying = true;
         this.isPaused = false;
+        this._vodPrebufPending = false;
+        if (IS_WEB_PREVIEW && this.videoEl && !this.castMode && this.videoEl.paused) {
+            // Preserve Chrome/Opera sticky user-gesture activation across async /resolve and VOD prebuffer.
+            try {
+                var _unlockP = this.videoEl.play();
+                if (_unlockP && typeof _unlockP.catch === "function") _unlockP.catch(function() {});
+            } catch (eup) {}
+        }
         if (this.shouldResolveOffload(meta, streamUrl)) {
             this._startOffloadResolve(badge, title, streamUrl, meta, playOffset);
             return;
@@ -4611,6 +4619,7 @@ var Main = {
     _resetVideoMediaOnly: function() {
         if (!this.videoEl) return;
         this._vodPrebufToken = (this._vodPrebufToken || 0) + 1;
+        this._vodPrebufPending = false;
         this._clearOffloadPrebuf();
         this._clearStallWaitTimer();
         this._teardownMseSession();
@@ -5394,14 +5403,14 @@ var Main = {
                 if (IS_WEB_PREVIEW && !self.castMode && self.isResumableItem(meta)) {
                     self.startVodPrebuffer(pbToken, badge, title, (meta && meta.quality) ? meta.quality : "AUTO");
                 } else {
-                    try { vid.play(); } catch (e2) { logToPC("play_err=" + e2); }
+                    self._playVideoSafe(vid, pbToken);
                 }
             };
             if (useMseFmp4) {
                 this._loadFmp4MseStream(vid, fullUrl, startDirectSrc, function() {
                     if (self.view !== "player" || self.videoEl !== vid) return;
                     if (!self.isPaused) {
-                        try { vid.play(); } catch (e3) { logToPC("play_err=" + e3); }
+                        self._playVideoSafe(vid, pbToken);
                     }
                 });
             } else {
@@ -5412,18 +5421,65 @@ var Main = {
         this.pollStatusNow();
     },
 
+    _playVideoSafe: function(vid, pbToken) {
+        var self = this;
+        if (!vid || this.videoEl !== vid || this.view !== "player" || !this.isPlaying || this.isPaused || this._pauseBufferBusy) return;
+        if (typeof pbToken === "number" && pbToken !== this._vodPrebufToken) return;
+        try {
+            var p = vid.play();
+            if (p && typeof p.then === "function") {
+                p.then(function() {
+                    if (self.videoEl === vid && !self.isPaused && self.view === "player") {
+                        self.hideLoadingPanel();
+                    }
+                }, function(err) {
+                    if (self.videoEl !== vid || self.view !== "player" || self.isPaused) return;
+                    if (typeof pbToken === "number" && pbToken !== self._vodPrebufToken) return;
+                    var ename = (err && (err.name || err.message)) || String(err || "play_err");
+                    logToPC("play_err=" + ename);
+                    if (ename === "NotAllowedError") {
+                        self.isPaused = true;
+                        self.setOsdPlayState(true);
+                        self.showOsd();
+                    }
+                });
+            }
+        } catch (eplay) {
+            logToPC("play_err=" + eplay);
+        }
+    },
+
     startVodPrebuffer: function(token, badge, title, qual) {
         var self = this;
         var startedAt = new Date().getTime();
+        var readySince = 0;
         var targetSec = 4.5;
         var maxWaitMs = 5200;
+        this._vodPrebufPending = true;
         function step() {
-            if (!self.videoEl || self._vodPrebufToken !== token || self.view !== "player" || !self.isPlaying) return;
-            if (self.videoEl.error) return;
+            var vid = self.videoEl;
+            if (!vid || self._vodPrebufToken !== token || self.view !== "player" || !self.isPlaying) {
+                self._vodPrebufPending = false;
+                return;
+            }
+            if (vid.error) {
+                self._vodPrebufPending = false;
+                return;
+            }
+            var nowTs = new Date().getTime();
+            var totalElapsed = nowTs - startedAt;
+            var seekingNow = !!(vid.seeking || (self.pendingNativeSeek && self.pendingNativeSeek > 0));
+            if (seekingNow && totalElapsed < 14000) {
+                var stSeek = document.getElementById("loadState");
+                if (stSeek) stSeek.innerHTML = "POSICIONANDO NO PONTO SALVO...";
+                setTimeout(step, 140);
+                return;
+            }
+            if (!readySince) readySince = nowTs;
             var ahead = 0;
             try {
-                var b = self.videoEl.buffered;
-                var ct = self.videoEl.currentTime || 0;
+                var b = vid.buffered;
+                var ct = vid.currentTime || 0;
                 if (b && b.length > 0) {
                     for (var i = 0; i < b.length; i++) {
                         if (ct >= b.start(i) - 0.5 && ct <= b.end(i)) {
@@ -5434,13 +5490,14 @@ var Main = {
                     if (!ahead) ahead = Math.max(0, b.end(b.length - 1) - ct);
                 }
             } catch (eb) {}
-            var ready = (self.videoEl.readyState || 0);
-            var elapsed = new Date().getTime() - startedAt;
-            if ((ready >= 2 && ahead >= targetSec) || ready >= 4 || elapsed >= maxWaitMs) {
+            var ready = (vid.readyState || 0);
+            var readyElapsed = nowTs - readySince;
+            if ((ready >= 2 && ahead >= targetSec) || ready >= 4 || readyElapsed >= maxWaitMs || totalElapsed >= 14000) {
+                self._vodPrebufPending = false;
                 if (self.isPaused) {
                     if (self.view === "player" && !self._pauseBufferBusy) self.startPausedBufferFill();
                 } else {
-                    try { self.videoEl.play(); } catch (eplay) { logToPC("play_err=" + eplay); }
+                    self._playVideoSafe(vid, token);
                 }
                 return;
             }
@@ -5549,6 +5606,7 @@ var Main = {
 
     stopPlayback: function(notifyServer) {
         this._vodPrebufToken = (this._vodPrebufToken || 0) + 1;
+        this._vodPrebufPending = false;
         if (this._durationTimer) {
             clearTimeout(this._durationTimer);
             this._durationTimer = null;
@@ -5948,6 +6006,13 @@ var Main = {
         }
         if (!this.castMode && (this.streamEnded || this.videoEl.ended)) {
             this.reconnectLiveStream(true);
+            return;
+        }
+        if (!this.isPaused && this.videoEl.paused && !this.videoEl.ended && !this.hasStartedPlaying && !this._vodPrebufPending && !this.castMode) {
+            this.setOsdPlayState(false);
+            this._playVideoSafe(this.videoEl);
+            this.showOsd();
+            this.pushRemoteHeartbeat(true);
             return;
         }
         if (this.isPaused) {
@@ -7289,6 +7354,10 @@ var Main = {
                 self.pendingNativeSeek = null;
             }
             if (!self._pauseBufferBusy) self.updateVodTimeDisplay();
+            if (IS_WEB_PREVIEW && !self.castMode && !self.isPaused && self.isPlaying && self.view === "player" &&
+                !self._pauseBufferBusy && !self._vodPrebufPending && self.videoEl && self.videoEl.paused && !self.videoEl.ended) {
+                self._playVideoSafe(self.videoEl, self._vodPrebufToken);
+            }
         });
         this.videoEl.addEventListener("emptied", function() {
             self._vodBufferSig = null;
@@ -7304,11 +7373,18 @@ var Main = {
             logToPC("video_canplay");
             self._clearOffloadWatchdog();
             self._clearStallWaitTimer();
-            self.hideLoadingPanel();
             if (!self.isLiveChannel()) self.updateVodTimeDisplay();
+            if (IS_WEB_PREVIEW && !self.castMode && !self.isPaused && self.isPlaying && self.view === "player" &&
+                !self._pauseBufferBusy && !self._vodPrebufPending && self.videoEl && self.videoEl.paused &&
+                !self.videoEl.ended && !self.videoEl.seeking) {
+                self._playVideoSafe(self.videoEl, self._vodPrebufToken);
+            } else if (!self._vodPrebufPending) {
+                self.hideLoadingPanel();
+            }
         });
         this.videoEl.addEventListener("playing", function() {
             logToPC("video_playing");
+            self._vodPrebufPending = false;
             self._clearOffloadWatchdog();
             self._clearStallWaitTimer();
             if (self._pauseBufferBusy && !self._pauseBufferRestoring) {
