@@ -28,6 +28,11 @@ from core.process import (
 
 stream_bp = Blueprint('stream', __name__)
 
+
+def _sleep(seconds: float) -> None:
+    """Module-local sleep helper so unit tests don't mutate global time.sleep."""
+    time.sleep(seconds)
+
 _relays_lock = threading.Lock()
 _active_relays: Dict[str, "StreamRelay"] = {}
 
@@ -300,7 +305,7 @@ _ok_vod_cache: Dict[str, float] = {}
 
 _resolved_vod_lock = threading.Lock()
 _resolved_vod_cache: Dict[str, Tuple[str, float]] = {}
-_RESOLVED_VOD_TTL = 120.0
+_RESOLVED_VOD_TTL = 900.0
 
 
 def _get_cached_vod_final_url(url: str) -> str:
@@ -1074,7 +1079,7 @@ class StreamRelay:
             return
         end_t = time.monotonic() + seconds
         while not self._stop_flag and time.monotonic() < end_t:
-            time.sleep(min(0.25, max(0.0, end_t - time.monotonic())))
+            _sleep(min(0.25, max(0.0, end_t - time.monotonic())))
 
     def _start_process(self) -> None:
         rec = health_registry.get_record(self.url)
@@ -1218,7 +1223,7 @@ class StreamRelay:
             if ev is not None:
                 ev.wait(0.5)
             else:
-                time.sleep(0.5)
+                _sleep(0.5)
             should_stop = False
             with self.lock:
                 now = time.time()
@@ -1687,9 +1692,9 @@ def _parse_content_range_header(value: str):
     return start, end, total
 
 
-_VOD_STITCH_WORKERS = 1
-_VOD_STITCH_WINDOW = 2 * 1024 * 1024
-_VOD_STITCH_PREFETCH = 4 * 1024 * 1024
+_VOD_STITCH_WORKERS = 3
+_VOD_STITCH_WINDOW = 4 * 1024 * 1024
+_VOD_STITCH_PREFETCH = 20 * 1024 * 1024
 _VOD_STITCH_CHUNK = 32768
 
 
@@ -1784,7 +1789,7 @@ def _stream_vod_passthrough(
         for cand in _candidate_upstream_urls(url):
             for attempt_idx, delay_s in enumerate(retry_delays):
                 if delay_s > 0:
-                    time.sleep(delay_s)
+                    _sleep(delay_s)
                 try:
                     req = urllib.request.Request(cand, headers=hdrs, method=method)
                     resp = urllib.request.urlopen(req, timeout=14, context=_SSL_CTX)
@@ -2039,7 +2044,10 @@ def _stream_vod_passthrough(
     window_size = _VOD_STITCH_WINDOW
     prefetch_bytes = _VOD_STITCH_PREFETCH
     num_windows = (total_len + window_size - 1) // window_size
-    workers_count = min(_VOD_STITCH_WORKERS, num_windows)
+    resolved_hint = _get_cached_vod_final_url(url)
+    same_host = (not resolved_hint) or (_host_of(resolved_hint) == _host_of(url))
+    max_workers = max(1, min(_VOD_STITCH_WORKERS, 2 if same_host else _VOD_STITCH_WORKERS))
+    workers_count = min(max_workers, num_windows)
     candidates = _candidate_upstream_urls(url)
 
     cond = threading.Condition()
@@ -2127,7 +2135,9 @@ def _stream_vod_passthrough(
                     resp_obj = None
                     if st == 200 and resp_cl == '0':
                         _forget_vod_final_url(url, hint)
-                    elif st in (200, 401, 403, 404, 410) or (st == 200 and f > 0):
+                    elif st in (401, 404, 410) or (st == 200 and f > 0):
+                        _forget_vod_final_url(url, hint)
+                    elif st in (200, 403) and attempt >= 2:
                         _forget_vod_final_url(url, hint)
                 except urllib.error.HTTPError as he:
                     code = int(getattr(he, 'code', 0) or 0)
@@ -2135,11 +2145,20 @@ def _stream_vod_passthrough(
                         he.close()
                     except Exception:
                         pass
-                    _forget_vod_final_url(url, hint)
                     if code == 416:
+                        _forget_vod_final_url(url, hint)
                         stop_trying = True
+                    elif code in (401, 404, 410) or (code == 403 and attempt >= 2) or attempt >= 3:
+                        _forget_vod_final_url(url, hint)
+                    elif code in (429, 503) and attempt <= 2:
+                        sleep_s = min(delay, max(0.0, deadline - time.time()))
+                        if sleep_s > 0:
+                            _sleep(min(0.35, sleep_s))
+                        delay = min(1.5, delay * 1.5)
+                        continue
                 except Exception:
-                    _forget_vod_final_url(url, hint)
+                    if attempt >= 2:
+                        _forget_vod_final_url(url, hint)
             if stop_trying:
                 return None
             try:
@@ -2181,7 +2200,7 @@ def _stream_vod_passthrough(
                 with cond:
                     if closed_flag[0] or fatal_error[0]:
                         return None
-                time.sleep(0.05)
+                _sleep(0.05)
             delay = min(1.5, delay * 1.5)
         return None
 
@@ -2216,7 +2235,7 @@ def _stream_vod_passthrough(
                     resp_obj = None
                     _forget_vod_final_url(url)
                     no_progress_reads += 1
-                    time.sleep(min(0.5, 0.05 * no_progress_reads))
+                    _sleep(min(0.5, 0.05 * no_progress_reads))
                     continue
                 if not chunk:
                     _close_resp(resp_obj)
@@ -2227,7 +2246,7 @@ def _stream_vod_passthrough(
                     if (time.time() - last_progress) > 15.0:
                         _mark_fatal(f"no progress at {f}")
                         return
-                    time.sleep(min(0.5, 0.05 * no_progress_reads))
+                    _sleep(min(0.5, 0.05 * no_progress_reads))
                     continue
                 no_progress_reads = 0
                 win_bytes += len(chunk)

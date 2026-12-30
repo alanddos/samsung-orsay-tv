@@ -495,7 +495,7 @@ class StreamDeviceTests(unittest.TestCase):
         err_429 = urllib.error.HTTPError(vod_url, 429, "Too Many Requests", {}, None)
         client = app.test_client()
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
-             mock.patch("routes.stream.time.sleep") as slp, \
+             mock.patch("routes.stream._sleep") as slp, \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=[err_429, _FakeUpstream()]) as uop:
             resp = client.get(
                 f"/stream.ts?b64={b64}&fmt=mp4",
@@ -583,7 +583,7 @@ class StreamDeviceTests(unittest.TestCase):
              mock.patch("routes.stream._VOD_STITCH_WINDOW", 64), \
              mock.patch("routes.stream._VOD_STITCH_PREFETCH", 256), \
              mock.patch("routes.stream._VOD_STITCH_CHUNK", 32), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=opener):
             resp = client.get(f"/stream.ts?b64={b64}&fmt=mp4")
             body = resp.get_data()
@@ -617,7 +617,7 @@ class StreamDeviceTests(unittest.TestCase):
              mock.patch("routes.stream._VOD_STITCH_WINDOW", 64), \
              mock.patch("routes.stream._VOD_STITCH_PREFETCH", 192), \
              mock.patch("routes.stream._VOD_STITCH_CHUNK", 24), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=opener):
             resp = client.get(
                 f"/stream.ts?b64={b64}&fmt=mp4",
@@ -648,7 +648,7 @@ class StreamDeviceTests(unittest.TestCase):
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
              mock.patch("routes.stream._VOD_STITCH_WINDOW", 64), \
              mock.patch("routes.stream._VOD_STITCH_PREFETCH", 128), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=opener):
             resp = client.get(f"/stream.ts?b64={b64}&fmt=mp4")
             body = resp.get_data()
@@ -673,7 +673,7 @@ class StreamDeviceTests(unittest.TestCase):
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
              mock.patch("routes.stream._VOD_STITCH_WINDOW", 48), \
              mock.patch("routes.stream._VOD_STITCH_PREFETCH", 96), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=opener):
             resp = client.get(
                 f"/stream.ts?b64={b64}&fmt=mp4",
@@ -701,7 +701,7 @@ class StreamDeviceTests(unittest.TestCase):
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
              mock.patch("routes.stream._VOD_STITCH_WINDOW", 64), \
              mock.patch("routes.stream._VOD_STITCH_PREFETCH", 128), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=opener):
             resp = client.get(f"/stream.ts?b64={b64}&fmt=mp4")
             body = resp.get_data()
@@ -792,7 +792,7 @@ class StreamDeviceTests(unittest.TestCase):
 
         client = app.test_client()
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=_open):
             resp = client.get(
                 f"/stream.ts?b64={b64}&fmt=mp4",
@@ -844,7 +844,7 @@ class StreamDeviceTests(unittest.TestCase):
 
         client = app.test_client()
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=_open), \
              mock.patch("routes.stream.stream_tracker.mark_offline") as mark_off, \
              mock.patch("routes.stream.catalog_db.note_host_probe") as note_probe:
@@ -920,7 +920,7 @@ class StreamDeviceTests(unittest.TestCase):
 
         client = app.test_client()
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=_open):
             resp = client.get(
                 f"/stream.ts?b64={b64}&fmt=mp4",
@@ -945,7 +945,7 @@ class StreamDeviceTests(unittest.TestCase):
 
         client = app.test_client()
         with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
-             mock.patch("routes.stream.time.sleep", return_value=None), \
+             mock.patch("routes.stream._sleep", return_value=None), \
              mock.patch("routes.stream.urllib.request.urlopen", side_effect=err_404), \
              mock.patch("routes.stream.stream_tracker.mark_offline") as mark_off:
             resp = client.get(
@@ -1032,12 +1032,15 @@ class StreamDeviceTests(unittest.TestCase):
             return u, master
 
         relay._finish = lambda: None
-        with mock.patch("routes.stream._fetch_text_follow_redirect", side_effect=fake_fetch), \
-             mock.patch.object(relay, "_launch_ffmpeg", side_effect=fake_launch), \
-             mock.patch("routes.stream.unregister_stream"), \
-             mock.patch("routes.stream.kill_process"), \
-             mock.patch("routes.stream.stream_tracker"):
-            relay._read_loop()
+        try:
+            with mock.patch("routes.stream._fetch_text_follow_redirect", side_effect=fake_fetch), \
+                 mock.patch.object(relay, "_launch_ffmpeg", side_effect=fake_launch), \
+                 mock.patch("routes.stream.unregister_stream"), \
+                 mock.patch("routes.stream.kill_process"), \
+                 mock.patch("routes.stream.stream_tracker"):
+                relay._read_loop()
+        finally:
+            relay.force_stop()
 
         self.assertEqual(called_stdin_pipes, [False])
 
@@ -1145,7 +1148,7 @@ class StreamDeviceTests(unittest.TestCase):
         relay._upstream_alive_ts = relay._start_wall
         relay._reported_watch_sec = 0.0
 
-        with mock.patch("routes.stream.time.sleep", return_value=None):
+        with mock.patch("routes.stream._sleep", return_value=None):
             relay._reap_loop()
 
         self.assertTrue(relay._stop_flag)

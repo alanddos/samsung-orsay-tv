@@ -251,6 +251,27 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                     first_ep_url TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(host, series_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS rich_meta (
+                    key TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    plot TEXT NOT NULL DEFAULT '',
+                    genre TEXT NOT NULL DEFAULT '',
+                    release_date TEXT NOT NULL DEFAULT '',
+                    year INTEGER NOT NULL DEFAULT 0,
+                    rating REAL NOT NULL DEFAULT 0,
+                    duration_secs INTEGER NOT NULL DEFAULT 0,
+                    duration TEXT NOT NULL DEFAULT '',
+                    cast_names TEXT NOT NULL DEFAULT '',
+                    director TEXT NOT NULL DEFAULT '',
+                    trailer_id TEXT NOT NULL DEFAULT '',
+                    backdrop TEXT NOT NULL DEFAULT '',
+                    cover TEXT NOT NULL DEFAULT '',
+                    tmdb_id TEXT NOT NULL DEFAULT '',
+                    added_ts INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
             conn.execute(
@@ -351,7 +372,13 @@ def ensure_schema(path: Optional[Path] = None) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_channels_genre ON channels(active, genre)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_genre_nocase ON channels(active, genre COLLATE NOCASE)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_channels_year ON channels(active, year)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_epg ON channels(active, group_name) WHERE tvg_id <> ''"
             )
             conn.commit()
         _SCHEMA_READY.add(target)
@@ -653,6 +680,88 @@ def _backfill_metadata_if_needed(conn: sqlite3.Connection) -> None:
     )
 
 
+_INFER_CATEGORY_RULES: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("HBO", re.compile(r"\bHBO\b", re.I)),
+    ("PREMIERE", re.compile(r"\bPREMIERE\b", re.I)),
+    ("TELECINE", re.compile(r"\bTELECINE\b", re.I)),
+    ("ESPN", re.compile(r"\bESPN\b", re.I)),
+    ("SPORTV", re.compile(r"\bSPORTV\b", re.I)),
+    (
+        "NOTÍCIAS",
+        re.compile(
+            r"\b(?:BAND\s*NEWS|CNN\b|GLOBO\s*NEWS|JOVEM\s*PAN\s*NEWS|RECORD\s*NEWS|BLOOMBERG|CNBC|BBC\s*(?:WORLD|NEWS))\b",
+            re.I,
+        ),
+    ),
+    ("DISCOVERY", re.compile(r"\bDISCOVERY\b", re.I)),
+    (
+        "DOCUMENTÁRIOS",
+        re.compile(r"\b(?:ANIMAL\s*PLANET|HISTORY|ARTE\s*1|NAT\s*GEO|NATIONAL\s*GEOGRAPHIC)\b", re.I),
+    ),
+    (
+        "ESPORTES",
+        re.compile(
+            r"\b(?:BAND\s*SPORTS|COMBATE|DAZN|CAZ[EÉ]\s*TV|CANAL\s*GOAT|GE\s*TV|OFF|WOOHOO|X\s*SPORTS|UFC\s*FIGHT|FOX\s*SPORTS|NOSSO\s*FUTEBOL)\b",
+            re.I,
+        ),
+    ),
+    (
+        "Canais Desenhos 24h",
+        re.compile(r"\b(?:ANIMES?(?:\s*24\w*)?|DRAGON\s*BALL|ADULT\s*SWI[MN]|NARUTO|ONE\s*PIECE|POK[EÉ]MON)\b", re.I),
+    ),
+    (
+        "INFANTIS",
+        re.compile(
+            r"\b(?:CARTOON\s*NETWORK|CARTOONITO|GLOOB(?:INHO)?|NICKELODEON|NICK\s*JR|DISNEY\s*(?:CHANNEL|JR|XD)|TOONCAST|TV\s*RA\s*TIM\s*BUM|ZOOMOO|BOOMERANG)\b",
+            re.I,
+        ),
+    ),
+    (
+        "RELIGIOSOS",
+        re.compile(
+            r"\b(?:CAN[CÇ][AÃ]O\s*NOVA|EVANGELIZAR|NOVO\s*TEMPO|REDE\s*GOSPEL|REDE\s*SUPER|REDE\s*VIDA|RIT\s*TV|TV\s*APARECIDA|TV\s*PAI\s*ETERNO|BOAS\s*NOVAS)\b",
+            re.I,
+        ),
+    ),
+    ("GLOBO REGIONAIS", re.compile(r"\bGLOBO\b", re.I)),
+    ("RECORD", re.compile(r"\bRECORD\b", re.I)),
+    ("BAND", re.compile(r"\bBAND\b", re.I)),
+    ("SBT", re.compile(r"\bSBT\b", re.I)),
+    (
+        "Canais Abertos",
+        re.compile(
+            r"\b(?:REDETV|REDE\s*TV|TV\s*BRASIL|TV\s*C[AÂ]MARA|TV\s*DI[AÁ]RIO|TV\s*GAZETA|TV\s*JUSTI[CÇ]A|TV\s*SENADO|TV\s*TEM|TV\s*CULTURA|FUTURA)\b",
+            re.I,
+        ),
+    ),
+    (
+        "FILMES E SÉRIES",
+        re.compile(
+            r"\b(?:A&E|AMC|AXN|CINEMAX|MEGAPIX|PARAMOUNT|PRIME\s*VIDEO|SONY|SPACE|STUDIO\s*UNIVERSAL|SYFY|TCM|TNT(?!\s*SPORTS)|UNIVERSAL\s*(?:CHANNEL|TV)|USA|WARNER|STAR\s*CHANNEL|FX)\b",
+            re.I,
+        ),
+    ),
+    (
+        "VARIEDADES",
+        re.compile(
+            r"\b(?:BIS|CANAL\s*BRASIL|CANAL\s*DO\s*BOI|FISH\s*TV|FOOD\s*NETWORK|GNT|HGTV|LIFETIME|MODO\s*VIAGEM|MULTISHOW|VIVA)\b|\bE!(?=\s|$)",
+            re.I,
+        ),
+    ),
+    ("Pluto TV", re.compile(r"\bPLUTO\b", re.I)),
+)
+
+
+def infer_category_from_name(name: str, default_group: str = "Outros") -> str:
+    """Infer a friendly channel category from name when #EXTINF lacks group-title."""
+    clean = str(name or "").strip()
+    if clean:
+        for category, pattern in _INFER_CATEGORY_RULES:
+            if pattern.search(clean):
+                return category
+    return default_group or "Outros"
+
+
 def classify_kind(raw_group: str, name: str, url: str) -> str:
     """Classify an entry as live channel, VOD or radio using its group title."""
     group = (raw_group or "").upper()
@@ -661,7 +770,11 @@ def classify_kind(raw_group: str, name: str, url: str) -> str:
     # A direct media file is always on-demand, even when a sloppy group-title
     # says "CANAIS". This keeps VOD out of routine health maintenance.
     low_url = (url or "").lower().split("?", 1)[0]
-    if any(low_url.endswith(ext) for ext in (".mp4", ".mkv", ".avi", ".mov", ".m4v")):
+    if (
+        any(low_url.endswith(ext) for ext in (".mp4", ".mkv", ".avi", ".mov", ".m4v"))
+        or "/movie/" in low_url
+        or "/series/" in low_url
+    ):
         return "vod"
     # Live markers win over "filmes" because groups such as
     # "CANAIS: FILMES E SÉRIES" are live movie channels.
@@ -679,6 +792,7 @@ def iter_m3u_entries(
     """Yield sanitized entries from a binary M3U stream without buffering it."""
     pending_name = ""
     pending_group = source_name
+    pending_has_group = False
     pending_logo = ""
     pending_tvg_id = ""
 
@@ -691,9 +805,9 @@ def iter_m3u_entries(
             continue
         if line.startswith("#EXTINF:"):
             attrs = dict(_ATTR_RE.findall(line))
-            pending_group = clean_text(
-                attrs.get("group-title") or source_name, 60, source_name
-            )
+            explicit_group = clean_text(attrs.get("group-title") or "", 60, "")
+            pending_has_group = bool(explicit_group)
+            pending_group = explicit_group or source_name
             pending_logo = clean_public_url(
                 attrs.get("tvg-logo") or "", 1000, ("http", "https")
             )
@@ -712,11 +826,15 @@ def iter_m3u_entries(
 
         stream_url = clean_public_url(line, 2000, ("http", "https", "rtsp"))
         name = pending_name or "Canal"
+        has_group = pending_has_group
         group = pending_group or source_name
+        if not has_group:
+            group = infer_category_from_name(name, group)
         logo = pending_logo
         tvg_id = pending_tvg_id
         pending_name = ""
         pending_group = source_name
+        pending_has_group = False
         pending_logo = ""
         pending_tvg_id = ""
 
@@ -798,7 +916,7 @@ def _batch_upsert(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> 
                        THEN excluded.audio ELSE channels.audio END,
             codec=CASE WHEN {_TAKE_EXCLUDED}
                        THEN excluded.codec ELSE channels.codec END,
-            year=CASE WHEN {_TAKE_EXCLUDED} AND excluded.year > 0
+            year=CASE WHEN ({_TAKE_EXCLUDED} OR channels.year = 0) AND excluded.year > 0
                       THEN excluded.year ELSE channels.year END,
             genre=CASE WHEN {_TAKE_EXCLUDED} AND excluded.genre <> ''
                        THEN excluded.genre ELSE channels.genre END,
@@ -1961,6 +2079,7 @@ def invalidate_query_cache() -> None:
     _FACETS_CACHE.clear()
     _BASE_FACETS_CACHE.clear()
     _FILTERED_CATS_CACHE.clear()
+    _SCOPED_FACETS_CACHE.clear()
     _STATS_CACHE.clear()
     _SERIES_CACHE.clear()
     with _HOST_LOCK:
@@ -1971,7 +2090,7 @@ def invalidate_query_cache() -> None:
             conn.execute("DELETE FROM meta WHERE key='base_facets_v1'")
             conn.execute("DELETE FROM meta WHERE key='base_facets_v2'")
             conn.execute("DELETE FROM meta WHERE key='base_facets_v3'")
-            conn.execute("DELETE FROM meta WHERE key='base_facets_v4'")
+            conn.execute("DELETE FROM meta WHERE key='base_facets_v5'")
             conn.execute("DELETE FROM meta WHERE key='series_cache_v1'")
             conn.execute("DELETE FROM meta WHERE key='series_cache_v2'")
             conn.commit()
@@ -2117,7 +2236,7 @@ def facets(
             stored = None
             try:
                 row = conn.execute(
-                    "SELECT value FROM meta WHERE key='base_facets_v4'"
+                    "SELECT value FROM meta WHERE key='base_facets_v5'"
                 ).fetchone()
                 if row and row[0]:
                     stored = json.loads(row[0])
@@ -2194,7 +2313,7 @@ def facets(
                     for r in conn.execute(
                         "SELECT c.genre, COUNT(*) AS n FROM channels c "
                         "WHERE c.active=1 AND c.genre<>'' "
-                        "GROUP BY c.genre ORDER BY n DESC LIMIT 50"
+                        "GROUP BY c.genre ORDER BY n DESC LIMIT 250"
                     ).fetchall()
                 }
                 base_years = {
@@ -2202,7 +2321,7 @@ def facets(
                     for r in conn.execute(
                         "SELECT c.year, COUNT(*) AS n FROM channels c "
                         "WHERE c.active=1 AND c.year>=1980 "
-                        "GROUP BY c.year ORDER BY c.year DESC LIMIT 25"
+                        "GROUP BY c.year ORDER BY c.year DESC LIMIT 80"
                     ).fetchall()
                 }
                 base = (
@@ -2220,7 +2339,7 @@ def facets(
                 )
                 try:
                     conn.execute(
-                        "INSERT INTO meta(key,value) VALUES('base_facets_v4',?) "
+                        "INSERT INTO meta(key,value) VALUES('base_facets_v5',?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (json.dumps(base[1]),),
                     )
@@ -2316,6 +2435,235 @@ def facets(
     }
     _FACETS_CACHE[key] = (time.time(), result)
     return result
+
+
+_SCOPED_FACETS_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+_SCOPED_FACETS_TTL = 120.0
+
+
+def scoped_facets(
+    *,
+    hide_bad: bool = True,
+    hide_unstable: bool = False,
+    category: str = "",
+    media_type: str = "",
+    quality: str = "",
+    audio: str = "",
+    codec: str = "",
+    genre: str = "",
+    year: str = "",
+    has_epg: bool = False,
+    only_facet: str = "",
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Return metadata facet counts scoped to currently active cross-filters."""
+    cat_norm = (category or "").strip()
+    if cat_norm.lower() == "todas":
+        cat_norm = ""
+    q_norm = (quality or "").strip().lower()
+    if q_norm == "todas":
+        q_norm = ""
+    mt_norm = (media_type or "").strip().lower()
+    if mt_norm == "all":
+        mt_norm = ""
+    au_norm = (audio or "").strip().lower()
+    if au_norm == "all":
+        au_norm = ""
+    co_norm = (codec or "").strip().lower()
+    gn_norm = (genre or "").strip()
+    yr_norm = (year or "").strip().lower()
+    epg_flag = bool(has_epg)
+    facet_req = (only_facet or "").strip().lower()
+
+    if not any((cat_norm, q_norm, mt_norm, au_norm, co_norm, gn_norm, yr_norm, epg_flag)):
+        base = facets(hide_bad=hide_bad, hide_unstable=hide_unstable, path=path)
+        return {
+            "media_types": dict(base.get("media_types") or {}),
+            "qualities": dict(base.get("qualities") or {}),
+            "audio": dict(base.get("audio") or {}),
+            "codecs": dict(base.get("codecs") or {}),
+            "genres": dict(base.get("genres") or {}),
+            "years": dict(base.get("years") or {}),
+        }
+    if not db_exists(path):
+        return {"media_types": {}, "qualities": {}, "audio": {}, "codecs": {}, "genres": {}, "years": {}}
+
+    ckey = (
+        str(path or db_path()),
+        bool(hide_bad),
+        bool(hide_unstable),
+        cat_norm.lower(),
+        mt_norm,
+        q_norm,
+        au_norm,
+        co_norm,
+        gn_norm.lower(),
+        yr_norm,
+        epg_flag,
+        facet_req,
+    )
+    hit = _SCOPED_FACETS_CACHE.get(ckey)
+    if hit and (time.time() - hit[0]) < _SCOPED_FACETS_TTL:
+        return {k: dict(v) if isinstance(v, dict) else v for k, v in hit[1].items()}
+
+    base = (
+        {}
+        if (cat_norm and facet_req in ("", "genre", "genres", "year", "years", "audio", "qual", "quality", "qualities", "codec", "codecs", "media_type", "media_types"))
+        else facets(hide_bad=hide_bad, hide_unstable=hide_unstable, path=path)
+    )
+    ensure_schema(path)
+    dead_hosts = get_dead_hosts(path) if hide_bad else []
+    dead_vod_hosts = get_dead_vod_hosts_by_scope(path) if hide_bad else {}
+    host_clauses, host_params = _host_visibility_clauses(dead_hosts, dead_vod_hosts)
+
+    if cat_norm and not facet_req and not any((q_norm, mt_norm, au_norm, co_norm, gn_norm, yr_norm, epg_flag)):
+        sp_clauses = ["c.active=1", "c.group_name = ? COLLATE NOCASE"] + list(host_clauses)
+        sp_params: List[Any] = [cat_norm] + list(host_params)
+        sp_need_h = bool(hide_bad or hide_unstable)
+        if hide_bad:
+            sp_clauses.append("COALESCE(h.status,'unknown') <> 'bad'")
+        if hide_unstable:
+            sp_clauses.append("COALESCE(h.status,'unknown') <> 'unstable'")
+        sp_join = " LEFT JOIN channel_health h ON h.channel_id=c.id" if sp_need_h else ""
+        media_types_out: Dict[str, int] = {}
+        qualities_out: Dict[str, int] = {}
+        audio_out: Dict[str, int] = {}
+        codecs_out: Dict[str, int] = {}
+        genres_out: Dict[str, int] = {}
+        years_out: Dict[str, int] = {}
+        with _connect(path) as conn:
+            sp_rows = conn.execute(
+                f"SELECT c.media_type, c.quality, c.audio, c.codec, c.genre, c.year, COUNT(*) AS n "
+                f"FROM channels c{sp_join} WHERE {' AND '.join(sp_clauses)} "
+                f"GROUP BY c.media_type, c.quality, c.audio, c.codec, c.genre, c.year",
+                sp_params,
+            ).fetchall()
+        for r in sp_rows:
+            cnt = int(r[6] or 0)
+            if cnt <= 0:
+                continue
+            mt_v, q_v, au_v, co_v, gn_v, yr_v = r[0], r[1], r[2], r[3], r[4], r[5]
+            if mt_v:
+                media_types_out[str(mt_v)] = media_types_out.get(str(mt_v), 0) + cnt
+            if q_v:
+                qualities_out[str(q_v)] = qualities_out.get(str(q_v), 0) + cnt
+            if au_v:
+                audio_out[str(au_v)] = audio_out.get(str(au_v), 0) + cnt
+            if co_v:
+                codecs_out[str(co_v)] = codecs_out.get(str(co_v), 0) + cnt
+            if gn_v:
+                genres_out[str(gn_v)] = genres_out.get(str(gn_v), 0) + cnt
+            if yr_v and int(yr_v) >= 1980:
+                yk = str(int(yr_v))
+                years_out[yk] = years_out.get(yk, 0) + cnt
+        years_sorted = dict(sorted(years_out.items(), key=lambda kv: -int(kv[0]))[:80])
+        genres_sorted = dict(sorted(genres_out.items(), key=lambda kv: -kv[1])[:250])
+        out = {
+            "media_types": media_types_out,
+            "qualities": qualities_out,
+            "audio": audio_out,
+            "codecs": codecs_out,
+            "genres": genres_sorted,
+            "years": years_sorted,
+        }
+        if len(_SCOPED_FACETS_CACHE) > 256:
+            _SCOPED_FACETS_CACHE.clear()
+        _SCOPED_FACETS_CACHE[ckey] = (time.time(), out)
+        return {k: dict(v) for k, v in out.items()}
+
+    def _run_grouped(
+        select_col: str,
+        extra_nonempty: str,
+        *,
+        skip_quality: bool = False,
+        skip_audio: bool = False,
+        skip_codec: bool = False,
+        skip_genre: bool = False,
+        skip_year: bool = False,
+        order_desc_key: bool = False,
+        lim: int = 40,
+    ) -> Dict[str, int]:
+        clauses = ["c.active=1", extra_nonempty] + list(host_clauses)
+        params: List[Any] = list(host_params)
+        if cat_norm:
+            clauses.append("c.group_name = ? COLLATE NOCASE")
+            params.append(cat_norm)
+        need_h = False
+        qf, qp = ("", []) if skip_quality else _quality_clause(q_norm)
+        if qf:
+            clauses.append(qf)
+            params.extend(qp)
+            if "h." in qf or "COALESCE" in qf:
+                need_h = True
+        if hide_bad:
+            clauses.append("COALESCE(h.status,'unknown') <> 'bad'")
+            need_h = True
+        if hide_unstable:
+            clauses.append("COALESCE(h.status,'unknown') <> 'unstable'")
+            need_h = True
+        mc, mp = _build_meta_clauses(
+            media_type=mt_norm,
+            audio="" if skip_audio else au_norm,
+            codec="" if skip_codec else co_norm,
+            genre="" if skip_genre else gn_norm,
+            year="" if skip_year else yr_norm,
+            has_epg=epg_flag,
+        )
+        clauses.extend(mc)
+        params.extend(mp)
+        join_sql = " LEFT JOIN channel_health h ON h.channel_id=c.id" if need_h else ""
+        ord_sql = f"{select_col} DESC" if order_desc_key else "n DESC"
+        with _connect(path) as conn:
+            rows = conn.execute(
+                f"SELECT {select_col}, COUNT(*) AS n FROM channels c{join_sql} "
+                f"WHERE {' AND '.join(clauses)} GROUP BY {select_col} "
+                f"ORDER BY {ord_sql} LIMIT ?",
+                params + [lim],
+            ).fetchall()
+        return {str(r[0]): int(r[1]) for r in rows if r[0] not in (None, "")}
+
+    has_other_filters = any((cat_norm, q_norm, mt_norm, au_norm, co_norm, epg_flag))
+    media_types_out = (
+        _run_grouped("c.media_type", "c.media_type<>''", lim=10)
+        if cat_norm and facet_req in ("", "media_type", "media_types")
+        else dict(base.get("media_types") or {})
+    )
+    qualities_out = (
+        _run_grouped("c.quality", "c.quality<>''", skip_quality=True, lim=15)
+        if cat_norm and facet_req in ("", "qual", "quality", "qualities")
+        else dict(base.get("qualities") or {})
+    )
+    audio_out = (
+        _run_grouped("c.audio", "c.audio<>''", skip_audio=True, lim=10)
+        if cat_norm and facet_req in ("", "audio")
+        else dict(base.get("audio") or {})
+    )
+    codecs_out = (
+        _run_grouped("c.codec", "c.codec<>''", skip_codec=True, lim=10)
+        if cat_norm and facet_req in ("", "codec", "codecs")
+        else dict(base.get("codecs") or {})
+    )
+    genres_out = dict(base.get("genres") or {})
+    years_out = dict(base.get("years") or {})
+    if facet_req in ("", "genre", "genres"):
+        if has_other_filters or yr_norm:
+            genres_out = _run_grouped("c.genre", "c.genre<>''", skip_genre=True, lim=250)
+    if facet_req in ("", "year", "years"):
+        if has_other_filters or gn_norm:
+            years_out = _run_grouped("c.year", "c.year>=1980", skip_year=True, order_desc_key=True, lim=80)
+
+    out = {
+        "media_types": media_types_out,
+        "qualities": qualities_out,
+        "audio": audio_out,
+        "codecs": codecs_out,
+        "genres": genres_out,
+        "years": years_out,
+    }
+    if len(_SCOPED_FACETS_CACHE) > 256:
+        _SCOPED_FACETS_CACHE.clear()
+    _SCOPED_FACETS_CACHE[ckey] = (time.time(), out)
+    return {k: dict(v) for k, v in out.items()}
 
 
 def filtered_category_counts(
@@ -2647,7 +2995,7 @@ def _channels_with_fallbacks(rows: Sequence[sqlite3.Row], path: Optional[Path] =
     fallbacks = fallbacks_for_channels(rows, path=path)
     for ch in channels:
         ch["fallbacks"] = fallbacks.get(ch["groupKey"]) or []
-    return channels
+    return attach_rich_meta_to_channels(channels, path=path)
 
 
 _SEARCH_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -3381,6 +3729,8 @@ def list_series(
     quality: str = "",
     audio: str = "",
     codec: str = "",
+    genre: str = "",
+    year: str = "",
     hide_bad: bool = True,
 ) -> Dict[str, Any]:
     """Distinct shows in a category, with episode counts.
@@ -3392,7 +3742,13 @@ def list_series(
     if not cat or not db_exists(path):
         return {"shows": [], "total": 0}
     ensure_schema(path)
-    has_extra = bool((quality and quality.lower() != "todas") or audio or codec)
+    has_extra = bool(
+        (quality and quality.lower() != "todas")
+        or audio
+        or codec
+        or (genre or "").strip()
+        or (year or "").strip()
+    )
     dead_hosts = get_dead_hosts(path) if hide_bad else []
     dead_vod_map = get_dead_vod_hosts_by_scope(path) if hide_bad else {}
     host_clauses, host_params = _host_visibility_clauses(dead_hosts, dead_vod_map)
@@ -3401,7 +3757,7 @@ def list_series(
     if use_cache:
         hit = _SERIES_CACHE.get(cache_key)
         if hit and (time.time() - hit[0]) < _SERIES_CACHE_TTL:
-            shows = hit[1]
+            shows = enrich_shows_with_rich_meta(hit[1], path=path)
             return {
                 "shows": shows[:limit] if limit > 0 else shows,
                 "total": len(shows),
@@ -3417,9 +3773,10 @@ def list_series(
         ):
             shows = entry["shows"]
             _SERIES_CACHE[cache_key] = (time.time(), shows)
+            enriched = enrich_shows_with_rich_meta(shows, path=path)
             return {
-                "shows": shows[:limit] if limit > 0 else shows,
-                "total": len(shows),
+                "shows": enriched[:limit] if limit > 0 else enriched,
+                "total": len(enriched),
             }
         extra_sql = ""
         extra_params: List[Any] = [cat]
@@ -3431,7 +3788,9 @@ def list_series(
             if qf and "h." not in qf and "COALESCE" not in qf:
                 extra_sql += f" AND {qf}"
                 extra_params.extend(qparams)
-            mclauses, mparams = _build_meta_clauses(audio=audio, codec=codec)
+            mclauses, mparams = _build_meta_clauses(
+                audio=audio, codec=codec, genre=genre, year=year
+            )
             for mc in mclauses:
                 extra_sql += f" AND {mc}"
             extra_params.extend(mparams)
@@ -3473,10 +3832,311 @@ def list_series(
             _series_cache_write(conn, stored)
     if use_cache:
         _SERIES_CACHE[cache_key] = (time.time(), shows)
+    enriched_shows = enrich_shows_with_rich_meta(shows, path=path)
     return {
-        "shows": shows[:limit] if limit > 0 else shows,
-        "total": len(shows),
+        "shows": enriched_shows[:limit] if limit > 0 else enriched_shows,
+        "total": len(enriched_shows),
     }
+
+
+def format_duration_short(duration_secs: Any = 0, duration_str: str = "") -> str:
+    """Format duration cleanly for UI badges (e.g. '24m', '1h42m')."""
+    secs = 0
+    try:
+        secs = int(duration_secs or 0)
+    except (TypeError, ValueError):
+        secs = 0
+    if secs <= 0 and duration_str:
+        parts = [p.strip() for p in str(duration_str).split(":")]
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            secs = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        elif len(parts) == 2 and all(p.isdigit() for p in parts):
+            secs = int(parts[0]) * 60 + int(parts[1])
+    if secs <= 0:
+        return ""
+    mins = max(1, (secs + 30) // 60)
+    if mins >= 60:
+        h = mins // 60
+        m = mins % 60
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    return f"{mins}m"
+
+
+def rich_meta_show_key(title: str) -> str:
+    sk = series_show_key(title or "") or str(title or "")
+    clean = _strip_mirror_prefix(norm_text(sk))
+    return f"show:{clean}" if clean else ""
+
+
+def rich_meta_item_key(item_id: str, kind: str = "") -> str:
+    cid = str(item_id or "").strip()
+    if not cid:
+        return ""
+    k = (kind or "").strip().lower()
+    if k in ("episode", "series", "ep"):
+        return f"ep:{cid}"
+    return f"vod:{cid}"
+
+
+def upsert_rich_meta_batch(
+    entries: Sequence[Dict[str, Any]], path: Optional[Path] = None
+) -> int:
+    """Persist structured TMDB/Xtream metadata entries into ``rich_meta``."""
+    if not entries or not db_exists(path):
+        return 0
+    ensure_schema(path)
+    now = int(time.time())
+    rows: List[Tuple[Any, ...]] = []
+    for e in entries:
+        k = str(e.get("key") or "").strip()
+        if not k:
+            continue
+        rows.append((
+            k,
+            str(e.get("kind") or "")[:24],
+            clean_text(e.get("title") or "", 160, ""),
+            clean_text(e.get("plot") or "", 1500, ""),
+            clean_text(e.get("genre") or "", 160, ""),
+            clean_text(e.get("release_date") or "", 32, ""),
+            int(e.get("year") or 0),
+            float(e.get("rating") or 0.0),
+            int(e.get("duration_secs") or 0),
+            clean_text(e.get("duration") or "", 24, ""),
+            clean_text(e.get("cast_names") or "", 400, ""),
+            clean_text(e.get("director") or "", 200, ""),
+            clean_text(e.get("trailer_id") or "", 32, ""),
+            clean_public_url(e.get("backdrop") or "", 1000, ("http", "https")),
+            clean_public_url(e.get("cover") or "", 1000, ("http", "https")),
+            clean_text(e.get("tmdb_id") or "", 32, ""),
+            int(e.get("added_ts") or 0),
+            int(e.get("updated_at") or now),
+        ))
+    if not rows:
+        return 0
+    with _connect(path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO rich_meta(
+                key, kind, title, plot, genre, release_date, year, rating,
+                duration_secs, duration, cast_names, director, trailer_id,
+                backdrop, cover, tmdb_id, added_ts, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(key) DO UPDATE SET
+                kind=CASE WHEN excluded.kind<>'' THEN excluded.kind ELSE rich_meta.kind END,
+                title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE rich_meta.title END,
+                plot=CASE WHEN excluded.plot<>'' THEN excluded.plot ELSE rich_meta.plot END,
+                genre=CASE WHEN excluded.genre<>'' THEN excluded.genre ELSE rich_meta.genre END,
+                release_date=CASE WHEN excluded.release_date<>'' THEN excluded.release_date ELSE rich_meta.release_date END,
+                year=CASE WHEN excluded.year>0 THEN excluded.year ELSE rich_meta.year END,
+                rating=CASE WHEN excluded.rating>0 THEN excluded.rating ELSE rich_meta.rating END,
+                duration_secs=CASE WHEN excluded.duration_secs>0 THEN excluded.duration_secs ELSE rich_meta.duration_secs END,
+                duration=CASE WHEN excluded.duration<>'' THEN excluded.duration ELSE rich_meta.duration END,
+                cast_names=CASE WHEN excluded.cast_names<>'' THEN excluded.cast_names ELSE rich_meta.cast_names END,
+                director=CASE WHEN excluded.director<>'' THEN excluded.director ELSE rich_meta.director END,
+                trailer_id=CASE WHEN excluded.trailer_id<>'' THEN excluded.trailer_id ELSE rich_meta.trailer_id END,
+                backdrop=CASE WHEN excluded.backdrop<>'' THEN excluded.backdrop ELSE rich_meta.backdrop END,
+                cover=CASE WHEN excluded.cover<>'' THEN excluded.cover ELSE rich_meta.cover END,
+                tmdb_id=CASE WHEN excluded.tmdb_id<>'' THEN excluded.tmdb_id ELSE rich_meta.tmdb_id END,
+                added_ts=CASE WHEN excluded.added_ts>0 THEN excluded.added_ts ELSE rich_meta.added_ts END,
+                updated_at=excluded.updated_at
+            """,
+            rows,
+        )
+        conn.commit()
+    return len(rows)
+
+
+def _format_rich_meta_row(r: sqlite3.Row) -> Dict[str, Any]:
+    dsecs = int(r["duration_secs"] or 0)
+    raw_d = str(r["duration"] or "")
+    short_d = format_duration_short(dsecs, raw_d)
+    rating_val = round(float(r["rating"] or 0.0), 1)
+    backdrop_raw = str(r["backdrop"] or "")
+    cover_raw = str(r["cover"] or "")
+    return {
+        "key": str(r["key"] or ""),
+        "kind": str(r["kind"] or ""),
+        "title": str(r["title"] or ""),
+        "plot": str(r["plot"] or ""),
+        "tmdbGenre": str(r["genre"] or ""),
+        "releaseDate": str(r["release_date"] or ""),
+        "year": int(r["year"] or 0),
+        "rating": rating_val if rating_val > 0 else 0,
+        "durationSecs": dsecs,
+        "duration": short_d,
+        "cast": str(r["cast_names"] or ""),
+        "director": str(r["director"] or ""),
+        "trailerId": str(r["trailer_id"] or ""),
+        "backdrop": _logo_proxy_url(backdrop_raw) if backdrop_raw else "",
+        "cover": _logo_proxy_url(cover_raw) if cover_raw else "",
+        "tmdbId": str(r["tmdb_id"] or ""),
+        "addedTs": int(r["added_ts"] or 0),
+        "updatedAt": int(r["updated_at"] or 0),
+    }
+
+
+def get_rich_meta_map(
+    keys: Sequence[str], path: Optional[Path] = None
+) -> Dict[str, Dict[str, Any]]:
+    cleaned = sorted({str(k).strip() for k in keys if str(k or "").strip()})
+    if not cleaned or not db_exists(path):
+        return {}
+    ensure_schema(path)
+    out: Dict[str, Dict[str, Any]] = {}
+    with _connect(path) as conn:
+        for start in range(0, len(cleaned), 400):
+            chunk = cleaned[start : start + 400]
+            rows = conn.execute(
+                f"SELECT * FROM rich_meta WHERE key IN ({','.join('?' for _ in chunk)})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[str(r["key"])] = _format_rich_meta_row(r)
+    return out
+
+
+def attach_rich_meta_to_channels(
+    channels: List[Dict[str, Any]], path: Optional[Path] = None
+) -> List[Dict[str, Any]]:
+    """Fast batched PK lookup attaching saved TMDB/Xtream metadata to channels."""
+    if not channels or not db_exists(path):
+        return channels
+    lookup_keys: List[str] = []
+    per_ch_keys: List[Tuple[Dict[str, Any], str, str, str]] = []
+    for ch in channels:
+        cid = str(ch.get("id") or "").strip()
+        mt = (ch.get("mediaType") or ch.get("kind") or "").lower()
+        if not cid or mt not in ("series", "movie", "vod"):
+            continue
+        k_item = f"ep:{cid}" if mt == "series" else f"vod:{cid}"
+        k_alt = f"vod:{cid}" if k_item.startswith("ep:") else ""
+        k_show = rich_meta_show_key(ch.get("name") or "") if mt == "series" else ""
+        lookup_keys.append(k_item)
+        if k_alt:
+            lookup_keys.append(k_alt)
+        if k_show:
+            lookup_keys.append(k_show)
+        per_ch_keys.append((ch, k_item, k_alt, k_show))
+    if not lookup_keys:
+        return channels
+    rm_map = get_rich_meta_map(lookup_keys, path=path)
+    if not rm_map:
+        return channels
+    for ch, k_item, k_alt, k_show in per_ch_keys:
+        ep_m = rm_map.get(k_item) or (rm_map.get(k_alt) if k_alt else None)
+        sh_m = rm_map.get(k_show) if k_show else None
+        if not ep_m and not sh_m:
+            continue
+        dur = (ep_m and ep_m.get("duration")) or ""
+        dsecs = (ep_m and ep_m.get("durationSecs")) or 0
+        rating = (ep_m and ep_m.get("rating")) or (sh_m and sh_m.get("rating")) or 0
+        plot = (ep_m and ep_m.get("plot")) or (sh_m and sh_m.get("plot")) or ""
+        tgenre = (sh_m and sh_m.get("tmdbGenre")) or (ep_m and ep_m.get("tmdbGenre")) or ""
+        trailer = (ep_m and ep_m.get("trailerId")) or (sh_m and sh_m.get("trailerId")) or ""
+        rdate = (ep_m and ep_m.get("releaseDate")) or (sh_m and sh_m.get("releaseDate")) or ""
+        yr = int((ep_m and ep_m.get("year")) or (sh_m and sh_m.get("year")) or 0)
+        bdrop = (sh_m and sh_m.get("backdrop")) or (ep_m and ep_m.get("backdrop")) or ""
+        if dur:
+            ch["duration"] = dur
+        if dsecs:
+            ch["durationSecs"] = int(dsecs)
+        if rating:
+            ch["rating"] = rating
+        if plot:
+            ch["plot"] = plot[:320]
+        if tgenre:
+            ch["tmdbGenre"] = tgenre
+        if trailer:
+            ch["trailerId"] = trailer
+        if rdate:
+            ch["releaseDate"] = rdate
+        if bdrop:
+            ch["backdrop"] = bdrop
+        if yr > 0 and not int(ch.get("year") or 0):
+            ch["year"] = yr
+    return channels
+
+
+def enrich_shows_with_rich_meta(
+    shows: Sequence[Dict[str, Any]], path: Optional[Path] = None
+) -> List[Dict[str, Any]]:
+    """Attach show-level rich metadata (plot, rating, year, tmdbGenre, trailerId) to series cards."""
+    if not shows:
+        return []
+    out = [dict(s) for s in shows]
+    if not db_exists(path):
+        return out
+    keys = [rich_meta_show_key(s.get("title") or "") for s in out]
+    rm_map = get_rich_meta_map([k for k in keys if k], path=path)
+    if not rm_map:
+        return out
+    for s, k in zip(out, keys):
+        m = rm_map.get(k) if k else None
+        if not m:
+            continue
+        if m.get("rating"):
+            s["rating"] = m["rating"]
+        if m.get("year"):
+            s["year"] = m["year"]
+        if m.get("tmdbGenre"):
+            s["tmdbGenre"] = m["tmdbGenre"]
+        if m.get("trailerId"):
+            s["trailerId"] = m["trailerId"]
+        if m.get("plot"):
+            s["plot"] = m["plot"][:320]
+        if m.get("backdrop"):
+            s["backdrop"] = m["backdrop"]
+    return out
+
+
+def find_show_sample_candidates(
+    title: str, path: Optional[Path] = None, limit: int = 8
+) -> List[Dict[str, Any]]:
+    """Locate representative channel rows (stub or episode) matching a show title."""
+    raw = str(title or "").strip()
+    clean = _strip_mirror_prefix(norm_text(series_show_key(raw) or raw))
+    if not clean or not db_exists(path):
+        return []
+    ensure_schema(path)
+    dead = set(get_dead_hosts(path))
+    dead_vod = get_dead_vod_hosts_by_scope(path)
+    dead |= set(dead_vod.get("series") or ()) | set(dead_vod.get("vod") or ())
+    cand_norms = sorted({norm_text(raw), clean, f"- {clean}", f"+ {clean}"})
+    with _connect(path) as conn:
+        rows = list(
+            conn.execute(
+                f"""
+                SELECT * FROM channels INDEXED BY idx_channels_active_name_norm
+                WHERE active=1 AND name_norm IN ({','.join('?' for _ in cand_norms)})
+                ORDER BY priority ASC
+                LIMIT ?
+                """,
+                cand_norms + [limit * 2],
+            ).fetchall()
+        )
+        if not rows:
+            like = f"%{_like_escape(clean)}%"
+            rows = list(
+                conn.execute(
+                    """
+                    SELECT * FROM channels
+                    WHERE active=1 AND media_type='series'
+                      AND name_norm LIKE ? ESCAPE '\\'
+                    ORDER BY priority ASC
+                    LIMIT ?
+                    """,
+                    (like, limit * 2),
+                ).fetchall()
+            )
+    ordered = sorted(
+        (dict(r) for r in rows),
+        key=lambda r: (
+            1 if str(r.get("host") or "").lower() in dead else 0,
+            0 if "/series/" in str(r.get("url") or "").lower() else 1,
+            int(r.get("priority") or 0),
+        ),
+    )
+    return ordered[:limit]
 
 
 def get_channels_by_cids(
@@ -3502,6 +4162,8 @@ def get_channels_by_cids(
                 ch["groupKey"] = str(r["group_key"] or "")
                 ch["fallbacks"] = []
                 out.append(ch)
+    if not include_fallbacks and out:
+        attach_rich_meta_to_channels(out, path=path)
     return out
 
 

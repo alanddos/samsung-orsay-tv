@@ -365,6 +365,31 @@ class MobileRemoteTests(unittest.TestCase):
         r_live_noh = adm.get("/api/remote/search?mode=live&no_hevc=1&q=matrix", base_url=PUBLIC_BASE).get_json()
         self.assertEqual(r_live_noh["items"], [])
 
+        # Series formatted display_title, genre/year filter, and rich_meta enrichment
+        ser_m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- Hero S01E05 - O Confronto (2024)',
+            "http://s.example.org/series/u/p/9001.mp4",
+        ])
+        catalog_db.import_text(ser_m3u, label="Ser", source_key="remote:serm", source_url="http://s.example.org/s.m3u", path=db_file)
+        ep_id = catalog_db.list_channels(query="Hero S01E05", path=db_file)["channels"][0]["id"]
+        catalog_db.upsert_rich_meta_batch([{
+            "key": f"ep:{ep_id}",
+            "kind": "episode",
+            "title": "- Hero S01E05 - O Confronto",
+            "plot": "Episódio épico.",
+            "rating": 8.6,
+            "duration_secs": 1440,
+            "year": 2024,
+        }], path=db_file)
+        catalog_db.invalidate_query_cache()
+        r_ser = adm.get("/api/remote/search?mode=series&genre=AnimesPLUS&year=2024&q=Hero", base_url=PUBLIC_BASE).get_json()
+        self.assertEqual(len(r_ser["items"]), 1)
+        self.assertEqual(r_ser["items"][0]["display_title"], "Hero")
+        self.assertEqual(r_ser["items"][0]["duration"], "24m")
+        self.assertEqual(r_ser["items"][0]["rating"], 8.6)
+        self.assertIn("O Confronto", r_ser["items"][0]["badge"])
+
 
     def test_pair_code_binds_device_and_supports_rename_remove(self):
         adm = self._login_client(self.admin_res, PUBLIC_BASE)

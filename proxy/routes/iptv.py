@@ -885,12 +885,25 @@ def iptv_categories():
 
 @iptv_bp.route("/filters", methods=["GET"])
 def iptv_filters():
-    """Return available structured metadata facet counts (type, quality, audio, genre, year)."""
+    """Return available structured metadata facet counts (scoped to active filters when passed)."""
     if not _catalog_enabled():
         return jsonify({"media_types": {}, "qualities": {}, "audio": {}, "codecs": {}, "genres": {}, "years": {}}), 200
-    hide_bad = request.args.get("hide_bad", "1") != "0"
-    hide_unstable = request.args.get("hide_unstable", "0") == "1"
-    facets = catalog_db.facets(hide_bad=hide_bad, hide_unstable=hide_unstable)
+    fargs = _parse_channel_filter_args(request.args)
+    only_facet = (request.args.get("facet") or "").strip().lower()
+    cat = (request.args.get("cat") or "").strip()
+    facets = catalog_db.scoped_facets(
+        hide_bad=fargs["hide_bad"],
+        hide_unstable=fargs["hide_unstable"],
+        category=cat,
+        media_type=fargs["media_type"],
+        quality=fargs["quality"],
+        audio=fargs["audio"],
+        codec=fargs["codec"],
+        genre=fargs["genre"],
+        year=fargs["year"],
+        has_epg=fargs["has_epg"],
+        only_facet=only_facet,
+    )
     return jsonify({
         "media_types": facets.get("media_types") or {},
         "qualities": facets.get("qualities") or {},
@@ -1115,19 +1128,34 @@ def list_series_shows():
         qual = (request.args.get("qual") or "").strip().lower()
         audio = (request.args.get("audio") or "").strip().lower()
         codec = "no_hevc" if request.args.get("no_hevc") == "1" else (request.args.get("codec") or "").strip().lower()
+        genre = (request.args.get("genre") or "").strip()
+        year = (request.args.get("year") or "").strip()
         hide_bad = request.args.get("hide_bad", "1") != "0"
         result = catalog_db.list_series(
-            category_filter, limit=limit, quality=qual, audio=audio, codec=codec, hide_bad=hide_bad
+            category_filter,
+            limit=limit,
+            quality=qual,
+            audio=audio,
+            codec=codec,
+            genre=genre,
+            year=year,
+            hide_bad=hide_bad,
         )
         return jsonify(result), 200
     all_channels, _errors = _collect_all_channels()
     hide_bad = request.args.get("hide_bad", "1") != "0"
+    genre_f = (request.args.get("genre") or "").strip().lower()
+    year_f = (request.args.get("year") or "").strip().lower()
     cf = category_filter.lower()
     shows_map: Dict[str, Dict[str, Any]] = {}
     for ch in all_channels:
         if hide_bad and ch.get("health") == "bad":
             continue
         if (ch.get("group") or "").lower() != cf:
+            continue
+        if genre_f and (ch.get("genre") or "").strip().lower() != genre_f:
+            continue
+        if year_f and not catalog_db._channel_matches_meta(ch, year=year_f):
             continue
         key = catalog_db.series_show_key(ch.get("name") or "")
         if not key:
@@ -1151,6 +1179,35 @@ def list_series_shows():
         "shows": shows[:limit] if limit > 0 else shows,
         "total": len(shows),
     }), 200
+
+
+@iptv_bp.route("/details", methods=["GET"])
+def iptv_item_details():
+    """Return cached or on-demand TMDB/Xtream metadata (plot, rating, duration, trailer, backdrop)."""
+    item_id = (request.args.get("id") or "").strip()
+    show_title = (request.args.get("show") or "").strip()
+    kind = (request.args.get("kind") or "").strip().lower()
+    if not item_id and not show_title:
+        return jsonify({"ok": False, "error": "Informe id ou show"}), 400
+    if not _catalog_enabled():
+        return jsonify({"ok": True, "found": False, "id": item_id, "title": show_title, "kind": kind}), 200
+    from core import xtream_series
+
+    data = xtream_series.get_or_fetch_item_details(
+        item_id=item_id,
+        show_title=show_title,
+        kind=kind,
+    )
+    if data.get("kind") == "live" and item_id:
+        rows = catalog_db.get_channels_by_cids([item_id], include_fallbacks=False)
+        if rows:
+            ensure_epg_loaded()
+            _attach_epg_fields(rows[0])
+            data["nowProgram"] = rows[0].get("nowProgram") or ""
+            data["nextProgram"] = rows[0].get("nextProgram") or ""
+            data["nowTimeRange"] = rows[0].get("nowTimeRange") or ""
+            data["epgProgress"] = rows[0].get("epgProgress") or 0
+    return jsonify(data), 200
 
 
 @iptv_bp.route("/playlist", methods=["POST"])

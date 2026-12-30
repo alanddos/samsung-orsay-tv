@@ -307,46 +307,16 @@ def stop():
     return jsonify({"message": "Cast stopped", "status": "idle", "device_id": mgr.device_id}), 200
 
 
-@cast_bp.route('/cast_stream.ts', methods=['GET'])
-@cast_bp.route('/cast_stream.mp4', methods=['GET'])
-def cast_stream():
-    """Remux extracted stream(s) into MPEG-TS (TV) or fragmented MP4 (Web preview), with optional ?start= seek."""
-    import time
-
-    mgr = _cast_manager_for_request(request, stream_fallback=True)
-    curr = mgr.current_item()
-    if not curr or mgr.status == 'idle':
-        return "Cast stopped", 409
-
-    for _ in range(50):
-        if mgr.status == 'extracting' or (curr and curr.status == 'extracting'):
-            time.sleep(0.2)
-        else:
-            break
-
-    if mgr.status == 'idle':
-        return "Cast stopped", 409
-
-    inputs = mgr.get_stream_inputs()
-    if not inputs:
-        if curr and curr.error:
-            return f"Extraction failed: {curr.error}", 500
-        return "No stream ready to cast", 400
-
-    fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
-    if fmt not in ('ts', 'mp4'):
-        fmt = 'ts'
-    try:
-        start_sec = max(0.0, float(request.args.get('start') or 0))
-    except (TypeError, ValueError):
-        start_sec = 0.0
-
-    media_type = mgr.get_media_type()
-    has_video = getattr(curr, 'has_video', True)
-    video_codec = str(getattr(curr, 'video_codec', '') or '').lower()
+def build_cast_ffmpeg_cmd(
+    inputs,
+    *,
+    fmt: str = 'ts',
+    start_sec: float = 0.0,
+    has_video: bool = True,
+    video_codec: str = '',
+):
+    """Build unified FFmpeg remux command for YouTube streams (TS for Orsay TV / MP4 for Web)."""
     is_h264 = (not video_codec) or ('avc1' in video_codec) or ('h264' in video_codec)
-    print(f"[OrsayCast] Remuxing stream (fmt={fmt}, start={start_sec:.1f}s, type={media_type}, vcodec={video_codec}, inputs={len(inputs)})")
-
     user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
     ffmpeg_cmd = [
@@ -431,6 +401,55 @@ def cast_stream():
         ])
         out_mime = 'video/MP2T'
         out_name = 'cast_stream.ts'
+    return ffmpeg_cmd, out_mime, out_name
+
+
+@cast_bp.route('/cast_stream.ts', methods=['GET'])
+@cast_bp.route('/cast_stream.mp4', methods=['GET'])
+def cast_stream():
+    """Remux extracted stream(s) into MPEG-TS (TV) or fragmented MP4 (Web preview), with optional ?start= seek."""
+    import time
+
+    mgr = _cast_manager_for_request(request, stream_fallback=True)
+    curr = mgr.current_item()
+    if not curr or mgr.status == 'idle':
+        return "Cast stopped", 409
+
+    for _ in range(50):
+        if mgr.status == 'extracting' or (curr and curr.status == 'extracting'):
+            time.sleep(0.2)
+        else:
+            break
+
+    if mgr.status == 'idle':
+        return "Cast stopped", 409
+
+    inputs = mgr.get_stream_inputs()
+    if not inputs:
+        if curr and curr.error:
+            return f"Extraction failed: {curr.error}", 500
+        return "No stream ready to cast", 400
+
+    fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
+    if fmt not in ('ts', 'mp4'):
+        fmt = 'ts'
+    try:
+        start_sec = max(0.0, float(request.args.get('start') or 0))
+    except (TypeError, ValueError):
+        start_sec = 0.0
+
+    media_type = mgr.get_media_type()
+    has_video = getattr(curr, 'has_video', True)
+    video_codec = str(getattr(curr, 'video_codec', '') or '').lower()
+    print(f"[OrsayCast] Remuxing stream (fmt={fmt}, start={start_sec:.1f}s, type={media_type}, vcodec={video_codec}, inputs={len(inputs)})")
+
+    ffmpeg_cmd, out_mime, out_name = build_cast_ffmpeg_cmd(
+        inputs,
+        fmt=fmt,
+        start_sec=start_sec,
+        has_video=has_video,
+        video_codec=video_codec,
+    )
 
     popen_kwargs = {
         'stdout': subprocess.PIPE,

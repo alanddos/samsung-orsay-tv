@@ -24,6 +24,209 @@ from core.device_scope import DEFAULT_DEVICE_ID, normalize_device_id
 from core.process import kill_process, release_os_memory
 
 
+_YT_VID_URL_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/embed/|/shorts/|^)([A-Za-z0-9_-]{11})(?:$|[?&#/])")
+_YT_VID_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_PREVIEW_CACHE_LOCK = threading.Lock()
+_YT_PREVIEW_CACHE: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
+_YT_PREVIEW_LOCKS_GUARD = threading.Lock()
+_YT_PREVIEW_LOCKS: Dict[str, threading.Lock] = {}
+_YT_PREVIEW_TTL = 1800.0
+_YT_PREVIEW_NEG_TTL = 120.0
+
+
+def _yt_video_id_from_url(url: str) -> str:
+    m = _YT_VID_URL_RE.search(str(url or "").strip())
+    return m.group(1) if m else ""
+
+
+def _preview_lock_for(vid: str) -> threading.Lock:
+    with _YT_PREVIEW_LOCKS_GUARD:
+        lk = _YT_PREVIEW_LOCKS.get(vid)
+        if lk is None:
+            if len(_YT_PREVIEW_LOCKS) > 512:
+                _YT_PREVIEW_LOCKS.clear()
+            lk = threading.Lock()
+            _YT_PREVIEW_LOCKS[vid] = lk
+        return lk
+
+
+def extract_youtube_media(url: str, media_type: str = 'video') -> Dict[str, Any]:
+    """Extract direct stream URL(s) and metadata for a YouTube/media URL via yt-dlp."""
+    vid_hint = _yt_video_id_from_url(url) if media_type == 'video' else ''
+    if vid_hint and ('youtube.com' in url.lower() or 'youtu.be' in url.lower()):
+        now = time.time()
+        with _YT_PREVIEW_CACHE_LOCK:
+            hit = _YT_PREVIEW_CACHE.get(vid_hint)
+            if hit and hit[1] is not None and (now - hit[0]) < _YT_PREVIEW_TTL:
+                return dict(hit[1])
+
+    import yt_dlp
+
+    # Format selection strictly optimized for Samsung Smart TV Orsay hardware decoder:
+    # H.264 (avc1) <= 720p @ 30fps + AAC (mp4a).
+    if media_type == 'music':
+        format_selector = (
+            'bestvideo[height<=720][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+            'best[height<=720][fps<=30][vcodec^=avc1][acodec^=mp4a]/'
+            'bestvideo[height<=480][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+            'best[height<=720][ext=mp4]/'
+            'best[height<=480][ext=mp4]/'
+            'bestaudio[acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio/best'
+        )
+    else:
+        format_selector = (
+            'bestvideo[height<=720][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+            'best[height<=720][fps<=30][vcodec^=avc1][acodec^=mp4a]/'
+            'bestvideo[height<=480][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+            'best[height<=480][ext=mp4]/'
+            'bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+            'best[height<=720][ext=mp4]/'
+            'bestvideo[height<=720][vcodec^=avc1]+bestaudio/'
+            'best[ext=mp4]/'
+            'best'
+        )
+
+    deno_bin = os.path.expanduser("~/.deno/bin")
+    if os.path.isdir(deno_bin) and deno_bin not in (os.environ.get("PATH") or ""):
+        os.environ["PATH"] = deno_bin + os.pathsep + (os.environ.get("PATH") or "")
+
+    ydl_opts = {
+        'format': format_selector,
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'remote_components': ['ejs:github'],
+    }
+    ydl_opts.update(ytdlp_cookie_opts())
+
+    client_groups = [
+        None,
+        ['android_vr'],
+        ['tv_embedded', 'android'],
+        ['mweb'],
+    ]
+    info = None
+    first_err = None
+    for clients in client_groups:
+        attempt_opts = dict(ydl_opts)
+        if clients:
+            attempt_opts['extractor_args'] = {'youtube': {'player_client': clients}}
+        try:
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as _e:
+            if first_err is None:
+                first_err = _e
+            info = None
+            print(f"[OrsayCast] yt-dlp client={clients or 'default'} failed: {str(_e).splitlines()[0][:160]}")
+        if info:
+            print(f"[OrsayCast] yt-dlp ok with client={clients or 'default'} url={url}")
+            break
+    if not info:
+        for clients in (None, ['android_vr'], ['android']):
+            retry_opts = dict(ydl_opts)
+            retry_opts['format'] = 'best'
+            if clients:
+                retry_opts['extractor_args'] = {'youtube': {'player_client': clients}}
+            try:
+                with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+            except Exception as _e:
+                if first_err is None:
+                    first_err = _e
+                info = None
+            if info:
+                print(f"[OrsayCast] yt-dlp ok (best fallback) client={clients or 'default'} url={url}")
+                break
+    if not info:
+        if first_err is not None:
+            raise first_err
+        raise ValueError("yt-dlp returned empty metadata")
+
+    direct_v_url = None
+    direct_a_url = None
+    requested_formats = info.get('requested_formats')
+    vcodec_raw = ''
+    if requested_formats and len(requested_formats) >= 2:
+        direct_v_url = requested_formats[0].get('url')
+        direct_a_url = requested_formats[1].get('url')
+        vcodec_raw = str(requested_formats[0].get('vcodec') or '')
+    elif requested_formats and len(requested_formats) == 1:
+        direct_v_url = requested_formats[0].get('url')
+        vcodec_raw = str(requested_formats[0].get('vcodec') or '')
+    else:
+        direct_v_url = info.get('url')
+        vcodec_raw = str(info.get('vcodec') or '')
+        if not direct_v_url and 'formats' in info and len(info['formats']) > 0:
+            direct_v_url = info['formats'][-1].get('url')
+            vcodec_raw = str(info['formats'][-1].get('vcodec') or vcodec_raw)
+        if not direct_v_url and 'entries' in info and len(info['entries']) > 0:
+            first = info['entries'][0]
+            if isinstance(first, dict):
+                direct_v_url = first.get('url')
+                vcodec_raw = str(first.get('vcodec') or vcodec_raw)
+
+    if not direct_v_url:
+        raise ValueError("No direct media stream URL could be extracted")
+
+    has_video = bool(vcodec_raw and vcodec_raw.lower() != 'none')
+    video_codec = vcodec_raw.lower()
+    inputs = [direct_v_url] + ([direct_a_url] if direct_a_url else [])
+    artist = info.get('artist') or info.get('creator') or info.get('uploader') or info.get('channel')
+    result = {
+        "direct_v_url": direct_v_url,
+        "direct_a_url": direct_a_url,
+        "inputs": inputs,
+        "has_video": has_video,
+        "video_codec": video_codec,
+        "title": info.get('title'),
+        "duration": info.get('duration'),
+        "thumbnail": info.get('thumbnail'),
+        "artist": artist,
+        "video_id": str(info.get('id') or vid_hint or ''),
+        "channel": info.get('channel') or info.get('uploader') or artist or '',
+        "channel_id": info.get('channel_id') or '',
+    }
+    cache_vid = result["video_id"] or vid_hint
+    if media_type == 'video' and cache_vid and _YT_VID_ID_RE.match(cache_vid):
+        with _YT_PREVIEW_CACHE_LOCK:
+            if len(_YT_PREVIEW_CACHE) > 64:
+                _YT_PREVIEW_CACHE.clear()
+            _YT_PREVIEW_CACHE[cache_vid] = (time.time(), dict(result))
+    return result
+
+
+def get_youtube_preview_streams(video_id: str) -> Optional[Dict[str, Any]]:
+    """Return cached or freshly extracted direct YouTube streams for inline trailer preview."""
+    vid = str(video_id or "").strip()
+    if not _YT_VID_ID_RE.match(vid):
+        return None
+    now = time.time()
+    with _YT_PREVIEW_CACHE_LOCK:
+        hit = _YT_PREVIEW_CACHE.get(vid)
+        if hit:
+            ttl = _YT_PREVIEW_TTL if hit[1] is not None else _YT_PREVIEW_NEG_TTL
+            if (now - hit[0]) < ttl:
+                return dict(hit[1]) if hit[1] is not None else None
+    with _preview_lock_for(vid):
+        now = time.time()
+        with _YT_PREVIEW_CACHE_LOCK:
+            hit = _YT_PREVIEW_CACHE.get(vid)
+            if hit:
+                ttl = _YT_PREVIEW_TTL if hit[1] is not None else _YT_PREVIEW_NEG_TTL
+                if (now - hit[0]) < ttl:
+                    return dict(hit[1]) if hit[1] is not None else None
+        try:
+            return extract_youtube_media(f"https://www.youtube.com/watch?v={vid}", media_type='video')
+        except Exception as e:
+            print(f"[OrsayCast] Preview extract error for {vid}: {e}")
+            with _YT_PREVIEW_CACHE_LOCK:
+                if len(_YT_PREVIEW_CACHE) > 64:
+                    _YT_PREVIEW_CACHE.clear()
+                _YT_PREVIEW_CACHE[vid] = (time.time(), None)
+            return None
+
+
 def fetch_lrclib_lyrics(artist: Optional[str], title: Optional[str]) -> Optional[str]:
     """Fetch synchronized lyrics from LRCLIB open API without crashing on failure."""
     if not title:
@@ -628,187 +831,70 @@ class CastManager:
         with self.lock:
             expected_epoch = self._cast_epoch
         try:
-            import yt_dlp
+            ext = extract_youtube_media(url, media_type=media_type)
+            direct_v_url = ext["direct_v_url"]
+            direct_a_url = ext["direct_a_url"]
+            has_video = ext["has_video"]
+            video_codec = ext["video_codec"]
+            title = ext["title"]
+            duration = ext["duration"]
+            thumbnail = ext["thumbnail"]
+            artist = ext["artist"]
 
-            # 1. Format selection strictly optimized for Samsung Smart TV Orsay hardware decoder:
-            # - Samsung Orsay (2012-2015) hardware decoder reliably supports H.264 (avc1) <= 720p @ 30fps + AAC (mp4a).
-            # - Prioritize fps<=30 before 60fps so 60fps uploads select 720p30/480p30 Main@L3.1 instead of High@L3.2 60fps.
+            # 2. LRCLIB API Integration: Fetch synced lyrics for music mode
+            lyrics = None
             if media_type == 'music':
-                format_selector = (
-                    'bestvideo[height<=720][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
-                    'best[height<=720][fps<=30][vcodec^=avc1][acodec^=mp4a]/'
-                    'bestvideo[height<=480][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
-                    'best[height<=720][ext=mp4]/'
-                    'best[height<=480][ext=mp4]/'
-                    'bestaudio[acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio/best'
-                )
-            else:
-                format_selector = (
-                    'bestvideo[height<=720][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
-                    'best[height<=720][fps<=30][vcodec^=avc1][acodec^=mp4a]/'
-                    'bestvideo[height<=480][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
-                    'best[height<=480][ext=mp4]/'
-                    'bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
-                    'best[height<=720][ext=mp4]/'
-                    'bestvideo[height<=720][vcodec^=avc1]+bestaudio/'
-                    'best[ext=mp4]/'
-                    'best'
-                )
+                lyrics = fetch_lrclib_lyrics(artist, title)
 
-            deno_bin = os.path.expanduser("~/.deno/bin")
-            if os.path.isdir(deno_bin) and deno_bin not in (os.environ.get("PATH") or ""):
-                os.environ["PATH"] = deno_bin + os.pathsep + (os.environ.get("PATH") or "")
-
-            ydl_opts = {
-                'format': format_selector,
-                'quiet': True,
-                'no_warnings': True,
-                'noplaylist': True,
-                'remote_components': ['ejs:github'],
-            }
-            ydl_opts.update(ytdlp_cookie_opts())
-
-            # YouTube client fallback chain. Default clients give the best
-            # formats (720p H.264 + AAC) when the JS challenge solver (deno) is
-            # available; android_vr usually exposes progressive H.264 (itag 18),
-            # and tv_embedded/android is kept as a last resort because YouTube
-            # has been restricting its format list.
-            client_groups = [
-                None,
-                ['android_vr'],
-                ['tv_embedded', 'android'],
-                ['mweb'],
-            ]
-            info = None
-            first_err = None
-            for clients in client_groups:
-                attempt_opts = dict(ydl_opts)
-                if clients:
-                    attempt_opts['extractor_args'] = {'youtube': {'player_client': clients}}
-                try:
-                    with yt_dlp.YoutubeDL(attempt_opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
-                except Exception as _e:
-                    if first_err is None:
-                        first_err = _e
-                    info = None
-                    print(f"[OrsayCast] yt-dlp client={clients or 'default'} failed: {str(_e).splitlines()[0][:160]}")
-                if info:
-                    print(f"[OrsayCast] yt-dlp ok with client={clients or 'default'} url={url}")
-                    break
-            if not info:
-                # Some videos expose only a single progressive format; a strict
-                # selector then fails on every client. Retry with the best
-                # available format before giving up.
-                for clients in (None, ['android_vr'], ['android']):
-                    retry_opts = dict(ydl_opts)
-                    retry_opts['format'] = 'best'
-                    if clients:
-                        retry_opts['extractor_args'] = {'youtube': {'player_client': clients}}
-                    try:
-                        with yt_dlp.YoutubeDL(retry_opts) as ydl:
-                            info = ydl.extract_info(url, download=False)
-                    except Exception as _e:
-                        if first_err is None:
-                            first_err = _e
-                        info = None
-                    if info:
-                        print(f"[OrsayCast] yt-dlp ok (best fallback) client={clients or 'default'} url={url}")
+            # 3. Save extracted metadata under lock
+            with self.lock:
+                target_item = None
+                for it in self.queue:
+                    if it.id == item_id:
+                        target_item = it
                         break
-            if not info:
-                if first_err is not None:
-                    raise first_err
-                raise ValueError("yt-dlp returned empty metadata")
 
-            if info:
-                title = info.get('title')
-                duration = info.get('duration')
-                thumbnail = info.get('thumbnail')
-                artist = info.get('artist') or info.get('creator') or info.get('uploader') or info.get('channel')
-                direct_v_url = None
-                direct_a_url = None
+                target_device = DEFAULT_DEVICE_ID
+                target_profile = ""
+                if target_item:
+                    target_device = getattr(target_item, "device_id", DEFAULT_DEVICE_ID)
+                    target_profile = getattr(target_item, "profile_id", "") or target_device
+                    target_item.direct_stream_url = direct_v_url
+                    target_item.direct_audio_url = direct_a_url
+                    target_item.has_video = has_video
+                    target_item.video_codec = video_codec
+                    if title:
+                        target_item.title = title
+                    target_item.artist = artist
+                    target_item.thumbnail = thumbnail
+                    target_item.lyrics = lyrics
+                    target_item.duration = duration
+                    target_item.status = 'ready'
+                    target_item.error = None
 
-                requested_formats = info.get('requested_formats')
-                vcodec_raw = ''
-                if requested_formats and len(requested_formats) >= 2:
-                    direct_v_url = requested_formats[0].get('url')
-                    direct_a_url = requested_formats[1].get('url')
-                    vcodec_raw = str(requested_formats[0].get('vcodec') or '')
-                elif requested_formats and len(requested_formats) == 1:
-                    direct_v_url = requested_formats[0].get('url')
-                    vcodec_raw = str(requested_formats[0].get('vcodec') or '')
-                else:
-                    direct_v_url = info.get('url')
-                    vcodec_raw = str(info.get('vcodec') or '')
-                    if not direct_v_url and 'formats' in info and len(info['formats']) > 0:
-                        direct_v_url = info['formats'][-1].get('url')
-                        vcodec_raw = str(info['formats'][-1].get('vcodec') or vcodec_raw)
-                    if not direct_v_url and 'entries' in info and len(info['entries']) > 0:
-                        first = info['entries'][0]
-                        if isinstance(first, dict):
-                            direct_v_url = first.get('url')
-                            vcodec_raw = str(first.get('vcodec') or vcodec_raw)
+                curr = self.current_item()
+                item_epoch = getattr(target_item, '_play_epoch', None) if target_item else None
+                if self.status != 'idle' and curr and curr.id == item_id and (item_epoch is None or item_epoch == self._cast_epoch):
+                    self.status = 'ready'
+                    self.error_message = None
+                    print(f"[OrsayCast] #{item_id} ready ({media_type}): {title} by {artist} (lyrics={bool(lyrics)})")
 
-                has_video = bool(vcodec_raw and vcodec_raw.lower() != 'none')
-                video_codec = vcodec_raw.lower()
-
-                if not direct_v_url:
-                    raise ValueError("No direct media stream URL could be extracted")
-
-                # 2. LRCLIB API Integration: Fetch synced lyrics for music mode
-                lyrics = None
-                if media_type == 'music':
-                    lyrics = fetch_lrclib_lyrics(artist, title)
-
-                # 3. Save extracted metadata under lock
-                with self.lock:
-                    target_item = None
-                    for it in self.queue:
-                        if it.id == item_id:
-                            target_item = it
-                            break
-
-                    target_device = DEFAULT_DEVICE_ID
-                    target_profile = ""
-                    if target_item:
-                        target_device = getattr(target_item, "device_id", DEFAULT_DEVICE_ID)
-                        target_profile = getattr(target_item, "profile_id", "") or target_device
-                        target_item.direct_stream_url = direct_v_url
-                        target_item.direct_audio_url = direct_a_url
-                        target_item.has_video = has_video
-                        target_item.video_codec = video_codec
-                        if title:
-                            target_item.title = title
-                        target_item.artist = artist
-                        target_item.thumbnail = thumbnail
-                        target_item.lyrics = lyrics
-                        target_item.duration = duration
-                        target_item.status = 'ready'
-                        target_item.error = None
-
-                    curr = self.current_item()
-                    item_epoch = getattr(target_item, '_play_epoch', None) if target_item else None
-                    if self.status != 'idle' and curr and curr.id == item_id and (item_epoch is None or item_epoch == self._cast_epoch):
-                        self.status = 'ready'
-                        self.error_message = None
-                        print(f"[OrsayCast] #{item_id} ready ({media_type}): {title} by {artist} (lyrics={bool(lyrics)})")
-
-                should_record = (media_type in ('video', 'music') and (info.get('id') or artist or info.get('channel_id')))
-                with self.lock:
-                    still_valid = (self.status != 'idle' and self._cast_epoch == expected_epoch)
-                if should_record and still_valid:
-                    try:
-                        from core.yt_profile import record_watch
-                        record_watch(
-                            url=url,
-                            video_id=info.get('id') or '',
-                            title=title or '',
-                            channel=info.get('channel') or info.get('uploader') or artist or '',
-                            channel_id=info.get('channel_id') or '',
-                            device_id=target_profile or target_device,
-                        )
-                    except Exception:
-                        pass
+            should_record = (media_type in ('video', 'music') and (ext.get('video_id') or artist or ext.get('channel_id')))
+            with self.lock:
+                still_valid = (self.status != 'idle' and self._cast_epoch == expected_epoch)
+            if should_record and still_valid:
+                try:
+                    from core.yt_profile import record_watch
+                    record_watch(
+                        url=url,
+                        video_id=ext.get('video_id') or '',
+                        title=title or '',
+                        channel=ext.get('channel') or '',
+                        channel_id=ext.get('channel_id') or '',
+                        device_id=target_profile or target_device,
+                    )
+                except Exception:
+                    pass
 
         except Exception as e:
             print(f"[OrsayCast] Extraction error for #{item_id} ({url}): {e}")

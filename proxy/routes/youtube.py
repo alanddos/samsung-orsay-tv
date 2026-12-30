@@ -3,15 +3,17 @@ import base64
 import json
 import os
 import re
+import subprocess
 import threading
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
+from core.cast_manager import get_youtube_preview_streams
 from core.config import background_disabled, ytdlp_cookie_opts
 from core.device_scope import device_file, device_from_request
-from core.process import release_os_memory
+from core.process import kill_process, release_os_memory
 from core.yt_profile import (
     clear_profile,
     configure_feed_providers,
@@ -487,6 +489,80 @@ def youtube_profile_channel():
         device_id=device_id,
     )
     return jsonify({"ok": True, **get_profile_summary(device_id)}), 200
+
+
+@youtube_bp.route("/preview", methods=["GET"])
+@youtube_bp.route("/preview.mp4", methods=["GET"])
+@youtube_bp.route("/preview.ts", methods=["GET"])
+def youtube_trailer_preview():
+    """Stream a YouTube video (trailer) directly without touching CastManager queue/history."""
+    vid = (request.args.get("v") or request.args.get("video_id") or "").strip()
+    if not re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+        return jsonify({"ok": False, "error": "Invalid YouTube video ID"}), 400
+    info = get_youtube_preview_streams(vid)
+    if not info or not info.get("inputs"):
+        return jsonify({"ok": False, "error": "Trailer unavailable"}), 404
+
+    fmt = (
+        request.args.get("fmt")
+        or ("mp4" if request.path.endswith(".mp4") else "ts")
+    ).strip().lower()
+    if fmt not in ("ts", "mp4"):
+        fmt = "mp4"
+
+    from routes.cast import build_cast_ffmpeg_cmd
+
+    ffmpeg_cmd, out_mime, _ = build_cast_ffmpeg_cmd(
+        info["inputs"],
+        fmt=fmt,
+        start_sec=0.0,
+        has_video=bool(info.get("has_video", True)),
+        video_codec=str(info.get("video_codec") or ""),
+    )
+    popen_kwargs: Dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(ffmpeg_cmd, **popen_kwargs)
+
+    cleaned = [False]
+
+    def _cleanup() -> None:
+        if cleaned[0]:
+            return
+        cleaned[0] = True
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        kill_process(proc)
+
+    def _generate():
+        read_chunk = getattr(proc.stdout, "read1", proc.stdout.read)
+        try:
+            while True:
+                chunk = read_chunk(65536)
+                if not chunk:
+                    break
+                yield chunk
+        except GeneratorExit:
+            pass
+        finally:
+            _cleanup()
+
+    resp = Response(_generate(), mimetype=out_mime)
+    resp.call_on_close(_cleanup)
+    resp.headers["Content-Disposition"] = f'inline; filename="preview.{fmt}"'
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    resp.headers["X-Accel-Buffering"] = "no"
+    resp.headers["Accept-Ranges"] = "none"
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
 
 
 configure_feed_providers(_extract_search_from_html, _extract_watch_related)

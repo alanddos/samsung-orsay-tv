@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import mimetypes
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -374,6 +375,9 @@ def api_remote_search():
     audio = (request.args.get("audio") or "").strip().lower()
     qual = (request.args.get("qual") or "").strip().lower()
     codec = "no_hevc" if request.args.get("no_hevc") == "1" else (request.args.get("codec") or "").strip().lower()
+    genre = (request.args.get("genre") or "").strip()
+    year = (request.args.get("year") or "").strip()
+    has_epg = request.args.get("epg") == "1"
     if not q:
         return jsonify({"ok": True, "items": []}), 200
 
@@ -391,6 +395,9 @@ def api_remote_search():
             media_type="radio" if kind_filter == "radio" else req_type,
             audio=audio,
             codec=codec,
+            genre=genre,
+            year=year,
+            has_epg=has_epg,
             hide_bad=True,
             limit=12,
             fast_order=True,
@@ -421,12 +428,32 @@ def api_remote_search():
                 parts.append("DUB")
             if ch.get("year"):
                 parts.append(str(ch.get("year")))
+            if ch.get("duration"):
+                parts.append(str(ch.get("duration")))
+            if ch.get("rating"):
+                parts.append(f"★ {ch.get('rating')}")
+            raw_nm = str(ch.get("name") or "Canal")
+            clean_nm = re.sub(r"^[+\-•]+\s+", "", raw_nm).strip() or raw_nm
+            ep_m = re.search(r"\b([ST]\d{1,2}\s*E\d{1,4}|\d{1,2}\s*x\s*\d{1,4}|(?:ep\.?|epis[oó]dio)\s*\d+)\b", clean_nm, re.I)
+            disp_title = clean_nm
+            if mt == "series" and ep_m:
+                show_part = re.sub(r"[\s\-–—:|•(\[]+$", "", clean_nm[:ep_m.start()]).strip()
+                ep_part = ep_m.group(0).upper().replace(" ", "")
+                sub_part = re.sub(r"^[\s\-–—:|•\])]+", "", clean_nm[ep_m.end():]).strip()
+                disp_title = show_part or clean_nm
+                badge_lbl = f"SÉRIE • {ep_part}" + (f" • {sub_part}" if sub_part else "")
+                meta_lbl = badge_lbl + " • " + " • ".join(p for p in parts[2:] if p)
+                meta_lbl = meta_lbl.rstrip(" •")
+            else:
+                badge_lbl = " • ".join(parts[1:5])
+                meta_lbl = " • ".join(parts)
             out.append({
                 "source": "iptv",
                 "id": ch.get("id") or "",
-                "title": ch.get("name") or "Canal",
-                "meta": " • ".join(parts),
-                "badge": " • ".join(parts[1:4]),
+                "title": raw_nm,
+                "display_title": disp_title,
+                "meta": meta_lbl,
+                "badge": badge_lbl,
                 "badge_tone": "purple" if mt in ("movie", "series") else "green",
                 "thumbnail": ch.get("logo") or (f"/api/iptv/thumb/{ch.get('id')}" if ch.get("id") else ""),
                 "url": ch.get("url") or "",
@@ -434,6 +461,13 @@ def api_remote_search():
                 "kind": k,
                 "mediaType": mt,
                 "quality": ch.get("quality") or "Auto",
+                "year": ch.get("year") or 0,
+                "rating": ch.get("rating") or 0,
+                "duration": ch.get("duration") or "",
+                "genre": ch.get("genre") or "",
+                "tmdbGenre": ch.get("tmdbGenre") or "",
+                "plot": ch.get("plot") or "",
+                "trailerId": ch.get("trailerId") or "",
             })
         return out
 
@@ -708,6 +742,8 @@ MOBILE_REMOTE_HTML = r"""<!DOCTYPE html>
     background: var(--surface-dim); color: var(--on-variant); font-size: 11.5px; font-weight: 600; cursor: pointer;
   }
   .fchip.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .fsel { max-width: 140px; padding-right: 6px; appearance: auto; }
+  .res-info { font-size: 11.5px; color: var(--on-variant); padding: 6px 8px 4px 8px; line-height: 1.4; border-top: 1px solid rgba(255,255,255,0.06); margin-top: 5px; }
   .res-list { display: flex; flex-direction: column; gap: 6px; max-height: 230px; overflow-y: auto; }
   .res-row {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -916,6 +952,9 @@ MOBILE_REMOTE_HTML = r"""<!DOCTYPE html>
         <button id="mchip-audio" class="fchip" onclick="toggleMetaFilter('audio')">Áudio: Todos</button>
         <button id="mchip-qual" class="fchip" onclick="toggleMetaFilter('qual')">Qual: Todas</button>
         <button id="mchip-hevc" class="fchip" onclick="toggleMetaFilter('nohevc')">Sem H.265</button>
+        <button id="mchip-epg" class="fchip" onclick="toggleMetaFilter('epg')">Com EPG</button>
+        <select id="mchip-genre" class="fchip fsel" onchange="onMetaSelectChanged('genre',this.value)"><option value="">Gênero: Todos</option></select>
+        <select id="mchip-year" class="fchip fsel" onchange="onMetaSelectChanged('year',this.value)"><option value="">Ano: Todos</option></select>
       </div>
       <div id="quickFavsBox" class="quick-favs"></div>
       <div id="remSearchResults" class="res-list" style="display:none;"></div>
@@ -1099,6 +1138,9 @@ var _searchMode = 'all';
 var _searchAudio = '';
 var _searchQual = '';
 var _searchNoHevc = false;
+var _searchEpg = false;
+var _searchGenre = '';
+var _searchYear = '';
 var _searchResults = [];
 var _musResults = [];
 var _nowState = {};
@@ -1170,8 +1212,59 @@ function toggleMetaFilter(which) {
       hEl.textContent = _searchNoHevc ? 'Sem H.265 ✓' : 'Sem H.265';
       hEl.className = 'fchip' + (_searchNoHevc ? ' active' : '');
     }
+  } else if (which === 'epg') {
+    _searchEpg = !_searchEpg;
+    var eEl = document.getElementById('mchip-epg');
+    if (eEl) {
+      eEl.textContent = _searchEpg ? 'Com EPG ✓' : 'Com EPG';
+      eEl.className = 'fchip' + (_searchEpg ? ' active' : '');
+    }
   }
   if (document.getElementById('remSearchInp').value.trim()) runSearch('control');
+}
+function onMetaSelectChanged(which, val) {
+  if (which === 'genre') {
+    _searchGenre = val || '';
+    var gEl = document.getElementById('mchip-genre');
+    if (gEl) gEl.className = 'fchip fsel' + (_searchGenre ? ' active' : '');
+    loadMobileFilterFacets();
+  } else if (which === 'year') {
+    _searchYear = val || '';
+    var yEl = document.getElementById('mchip-year');
+    if (yEl) yEl.className = 'fchip fsel' + (_searchYear ? ' active' : '');
+  }
+  if (document.getElementById('remSearchInp').value.trim()) runSearch('control');
+}
+function loadMobileFilterFacets() {
+  var fqs = [];
+  if (_searchMode === 'live' || _searchMode === 'movie' || _searchMode === 'series') fqs.push('type=' + encodeURIComponent(_searchMode));
+  if (_searchGenre) fqs.push('genre=' + encodeURIComponent(_searchGenre));
+  if (_searchAudio) fqs.push('audio=' + encodeURIComponent(_searchAudio));
+  if (_searchQual) fqs.push('qual=' + encodeURIComponent(_searchQual));
+  if (_searchNoHevc) fqs.push('no_hevc=1');
+  fetch('/api/iptv/filters' + (fqs.length ? ('?' + fqs.join('&')) : '')).then(function(r){ return r.json(); }).then(function(f){
+    if (!f) return;
+    var gSel = document.getElementById('mchip-genre');
+    if (gSel && f.genres) {
+      var gk = Object.keys(f.genres).sort(function(a,b){ return (f.genres[b]||0) - (f.genres[a]||0); }).slice(0, 35);
+      gSel.innerHTML = '<option value="">Gênero: Todos</option>' + gk.map(function(k){
+        return '<option value="' + esc(k) + '"' + (k === _searchGenre ? ' selected' : '') + '>' + esc(k) + '</option>';
+      }).join('');
+    }
+    var ySel = document.getElementById('mchip-year');
+    if (ySel && f.years) {
+      var yk = Object.keys(f.years).sort(function(a,b){ return Number(b) - Number(a); }).slice(0, 25);
+      var hasRec = yk.some(function(y){ return Number(y) >= 2023; });
+      var hasCls = yk.some(function(y){ return Number(y) > 0 && Number(y) < 2000; });
+      var yOpts = '<option value="">Ano: Todos</option>';
+      if (hasRec) yOpts += '<option value="2023+"' + (_searchYear === '2023+' ? ' selected' : '') + '>Recentes (2023+)</option>';
+      if (hasCls) yOpts += '<option value="<2000"' + (_searchYear === '<2000' ? ' selected' : '') + '>Clássicos (&lt;2000)</option>';
+      yOpts += yk.map(function(y){
+        return '<option value="' + esc(y) + '"' + (String(y) === _searchYear ? ' selected' : '') + '>' + esc(y) + '</option>';
+      }).join('');
+      ySel.innerHTML = yOpts;
+    }
+  }).catch(function(){});
 }
 function onTargetChanged() {
   var sel = document.getElementById('targetSelect');
@@ -1365,6 +1458,9 @@ function runSearch(which) {
     if (_searchAudio) sqs += '&audio=' + encodeURIComponent(_searchAudio);
     if (_searchQual) sqs += '&qual=' + encodeURIComponent(_searchQual);
     if (_searchNoHevc) sqs += '&no_hevc=1';
+    if (_searchEpg) sqs += '&epg=1';
+    if (_searchGenre) sqs += '&genre=' + encodeURIComponent(_searchGenre);
+    if (_searchYear) sqs += '&year=' + encodeURIComponent(_searchYear);
   }
   fetch('/api/remote/search?' + sqs)
     .then(function(r){ return r.json(); })
@@ -1379,17 +1475,47 @@ function runSearch(which) {
         var tone = it.badge_tone || 'muted';
         var imgTag = it.thumbnail ? ('<img class="res-thumb" src="' + esc(it.thumbnail) + '" alt="" />') : '';
         var qBtn = (it.source !== 'iptv') ? ('<button type="button" class="btn-q-sm" onclick="queueSearchItem(\'' + which + '\',' + idx + ')">+Fila</button>') : '';
-        return '<div class="res-row">' +
-          '<div class="res-left">' + imgTag +
-            '<div style="min-width:0;"><div class="res-title">' + esc(it.title) + '</div>' +
-            '<div class="mono-badge ' + tone + '">' + esc(it.badge || it.meta || '') + '</div></div>' +
+        var infoBtn = (it.source === 'iptv' && !isMus && (it.mediaType === 'series' || it.mediaType === 'movie')) ? ('<button type="button" class="btn-q-sm" onclick="toggleMobileDetails(' + idx + ')">Info</button>') : '';
+        return '<div class="res-row" style="flex-direction:column;align-items:stretch;">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+            '<div class="res-left">' + imgTag +
+              '<div style="min-width:0;"><div class="res-title">' + esc(it.display_title || it.title) + '</div>' +
+              '<div class="mono-badge ' + tone + '">' + esc(it.badge || it.meta || '') + '</div></div>' +
+            '</div>' +
+            '<div class="res-acts">' + infoBtn + qBtn +
+              '<button type="button" class="btn-play-sm" onclick="playSearchItem(\'' + which + '\',' + idx + ')">▶ Tocar</button>' +
+            '</div>' +
           '</div>' +
-          '<div class="res-acts">' + qBtn +
-            '<button type="button" class="btn-play-sm" onclick="playSearchItem(\'' + which + '\',' + idx + ')">▶ Tocar</button>' +
-          '</div>' +
+          '<div id="mobResInfo-' + idx + '" class="res-info" style="display:none;"></div>' +
         '</div>';
       }).join('');
     }).catch(function(){ box.innerHTML = '<div class="now-meta">Erro ao buscar.</div>'; });
+}
+function toggleMobileDetails(idx) {
+  var it = _searchResults[idx];
+  var box = document.getElementById('mobResInfo-' + idx);
+  if (!it || !box) return;
+  if (box.style.display === 'block') { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  function renderD(det) {
+    var meta = [];
+    if (det.rating > 0) meta.push('★ ' + det.rating);
+    if (det.year > 0) meta.push(String(det.year));
+    if (det.duration) meta.push(det.duration);
+    if (det.tmdbGenre || det.genre) meta.push(det.tmdbGenre || det.genre);
+    var trBtn = det.trailerId ? (' <button type="button" class="btn-q-sm" style="margin-top:4px;" onclick="playMobileTrailer(\'' + esc(det.trailerId) + '\',\'' + esc((det.showTitle || det.title || 'Trailer').replace(/\'/g,'')) + '\')">▶ Ver Trailer na TV</button>') : '';
+    box.innerHTML = (meta.length ? ('<div style="color:var(--primary);font-weight:600;margin-bottom:3px;">' + esc(meta.join(' • ')) + '</div>') : '') +
+      '<div>' + esc(det.plot || det.showPlot || 'Sem sinopse disponível.') + '</div>' + trBtn;
+  }
+  if (it.plot || it.trailerId) { renderD(it); return; }
+  box.innerHTML = 'Carregando detalhes...';
+  fetch('/api/iptv/details?id=' + encodeURIComponent(it.id || '') + '&kind=' + encodeURIComponent(it.mediaType || ''))
+    .then(function(r){ return r.json(); })
+    .then(function(d){ if (d && d.found) { it.plot = d.plot || d.showPlot || ''; it.trailerId = d.trailerId || ''; it.rating = d.rating || it.rating; it.duration = d.duration || it.duration; it.tmdbGenre = d.tmdbGenre || ''; renderD(d); } else renderD(it); })
+    .catch(function(){ box.innerHTML = 'Não foi possível carregar os detalhes.'; });
+}
+function playMobileTrailer(vid, title) {
+  postCommand({ cmd: 'play_youtube', videoId: vid, url: 'https://www.youtube.com/watch?v=' + vid, title: 'Trailer • ' + title, media_type: 'video', play_now: true }, 'Abrindo trailer na TV!');
 }
 function playSearchItem(which, idx) {
   var it = ((which === 'music') ? _musResults : _searchResults)[idx];
@@ -1639,6 +1765,7 @@ function mobServerSync() {
 
 refreshRemoteState();
 loadDevices();
+loadMobileFilterFacets();
 setInterval(function(){
   refreshRemoteState();
   if (_pane === 'server') loadServerPane();

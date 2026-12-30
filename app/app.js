@@ -239,6 +239,11 @@ var Main = {
     iptvMediaType: "",
     iptvAudio: "",
     iptvNoHevc: false,
+    iptvGenre: "",
+    iptvYear: "",
+    iptvOnlyEpg: false,
+    iptvFilterFacets: null,
+    iptvFilterFacetsAt: 0,
     iptvFavoritesCount: 0,
     hideUnstable: false,
     knownIptvVersion: 0,
@@ -1794,12 +1799,132 @@ var Main = {
     isSeriesEpisode: function(meta) {
         if (!meta || this.castMode || meta.source === "files") return false;
         var title = String(meta.title || "");
-        var hasEp = /(?:[ST]\d{1,2}\s*E\d{1,3}|\b\d{1,2}\s*x\s*\d{1,3}|\b(?:ep\.?|epis[oó]dio)\s*\d+)/i.test(title);
+        var hasEp = /(?:[ST]\d{1,2}\s*E\d{1,4}|\b\d{1,2}\s*x\s*\d{1,4}|\b(?:ep\.?|epis[oó]dio)\s*\d+)/i.test(title);
         if (!hasEp) return false;
-        if (meta.isVod) return true;
+        if (meta.isVod || meta.kind === "series" || meta.mediaType === "series") return true;
         if (/s[eé]rie|series|novela|anime|dorama/i.test(meta.group || "")) return true;
         if (/\/series\//i.test(meta.url || meta.streamUrl || "")) return true;
         return false;
+    },
+
+    cleanDisplayTitle: function(title) {
+        var s = String(title || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "");
+        return s.replace(/^[+\-•]+\s+/, "") || s;
+    },
+
+    parseEpisodeTitle: function(rawTitle) {
+        var s = String(rawTitle || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "");
+        if (!s) return null;
+        var clean = s.replace(/^[+\-•]+\s+/, "").replace(/^\s+|\s+$/g, "");
+        var m, prefix = "", season = 0, episode = 0, rest = "";
+
+        m = clean.match(/\b([ST])(\d{1,2})\s*E(\d{1,4})\b/i);
+        if (m) {
+            season = parseInt(m[2], 10);
+            episode = parseInt(m[3], 10);
+            prefix = clean.slice(0, m.index);
+            rest = clean.slice(m.index + m[0].length);
+        } else {
+            m = clean.match(/\b(\d{1,2})\s*x\s*(\d{1,4})\b/i);
+            if (m) {
+                season = parseInt(m[1], 10);
+                episode = parseInt(m[2], 10);
+                prefix = clean.slice(0, m.index);
+                rest = clean.slice(m.index + m[0].length);
+            } else {
+                m = clean.match(/\b(?:ep\.?|epis[oó]dio)\s*(\d{1,4})\b/i);
+                if (m) {
+                    season = 0;
+                    episode = parseInt(m[1], 10);
+                    prefix = clean.slice(0, m.index);
+                    rest = clean.slice(m.index + m[0].length);
+                }
+            }
+        }
+        if (!m || !episode) return null;
+
+        var showName = prefix.replace(/[\s\-–—:|•(\[]+$/, "").replace(/^\s+|\s+$/g, "");
+        var epName = rest
+            .replace(/^[\s\-–—:|•\])]+/, "")
+            .replace(/^(?:[\[(](?:LEG|DUB|DUAL|HD|FHD|4K|UHD|SD|\d{3,4}p)[\])]\s*)+/i, "")
+            .replace(/^[\s\-–—:|•\])]+/, "")
+            .replace(/\s+/g, " ")
+            .replace(/^\s+|\s+$/g, "");
+        if (/^(?:[\[(](?:LEG|DUB|DUAL|HD|FHD|4K|UHD|SD|\d{3,4}p)[\])]\s*)+$/i.test(epName)) {
+            epName = "";
+        }
+        if (epName && showName && this.normTitle(epName) === this.normTitle(showName)) {
+            epName = "";
+        }
+
+        var padS = (season > 0) ? ((season < 10 ? "0" : "") + season) : "";
+        var padE = (episode < 10 ? "0" : "") + episode;
+        var code = season > 0 ? ("S" + padS + "E" + padE) : ("Ep. " + padE);
+        return {
+            showName: showName || clean,
+            season: season,
+            episode: episode,
+            padE: padE,
+            code: code,
+            epName: epName
+        };
+    },
+
+    formatCardDisplay: function(it, insideShow) {
+        if (!it) return { title: "Sem título", sub: "", epBadge: "", ep: null };
+        var rawTitle = it.title || "Sem título";
+        var baseSub = it.nowProgram || it.sub || "";
+        if (it.isShow) {
+            var showParts = [];
+            if (baseSub) showParts.push(baseSub);
+            if (it.rating > 0) showParts.push("★ " + it.rating);
+            if (it.year > 0) showParts.push(String(it.year));
+            return {
+                title: this.cleanDisplayTitle(rawTitle) || "Sem título",
+                sub: showParts.join(" · "),
+                epBadge: "",
+                ep: null
+            };
+        }
+        var isEp = !!(insideShow || this.isSeriesEpisode(it) || it.kind === "series" || it.mediaType === "series");
+        var ep = isEp ? this.parseEpisodeTitle(rawTitle) : null;
+        if (ep) {
+            if (insideShow) {
+                var epTitle = ep.epName
+                    ? ep.epName
+                    : ("Episódio " + ep.padE);
+                var subParts = [ep.code];
+                if (it.rating > 0) subParts.push("★ " + it.rating);
+                if (it.year > 0) subParts.push(String(it.year));
+                else if (it.group) subParts.push(it.group);
+                else if (it.sub) subParts.push(it.sub);
+                return {
+                    title: epTitle,
+                    sub: subParts.join(" · "),
+                    epBadge: ep.code,
+                    ep: ep
+                };
+            }
+            return {
+                title: ep.showName,
+                sub: ep.code + (ep.epName ? (" · " + ep.epName) : (it.sub ? (" · " + it.sub) : "")),
+                epBadge: "SÉRIE · " + ep.code,
+                ep: ep
+            };
+        }
+        var vodSub = baseSub;
+        if (it.isVod && !it.nowProgram) {
+            var vp = [];
+            if (it.rating > 0) vp.push("★ " + it.rating);
+            if (baseSub) vp.push(baseSub);
+            if (vp.length) vodSub = vp.join(" · ");
+        }
+        return {
+            title: this.cleanDisplayTitle(rawTitle) || "Sem título",
+            sub: vodSub,
+            epBadge: "",
+            ep: null
+        };
     },
 
     matchesChannelMeta: function(a, b) {
@@ -1959,12 +2084,51 @@ var Main = {
         var mtype = opts.type != null ? opts.type : (this.iptvMediaType || "");
         var audio = opts.audio != null ? opts.audio : (this.iptvAudio || "");
         var noHevc = opts.noHevc != null ? !!opts.noHevc : !!this.iptvNoHevc;
+        var genre = opts.genre != null ? opts.genre : (this.iptvGenre || "");
+        var year = opts.year != null ? opts.year : (this.iptvYear || "");
+        var onlyEpg = opts.epg != null ? !!opts.epg : !!this.iptvOnlyEpg;
+        if (opts.cat && opts.cat !== "Todas") qstr += "&cat=" + encodeURIComponent(opts.cat);
         if (qualName && qualName !== "Todas") qstr += "&qual=" + encodeURIComponent(qualName);
         if (!opts.skipType && mtype) qstr += "&type=" + encodeURIComponent(mtype);
         if (audio) qstr += "&audio=" + encodeURIComponent(audio);
         if (noHevc) qstr += "&no_hevc=1";
+        if (genre) qstr += "&genre=" + encodeURIComponent(genre);
+        if (year) qstr += "&year=" + encodeURIComponent(year);
+        if (!opts.skipEpg && onlyEpg && (!mtype || mtype === "live")) qstr += "&epg=1";
         if (this.hideUnstable) qstr += "&hide_unstable=1";
         return qstr;
+    },
+
+    loadIptvFilterFacets: function(opts, cb) {
+        if (typeof opts === "function") {
+            cb = opts;
+            opts = {};
+        }
+        opts = opts || {};
+        if (!this.iptvScopedFacetsCache) this.iptvScopedFacetsCache = {};
+        var qs = this.buildIptvFilterQuery(opts);
+        if (opts.facet) qs += "&facet=" + encodeURIComponent(opts.facet);
+        var now = new Date().getTime();
+        var cached = this.iptvScopedFacetsCache[qs];
+        if (cached && (now - cached.at) < 120000) {
+            if (typeof cb === "function") cb(cached.data);
+            return;
+        }
+        var self = this;
+        this.xhrGet(PROXY_URL + "/api/iptv/filters?_t=" + now + qs, function(st, txt) {
+            var data = {};
+            if (st === 200) {
+                try {
+                    data = JSON.parse(txt) || {};
+                    self.iptvScopedFacetsCache[qs] = { at: new Date().getTime(), data: data };
+                    if (!qs) {
+                        self.iptvFilterFacets = data;
+                        self.iptvFilterFacetsAt = new Date().getTime();
+                    }
+                } catch (e) {}
+            }
+            if (typeof cb === "function") cb(data);
+        });
     },
 
     mapIptvArray: function(list) {
@@ -2012,6 +2176,14 @@ var Main = {
                 epgProgress: ch.epgProgress || 0,
                 epgBadge: epgLine,
                 sub: subTxt,
+                duration: ch.duration || "",
+                durationSecs: ch.durationSecs || 0,
+                rating: ch.rating || 0,
+                plot: ch.plot || "",
+                tmdbGenre: ch.tmdbGenre || "",
+                trailerId: ch.trailerId || "",
+                releaseDate: ch.releaseDate || "",
+                backdrop: ch.backdrop ? this.withSessionUrl(PROXY_URL + ch.backdrop) : "",
                 thumb: (ch.watchSec > 0 && ch.id) ? this.withSessionUrl(PROXY_URL + "/api/iptv/thumb/" + ch.id) : (ch.logo ? this.withSessionUrl(PROXY_URL + ch.logo) : (ch.id ? this.withSessionUrl(PROXY_URL + "/api/iptv/thumb/" + ch.id) : "")),
                 fallbackThumb: ch.logo ? this.withSessionUrl(PROXY_URL + ch.logo) : "",
                 streamUrl: PROXY_URL + ch.streamPath
@@ -2113,10 +2285,11 @@ var Main = {
             if (it.watched) {
                 mediaHtml += '<span class="badge-watched">VISTO</span>';
             }
+            var dispG = this.formatCardDisplay(it, false);
             html += '<div id="card-' + i + '" class="card" onclick="Main.playCard(' + i + ');">' +
                 '<div class="card-thumb-box">' + mediaHtml + '</div>' +
-                '<div class="card-title">' + this.esc(it.title) + '</div>' +
-                '<div class="card-sub">' + this.esc(it.sub) + '</div>' +
+                '<div class="card-title">' + this.esc(dispG.title) + '</div>' +
+                '<div class="card-sub">' + this.esc(dispG.sub) + '</div>' +
                 '</div>';
         }
         grid.style.top = "0px";
@@ -3628,17 +3801,26 @@ var Main = {
     },
 
     osdBottomIds: function() {
-        return this.isLiveChannel()
-            ? ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn", "osdEpgBtn", "osdFavBtn"]
-            : ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn"];
+        if (this.isLiveChannel()) {
+            return ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn", "osdEpgBtn", "osdFavBtn"];
+        }
+        if (!this.castMode && this.currentChannelMeta && this.currentChannelMeta.source === "iptv") {
+            return ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn", "osdEpgBtn"];
+        }
+        return ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdStopBtn"];
     },
 
     updateOsdFocusUI: function() {
         var isLive = this.isLiveChannel();
+        var isVodIptv = !isLive && !this.castMode && !!(this.currentChannelMeta && this.currentChannelMeta.source === "iptv");
         var isSeries = !isLive && this.isSeriesEpisode(this.currentChannelMeta);
         var epgBtn = document.getElementById("osdEpgBtn");
         var favBtn = document.getElementById("osdFavBtn");
-        if (epgBtn) epgBtn.style.display = isLive ? "inline-block" : "none";
+        if (epgBtn) {
+            epgBtn.style.display = (isLive || isVodIptv) ? "inline-block" : "none";
+            var epgSpan = epgBtn.getElementsByTagName("span")[0];
+            if (epgSpan) epgSpan.innerHTML = isLive ? "Guia EPG" : "Sinopse";
+        }
         if (favBtn) favBtn.style.display = isLive ? "inline-block" : "none";
 
         var prevLbl = document.getElementById("osdChPrevLabel");
@@ -3771,6 +3953,12 @@ var Main = {
 
     openEpgGuide: function() {
         if (!this.isLiveChannel()) {
+            if (!this.castMode && this.currentChannelMeta && this.currentChannelMeta.source === "iptv" && window.UI && UI.openItemDetails) {
+                var osd = document.getElementById("playerOsd");
+                if (osd) osd.style.display = "none";
+                UI.openItemDetails(this.currentChannelMeta);
+                return;
+            }
             this.openSideMenu();
             return;
         }
@@ -3915,21 +4103,28 @@ var Main = {
             (b.indexOf("YOUTUBE") !== -1 ? " mc-badge-yt" :
              (b.indexOf("MÚSICA") !== -1 || b.indexOf("MUSICA") !== -1 ? " mc-badge-yellow" :
               (b.indexOf("AO VIVO") !== -1 ? "" : " mc-badge-blue")));
-        document.getElementById("osdTitle").innerHTML = this.esc(title || "Reproduzindo");
+        var meta = this.currentChannelMeta;
+        var epOsd = (!this.castMode && meta && this.isSeriesEpisode(meta)) ? this.parseEpisodeTitle(meta.title || title) : null;
+        var dispTitle = epOsd
+            ? (epOsd.epName ? (epOsd.code + " · " + epOsd.epName) : (epOsd.showName + " · " + epOsd.code))
+            : this.cleanDisplayTitle(title || "Reproduzindo");
+        document.getElementById("osdTitle").innerHTML = this.esc(dispTitle || "Reproduzindo");
         document.getElementById("osdState").innerHTML = this.esc(stateLabel || "");
         document.getElementById("osdState").className = "mc-po-status";
-        var meta = this.currentChannelMeta;
         var chEl = document.getElementById("osdChannel");
         if (chEl) {
-            var chName = (meta && (meta.title || meta.name)) || "";
+            var chName = epOsd ? epOsd.showName : this.cleanDisplayTitle((meta && (meta.title || meta.name)) || "");
             if (!chName && this.castMode && this.activeCastItem) chName = this.activeCastItem.channel || "";
             chEl.innerHTML = this.esc(chName || "");
         }
         var metaEl = document.getElementById("osdMeta");
         if (metaEl) {
             var qual = (meta && meta.quality) ? meta.quality : (qualLabel || "");
-            var dur = (this.castMode && this.activeCastItem && this.activeCastItem.duration) ? (" • " + this.activeCastItem.duration) : "";
-            metaEl.innerHTML = this.esc((qual || "AUTO") + dur);
+            var dur = "";
+            if (this.castMode && this.activeCastItem && this.activeCastItem.duration) dur = " • " + this.activeCastItem.duration;
+            else if (meta && meta.duration) dur = " • " + meta.duration;
+            var rat = (meta && meta.rating > 0) ? (" • ★ " + meta.rating) : "";
+            metaEl.innerHTML = this.esc((qual || "AUTO") + dur + rat);
         }
         var pEl = document.getElementById("osdProgress");
         if (pEl) {
@@ -3946,7 +4141,14 @@ var Main = {
             liveR.innerHTML = this.isLiveChannel() ? this.esc((meta && meta.nowTimeRange) ? meta.nowTimeRange : "AO VIVO") : (this.castMode ? "YOUTUBE" : "ARQUIVO");
         }
         var epgEl = document.getElementById("osdEpg");
-        if (epgEl) epgEl.innerHTML = "";
+        if (epgEl) {
+            if (epOsd) {
+                var epgTxt = epOsd.showName + ((meta && meta.group) ? (" • " + meta.group) : "");
+                epgEl.innerHTML = this.esc(epgTxt);
+            } else {
+                epgEl.innerHTML = "";
+            }
+        }
         if (meta && typeof meta.isFavorite !== "boolean") {
             meta.isFavorite = !!(meta.watchSec > 0 || meta.watchLabel);
         }
@@ -7162,6 +7364,8 @@ var Main = {
                 }
                 media += '<div class="mc-card-shade"></div>';
 
+                var inSeriesSec = !!(activeSec && activeSec.kind === "series_eps");
+                var disp = this.formatCardDisplay(it, inSeriesSec);
                 var badges = "";
                 if (isCur) {
                     badges += '<span class="mc-card-badge playing">&#9654; NO AR</span>';
@@ -7171,6 +7375,8 @@ var Main = {
                     badges += '<span class="mc-card-badge">MUSICA</span>';
                 } else if (it.source === "files") {
                     badges += '<span class="mc-card-badge">ARQUIVO</span>';
+                } else if (disp.epBadge) {
+                    badges += '<span class="mc-card-badge vod">' + this.esc(disp.epBadge) + '</span>';
                 } else if (this.isSeriesEpisode(it)) {
                     badges += '<span class="mc-card-badge vod">SÉRIE</span>';
                 } else if (it.isVod) {
@@ -7187,11 +7393,11 @@ var Main = {
                     badges += '<span class="mc-card-badge dur">' + this.esc(it.quality) + '</span>';
                 }
 
-                var subTxt = it.nowProgram ? ("Agora: " + it.nowProgram) : (it.sub || "");
+                var subTxt = it.nowProgram ? ("Agora: " + it.nowProgram) : disp.sub;
                 html += '<div class="' + cls + '" onclick="Main.selectSideItem(' + i + ');">' +
                     media + badges +
                     '<div class="mc-card-text">' +
-                    '<div class="mc-card-title">' + this.esc(it.title || "Sem titulo") + '</div>' +
+                    '<div class="mc-card-title">' + this.esc(disp.title || "Sem titulo") + '</div>' +
                     '<div class="mc-card-sub">' + this.esc(subTxt) + '</div>' +
                     '</div></div>';
             }
