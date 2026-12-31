@@ -57,7 +57,7 @@ def strip_js_comments(src: str) -> str:
                     break
             prev_word = ""
             if prev and (prev.isalnum() or prev in "_$"):
-                tail = "".join(out).rstrip()
+                tail = "".join(out[-64:]).rstrip()
                 m = re.search(r"([A-Za-z_$][A-Za-z0-9_$]*)$", tail)
                 prev_word = m.group(1) if m else ""
             regex_ok = (not prev) or prev in "(,=:[!&|?{};+-*%<>~^" or prev_word in KEYWORD_BEFORE_REGEX

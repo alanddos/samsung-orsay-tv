@@ -89,7 +89,7 @@ def strip_js_comments(src: str) -> str:
                     break
             prev_word = ""
             if prev and (prev.isalnum() or prev in "_$"):
-                tail = "".join(out).rstrip()
+                tail = "".join(out[-64:]).rstrip()
                 m = re.search(r"([A-Za-z_$][A-Za-z0-9_$]*)$", tail)
                 prev_word = m.group(1) if m else ""
             regex_ok = (
@@ -332,9 +332,35 @@ def get_manifest(app_dir: Optional[Path] = None) -> Dict[str, Any]:
     return dict(bundle["manifest"])
 
 
+_VERSION_CACHE: Dict[str, Tuple[Tuple[Tuple[str, int, int], ...], str]] = {}
+
+
 def current_version(app_dir: Optional[Path] = None) -> str:
-    bundle = _get_cached_bundle(app_dir)
-    return str(bundle["manifest"]["version"]) if bundle else ""
+    """Return deterministic content hash version in ~2ms without minifying JS/CSS."""
+    root = resolve_app_dir(app_dir)
+    if not root:
+        return ""
+    stat_sig = _compute_stat_sig(root)
+    key = str(root)
+    with _CACHE_LOCK:
+        cached_b = _BUNDLE_CACHE.get(key)
+        if cached_b and cached_b.get("sig") == stat_sig:
+            return str(cached_b["manifest"]["version"])
+        cached_v = _VERSION_CACHE.get(key)
+        if cached_v and cached_v[0] == stat_sig:
+            return cached_v[1]
+    hasher = hashlib.sha1()
+    for rel in _CORE_FILES:
+        fp = root / rel
+        txt = fp.read_text(encoding="utf-8", errors="ignore") if fp.is_file() else ""
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(txt.encode("utf-8"))
+        hasher.update(b"\0")
+    ver = f"app-{hasher.hexdigest()[:10]}"
+    with _CACHE_LOCK:
+        _VERSION_CACHE[key] = (stat_sig, ver)
+    return ver
 
 
 def get_asset(name: str, app_dir: Optional[Path] = None) -> Optional[str]:
