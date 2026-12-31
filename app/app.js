@@ -3885,11 +3885,19 @@ var Main = {
         var favBtn = document.getElementById("osdFavBtn");
         if (epgBtn) {
             epgBtn.style.display = (isLive || isVodIptv) ? "inline-block" : "none";
+            var epgTxt = isLive ? "Guia EPG" : "Sinopse";
+            epgBtn.title = epgTxt;
             var epgSpan = epgBtn.getElementsByTagName("span")[0];
-            if (epgSpan) epgSpan.innerHTML = isLive ? "Guia EPG" : "Sinopse";
+            if (epgSpan) epgSpan.innerHTML = epgTxt;
         }
         if (favBtn) favBtn.style.display = isLive ? "inline-block" : "none";
 
+        var prevBtn = document.getElementById("osdChPrevBtn");
+        var nextBtn = document.getElementById("osdChNextBtn");
+        var prevTxt = isSeries ? "Episódio anterior" : (isLive ? "Canal anterior" : "Anterior");
+        var nextTxt = isSeries ? "Próximo episódio" : (isLive ? "Próximo canal" : "Próximo");
+        if (prevBtn) prevBtn.title = prevTxt;
+        if (nextBtn) nextBtn.title = nextTxt;
         var prevLbl = document.getElementById("osdChPrevLabel");
         var nextLbl = document.getElementById("osdChNextLabel");
         if (prevLbl) prevLbl.innerHTML = isSeries ? "Ep. ant." : (isLive ? "CH-" : "Anterior");
@@ -4551,21 +4559,42 @@ var Main = {
         this.xhrPost(PROXY_URL + "/api/iptv/resume", payload, function() {});
     },
 
-    fetchMediaDuration: function(meta) {
+    fetchMediaDuration: function(meta, attempt) {
         if (!meta || this.castMode) return;
         var url = meta.url || "";
         if (!url) return;
         var b64 = this.safeB64(url);
         if (!b64) return;
+        var retryIdx = parseInt(attempt || 0, 10) || 0;
         var self = this;
         this.xhrGet(PROXY_URL + "/api/iptv/duration?b64=" + encodeURIComponent(b64), function(st, txt) {
-            if (st !== 200) return;
+            if (self.view !== "player" || !self.currentChannelMeta || (self.currentChannelMeta.url || "") !== url) return;
             var d = 0;
-            try { d = parseFloat((JSON.parse(txt) || {}).duration || 0); } catch (e) {}
-            if (d > 0 && self.currentChannelMeta && (self.currentChannelMeta.url || "") === url) {
+            if (st === 200) {
+                try { d = parseFloat((JSON.parse(txt) || {}).duration || 0); } catch (e) {}
+            }
+            if (d > 0) {
                 self.mediaDuration = d;
                 self.mediaDurationUrl = url;
                 self.updateVodTimeDisplay();
+                return;
+            }
+            if (!(self.mediaDuration > 0) && retryIdx < 4) {
+                var delays = [2500, 5000, 8000, 12000];
+                if (self._durationTimer) clearTimeout(self._durationTimer);
+                self._durationTimer = setTimeout(function() {
+                    self._durationTimer = null;
+                    if (self.view === "player" && self.currentChannelMeta && (self.currentChannelMeta.url || "") === url && !(self.mediaDuration > 0)) {
+                        var vd = self.videoEl ? self.videoEl.duration : 0;
+                        if (isFinite(vd) && vd > 30) {
+                            self.mediaDuration = vd;
+                            self.mediaDurationUrl = url;
+                            self.updateVodTimeDisplay();
+                        } else {
+                            self.fetchMediaDuration(meta, retryIdx + 1);
+                        }
+                    }
+                }, delays[retryIdx] || 8000);
             }
         });
     },
@@ -4842,7 +4871,7 @@ var Main = {
         this.currentChannelMeta = meta || null;
         var metaUrl = (meta && meta.url) ? meta.url : "";
         if (!metaUrl || metaUrl !== this.mediaDurationUrl) {
-            this.mediaDuration = 0;
+            this.mediaDuration = (meta && typeof meta.durationSecs === "number" && meta.durationSecs > 30) ? meta.durationSecs : 0;
             this.mediaDurationUrl = metaUrl;
         }
         if (!this.castMode && this.isResumableItem(meta) && !(this.mediaDuration > 0 && metaUrl === this.mediaDurationUrl)) {
@@ -4857,10 +4886,10 @@ var Main = {
                         Main.mediaDurationUrl = metaDur.url || "";
                         Main.updateVodTimeDisplay();
                     } else {
-                        Main.fetchMediaDuration(metaDur);
+                        Main.fetchMediaDuration(metaDur, 0);
                     }
                 }
-            }, IS_WEB_PREVIEW ? 8500 : 120);
+            }, (IS_WEB_PREVIEW && nativeDirectVod) ? 8500 : (IS_WEB_PREVIEW ? 1500 : 120));
         }
         if (!this.castMode && meta && meta.kind === "direct_ts" && meta.source !== "files" && typeof UI !== "undefined" && UI.rememberIptv) {
             var rem = {};
@@ -6397,6 +6426,7 @@ var Main = {
         if (lbl) lbl.innerHTML = paused ? "Reproduzir" : "Pausar";
         var btn = document.getElementById("osdPauseBtn");
         if (btn) {
+            btn.title = paused ? "Reproduzir" : "Pausar";
             var use = btn.getElementsByTagName("use")[0];
             if (use) use.setAttribute("xlink:href", paused ? "#i-play" : "#i-pause");
         }
@@ -7759,6 +7789,7 @@ var Main = {
                 self.stopPausedBufferFill(true);
             }
             self._liveSessionStarted = true;
+            var firstStart = !self.hasStartedPlaying;
             self.hasStartedPlaying = true;
             self.streamEnded = false;
             self.isPaused = false;
@@ -7766,6 +7797,9 @@ var Main = {
             self._vodNaturallyEnded = false;
             self.hideLoadingPanel();
             document.getElementById("osdState").innerHTML = "REPRODUZINDO";
+            if (firstStart && !self.sideMenuOpen && !self.epgGuideOpen && !self.offlinePromptOpen) {
+                self.showOsd();
+            }
         });
         this.videoEl.addEventListener("stalled", function() {
             logToPC("video_stalled");

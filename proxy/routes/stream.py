@@ -298,6 +298,7 @@ def _select_upstream_url(
 _duration_lock = threading.Lock()
 _duration_cache: Dict[str, Tuple[float, float]] = {}
 _codec_cache: Dict[str, Tuple[str, str, float]] = {}
+_probe_inflight: Dict[str, threading.Event] = {}
 
 _vod_status_lock = threading.Lock()
 _dead_vod_cache: Dict[str, Tuple[float, int]] = {}
@@ -470,10 +471,24 @@ def _is_direct_browser_vod_url(url: str) -> bool:
 def _probe_vod_codecs(url: str, timeout: float = 10.0) -> Tuple[str, str]:
     """Return cached (video_codec, audio_codec) for a VOD URL via ffprobe."""
     now = time.time()
+    wait_ev: Optional[threading.Event] = None
+    own_ev: Optional[threading.Event] = None
     with _duration_lock:
         cached = _codec_cache.get(url)
-    if cached and (now - cached[2]) < 6 * 3600:
-        return cached[0], cached[1]
+        if cached and (now - cached[2]) < 6 * 3600:
+            return cached[0], cached[1]
+        wait_ev = _probe_inflight.get(url)
+        if wait_ev is None:
+            own_ev = threading.Event()
+            _probe_inflight[url] = own_ev
+    if wait_ev is not None:
+        wait_ev.wait(timeout=min(12.0, float(timeout or 10.0)))
+        now2 = time.time()
+        with _duration_lock:
+            cached2 = _codec_cache.get(url)
+            if cached2 and (now2 - cached2[2]) < 6 * 3600:
+                return cached2[0], cached2[1]
+        return "", ""
     v_codec, a_codec = "", ""
     try:
         out = subprocess.check_output(
@@ -507,6 +522,12 @@ def _probe_vod_codecs(url: str, timeout: float = 10.0) -> Tuple[str, str]:
             pass
     except Exception:
         return "", ""
+    finally:
+        if own_ev is not None:
+            with _duration_lock:
+                if _probe_inflight.get(url) is own_ev:
+                    _probe_inflight.pop(url, None)
+            own_ev.set()
     if v_codec or a_codec:
         with _duration_lock:
             _codec_cache[url] = (v_codec, a_codec, now)
@@ -1721,7 +1742,7 @@ def _get_or_create_relay(
 
 @stream_bp.route('/api/iptv/duration', methods=['GET'])
 def media_duration():
-    """Return the real total duration of a VOD URL (for resume/end detection)."""
+    """Return the real total duration of a VOD URL (sharing in-flight probe & retrying transient timeouts)."""
     try:
         url = base64.b64decode(request.args.get('b64') or '').decode('utf-8')
     except Exception:
@@ -1730,34 +1751,49 @@ def media_duration():
     if not url:
         return jsonify({"duration": 0}), 200
     now = time.time()
+    wait_ev: Optional[threading.Event] = None
     with _duration_lock:
         cached = _duration_cache.get(url)
-    if cached and (now - cached[1]) < 6 * 3600:
-        return jsonify({"duration": cached[0]}), 200
-    duration = 0.0
-    try:
-        out = subprocess.check_output(
-            [
-                "ffprobe", "-v", "error",
-                "-user_agent", _VOD_BROWSER_UA,
-                "-rw_timeout", "4500000",
-                "-probesize", "500000",
-                "-analyzeduration", "1000000",
-                "-show_entries", "format=duration",
-                "-of", "default=nw=1:nk=1",
-                url,
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=6,
-        ).decode("utf-8", errors="ignore").strip()
-        value = float((out.splitlines() or ["0"])[0])
-        if 0 < value < 24 * 3600:
-            duration = round(value, 1)
-    except Exception:
-        duration = 0.0
-    if duration > 0:
+        if cached and (now - cached[1]) < 6 * 3600:
+            return jsonify({"duration": cached[0]}), 200
+        wait_ev = _probe_inflight.get(url)
+    if wait_ev is not None:
+        wait_ev.wait(timeout=10.5)
+        now2 = time.time()
         with _duration_lock:
-            _duration_cache[url] = (duration, now)
+            cached2 = _duration_cache.get(url)
+        if cached2 and (now2 - cached2[1]) < 6 * 3600:
+            return jsonify({"duration": cached2[0]}), 200
+
+    duration = 0.0
+    for attempt in range(2):
+        try:
+            out = subprocess.check_output(
+                [
+                    "ffprobe", "-v", "error",
+                    "-user_agent", _VOD_BROWSER_UA,
+                    "-rw_timeout", "8000000",
+                    "-probesize", "1200000",
+                    "-analyzeduration", "1500000",
+                    "-show_entries", "format=duration",
+                    "-of", "default=nw=1:nk=1",
+                    url,
+                ],
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            ).decode("utf-8", errors="ignore").strip()
+            value = float((out.splitlines() or ["0"])[0])
+            if 0 < value < 24 * 3600:
+                duration = round(value, 1)
+                break
+        except Exception:
+            duration = 0.0
+        if attempt == 0:
+            _sleep(0.8)
+    if duration > 0:
+        now_done = time.time()
+        with _duration_lock:
+            _duration_cache[url] = (duration, now_done)
             if len(_duration_cache) > 500:
                 oldest = sorted(_duration_cache.items(), key=lambda kv: kv[1][1])[:100]
                 for key, _ in oldest:

@@ -1363,6 +1363,38 @@ class StreamDeviceTests(unittest.TestCase):
         mock_pass.assert_not_called()
         self.assertTrue(mock_fmp4.call_args.kwargs.get("night_mode"))
 
+    def test_media_duration_retries_transient_failure_and_uses_cache(self):
+        import base64
+        import subprocess
+        from flask import Flask
+
+        vod_url = "https://cdn.example.com/series/retry_dur_ep03.mp4"
+        b64 = base64.b64encode(vod_url.encode("utf-8")).decode("ascii")
+        with stream_mod._duration_lock:
+            stream_mod._duration_cache.pop(vod_url, None)
+
+        test_app = Flask("durtest")
+        test_app.register_blueprint(stream_mod.stream_bp)
+
+        calls = [0]
+
+        def _fake_check_output(cmd, **kw):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            return b"1430.21\n"
+
+        with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
+             mock.patch("routes.stream.subprocess.check_output", side_effect=_fake_check_output), \
+             mock.patch("routes.stream._sleep"):
+            with test_app.test_client() as client:
+                r1 = client.get(f"/api/iptv/duration?b64={b64}")
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.get_json()["duration"], 1430.2)
+                r2 = client.get(f"/api/iptv/duration?b64={b64}")
+                self.assertEqual(r2.get_json()["duration"], 1430.2)
+        self.assertEqual(calls[0], 2)
+
     @staticmethod
     def _encode_pes_ts_field(marker_hi: int, val: int) -> bytes:
         val &= (1 << 33) - 1

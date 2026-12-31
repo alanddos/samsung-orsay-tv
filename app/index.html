@@ -308,7 +308,7 @@
             <div class="mc-po-top">
                 <div class="mc-po-top-head">
                     <div class="mc-po-top-left">
-                        <span class="mc-po-voltar" id="osdVoltarBtn" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-back"></use></svg><span>Voltar</span></span>
+                        <span class="mc-po-voltar" id="osdVoltarBtn" title="Voltar" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-back"></use></svg><span>Voltar</span></span>
                         <span class="mc-badge-live" id="osdType">AO VIVO</span>
                         <span class="mc-po-channel" id="osdChannel">Canal</span>
                         <span class="mc-po-meta" id="osdMeta"></span>
@@ -337,10 +337,10 @@
                 </div>
                 <div class="mc-po-controls">
                     <div class="mc-po-cleft">
-                        <span class="mc-po-ctl" id="osdChPrevBtn" onclick="Main.zapRelative(-1);"><svg class="ic"><use xlink:href="#i-prev"></use></svg><span id="osdChPrevLabel">CH-</span></span>
-                        <span class="mc-po-ctl mc-po-play" id="osdPauseBtn" onclick="Main.togglePlayPause();"><svg class="ic"><use xlink:href="#i-pause"></use></svg><span id="osdPlayLabel">Pausar</span></span>
-                        <span class="mc-po-ctl chplus" id="osdChNextBtn" onclick="Main.zapRelative(1);"><span id="osdChNextLabel">CH+</span><svg class="ic"><use xlink:href="#i-next"></use></svg></span>
-                        <span class="mc-po-icon" id="osdStopBtn" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-stop"></use></svg></span>
+                        <span class="mc-po-ctl" id="osdChPrevBtn" title="Anterior" onclick="Main.zapRelative(-1);"><svg class="ic"><use xlink:href="#i-prev"></use></svg><span id="osdChPrevLabel">CH-</span></span>
+                        <span class="mc-po-ctl mc-po-play" id="osdPauseBtn" title="Pausar" onclick="Main.togglePlayPause();"><svg class="ic"><use xlink:href="#i-pause"></use></svg><span id="osdPlayLabel">Pausar</span></span>
+                        <span class="mc-po-ctl chplus" id="osdChNextBtn" title="Próximo" onclick="Main.zapRelative(1);"><span id="osdChNextLabel">CH+</span><svg class="ic"><use xlink:href="#i-next"></use></svg></span>
+                        <span class="mc-po-icon" id="osdStopBtn" title="Sair do player" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-stop"></use></svg></span>
                     </div>
                     <div class="mc-po-cright">
                         <span class="mc-po-vol" id="osdVolBox">
@@ -348,8 +348,8 @@
                             <input type="range" id="osdVolumeSlider" class="mc-po-volslider" min="0" max="100" step="1" value="100" title="Volume" onkeydown="event.stopPropagation();" oninput="Main.onVolumeSliderInput(this.value);" onchange="Main.onVolumeSliderChange(this.value);" onmousedown="Main.onVolumeSliderDown();" onmouseup="Main.onVolumeSliderUp();" ontouchstart="Main.onVolumeSliderDown();" ontouchend="Main.onVolumeSliderUp();" />
                         </span>
                         <span class="mc-po-ctl" id="osdNightBtn" title="Modo Noturno: equilibra diálogos e reduz explosões (N)" onclick="Main.toggleNightMode();"><svg class="ic"><use xlink:href="#i-weather-moon"></use></svg><span id="osdNightLabel">Noturno</span></span>
-                        <span class="mc-po-ctl" id="osdEpgBtn" onclick="Main.openEpgGuide();"><svg class="ic"><use xlink:href="#i-guide"></use></svg><span>Guia EPG</span></span>
-                        <span class="mc-po-icon" id="osdFavBtn" onclick="Main.toggleChannelFavorite();"><svg class="ic"><use xlink:href="#i-star"></use></svg></span>
+                        <span class="mc-po-ctl" id="osdEpgBtn" title="Guia EPG" onclick="Main.openEpgGuide();"><svg class="ic"><use xlink:href="#i-guide"></use></svg><span>Guia EPG</span></span>
+                        <span class="mc-po-icon" id="osdFavBtn" title="Favoritar" onclick="Main.toggleChannelFavorite();"><svg class="ic"><use xlink:href="#i-star"></use></svg></span>
                     </div>
                 </div>
             </div>
