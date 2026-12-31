@@ -238,7 +238,7 @@ def _run_update_precheck(repo: Path) -> Tuple[bool, str]:
         node_bin = shutil.which("node")
         app_dir = repo / "app"
         if node_bin and app_dir.is_dir():
-            for js_name in ("app.js", "ui.js", "player.js"):
+            for js_name in ("boot.js", "app.js", "ui.js", "player.js"):
                 jp = app_dir / js_name
                 if jp.is_file():
                     n_proc = subprocess.run(
@@ -462,6 +462,9 @@ def system_status():
         if rc_rb != 0:
             can_rollback = False
 
+    from core import app_bundle
+
+    app_manifest = app_bundle.get_manifest()
     return jsonify({
         "env_mode": env_mode,
         "local_ip": _get_local_ip(),
@@ -472,6 +475,7 @@ def system_status():
         "memory": _read_meminfo(),
         "disk": disk_info,
         "git": git_info,
+        "app_ota": app_manifest,
         "update_state": {
             "prev_commit": prev_c,
             "prev_short": prev_c[:7] if prev_c else "",
@@ -622,6 +626,15 @@ def system_action():
                 "rollback_reason": "",
             })
             pull_out = f"{pull_out}\n{chk_msg}\nPonto de rollback salvo: {prev_commit[:7]}"
+            try:
+                from core.channel_health import health_registry
+                from core import app_bundle
+
+                new_app_ver = app_bundle.current_version(repo / "app")
+                if new_app_ver:
+                    health_registry.bump_app_version(new_app_ver, f"App TV atualizado ({new_app_ver})")
+            except Exception:
+                pass
             restarting = False
             if action == "git_update_restart":
                 if env_mode == "termux":

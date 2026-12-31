@@ -1186,14 +1186,16 @@ function refreshSystem() {
 
     var git = d.git || {};
     var upd = d.update_state || {};
+    var ota = d.app_ota || {};
     if (git.available) {
       var gitTxt = (git.branch || 'main') + ' @ ' + (git.commit || '?') + ' (' + (git.date || '') + ')';
+      if (ota.version) gitTxt += '  |  App OTA: ' + ota.version;
       if (upd.can_rollback && upd.prev_short) gitTxt += '  |  Rollback pronto: ' + upd.prev_short;
       document.getElementById('sysGit').textContent = gitTxt;
       document.getElementById('sysGitSubject').textContent = git.subject || '';
     } else {
-      document.getElementById('sysGit').textContent = 'Docker / Sem .git';
-      document.getElementById('sysGitSubject').textContent = 'Atualize via docker compose / git no host';
+      document.getElementById('sysGit').textContent = ota.version ? ('Docker  |  App OTA: ' + ota.version) : 'Docker / Sem .git';
+      document.getElementById('sysGitSubject').textContent = 'TVs conectadas atualizam automatico via socket/OTA';
     }
     var rbBanner = document.getElementById('sysRollbackBanner');
     if (rbBanner) {

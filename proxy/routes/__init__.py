@@ -2,6 +2,7 @@
 from flask import Flask
 
 from .access import access_bp, install_access_guard
+from .app_ota import app_ota_bp
 from .cast import cast_bp
 from .devices import devices_bp
 from .health import health_bp
@@ -20,6 +21,7 @@ from .youtube import youtube_bp
 
 ALL_BLUEPRINTS = [
     access_bp,
+    app_ota_bp,
     devices_bp,
     stream_bp,
     logo_bp,

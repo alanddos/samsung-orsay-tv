@@ -149,6 +149,8 @@ var UI = {
 
     /* ---------- boot ---------- */
     onLoad: function() {
+        var sp = document.getElementById("bootSplash");
+        if (sp) sp.style.display = "none";
         this.overrideMain();
         this.bindSearchInput();
         this.bindAccessInput();
@@ -3552,11 +3554,14 @@ var UI = {
         }
         var up = s.uptime_s ? Math.floor(s.uptime_s / 3600) + "h" : "—";
         var git = s.git || {};
+        var appSrc = (typeof window !== "undefined" && window.MEUTV_BOOT_SOURCE) ? String(window.MEUTV_BOOT_SOURCE) : "http";
+        var appVer = (typeof window !== "undefined" && window.MEUTV_APP_VERSION) ? String(window.MEUTV_APP_VERSION) : ((s.app_ota && s.app_ota.version) || "—");
+        var shortApp = String(appVer).substring(0, 11);
         html += '<div class="mc-cfg-grid">' +
             this.tile("RAM usada", envLabel + " • " + serverIp, ramLabel, "blue") +
             this.tile("Uptime", "Proxy ativo", up, "green", true) +
             this.tile("Disco livre", "Cache e mídia", (s.disk && s.disk.free_gb ? (s.disk.free_gb + " GB") : "—"), "blue") +
-            this.tile("GitHub", "Branch " + (git.branch || "main"), (git.commit ? String(git.commit).substring(0, 7) : "—"), "green", true) +
+            this.tile("GitHub / App", "App " + appSrc.toUpperCase() + " " + shortApp, (git.commit ? String(git.commit).substring(0, 7) : shortApp), "green", true) +
             '</div>';
         html += '<div class="mc-cfg-row"><span class="mc-status-circle' + (isZenfone ? "" : " off") + '"></span><span class="mc-cfg-row-title">Servidor</span><span class="mc-cfg-row-sub">' + this.esc(envLabel) + '</span><span class="mc-cfg-row-right ' + (isZenfone ? "green" : "red") + '">' + this.esc(serverAddr) + '</span></div>';
         html += '<div class="mc-cfg-row"><span class="mc-status-circle' + (s.processes.proxy && s.processes.proxy.running ? "" : " off") + '"></span><span class="mc-cfg-row-title">Proxy HLS</span><span class="mc-cfg-row-sub">porta ' + this.esc(String(s.port || 7833)) + '</span><span class="mc-cfg-row-right ' + (s.processes.proxy && s.processes.proxy.running ? "green" : "red") + '">' + (s.processes.proxy && s.processes.proxy.running ? "ATIVO" : "PARADO") + '</span></div>';
@@ -3566,6 +3571,7 @@ var UI = {
             '<span id="cfgAct-gitPull" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-gitPull\');">Baixar atualização</span>' +
             '<span id="cfgAct-restart" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-restart\');">Reiniciar proxy</span>' +
             '<span id="cfgAct-reviewer" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-reviewer\');">' + (s.processes.reviewer && s.processes.reviewer.running ? "Parar reviewer" : "Iniciar reviewer") + '</span>' +
+            ((window.Main && Main.pendingAppUpdate) ? '<span id="cfgAct-reloadApp" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-reloadApp\');">Aplicar app novo</span>' : '') +
             '</div>';
         return html;
     },
@@ -3724,6 +3730,7 @@ var UI = {
             return;
         }
         if (id === "cfgAct-refreshServer") { this.loadSettingsStatus(); this.renderSettingsPanel(); return; }
+        if (id === "cfgAct-reloadApp") { if (window.Main && Main.applyPendingAppUpdate) Main.applyPendingAppUpdate(); return; }
         if (id === "cfgAct-refreshLogs") { this.loadLogs(); return; }
         if (id === "cfgAct-sync") { this.toast("Sincronizando listas..."); this.postAction("/api/iptv/sync", { force: true }); return; }
         if (id === "cfgAct-epg") { this.toast("Atualizando EPG..."); this.postAction("/api/iptv/epg/refresh", {}); return; }

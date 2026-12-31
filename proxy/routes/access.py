@@ -37,6 +37,7 @@ _PUBLIC_EXACT = {
 _PUBLIC_PREFIXES = ("/entrar/", "/parear/")
 _PUBLIC_PLAY_ASSETS = ("/play/player.js",)
 _PUBLIC_PLAY_VENDOR_PREFIX = "/play/vendor/"
+_PUBLIC_APP_PREFIX = "/api/app/"
 _STREAM_LEASE_PATHS = ("/stream.ts", "/stream.mp4")
 
 # Paths reserved for the administrator token (required on public AND LAN).
@@ -225,7 +226,7 @@ def _is_public_request(path: str, method: str) -> bool:
     if str(method or "GET").upper() == "GET":
         if path == "/play" or path in _PUBLIC_PLAY_ASSETS:
             return True
-        if path.startswith(_PUBLIC_PLAY_VENDOR_PREFIX):
+        if path.startswith(_PUBLIC_PLAY_VENDOR_PREFIX) or path.startswith(_PUBLIC_APP_PREFIX):
             return True
     return False
 

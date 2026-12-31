@@ -7,17 +7,30 @@
     <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/Widget.js"></script>
     <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/TVKeyValue.js"></script>
     <script type="text/javascript" src="$MANAGER_WIDGET/Common/API/Plugin.js"></script>
+    <style type="text/css">
+        html, body { margin: 0; padding: 0; width: 960px; height: 540px; overflow: hidden; background-color: #07090D; color: #F8FAFC; }
+        .meutv-boot-splash { position: absolute; left: 0; top: 0; width: 960px; height: 540px; background-color: #07090D; z-index: 9999; text-align: center; padding-top: 230px; font-family: sans-serif; }
+        .meutv-boot-logo { font-size: 26px; font-weight: bold; letter-spacing: 1px; color: #F8FAFC; }
+        .meutv-boot-logo b { color: #3B82F6; }
+        .meutv-boot-msg { margin-top: 10px; font-size: 13px; color: #94A3B8; }
+    </style>
+    <!-- STATIC_APP_ASSETS_START -->
     <link rel="stylesheet" type="text/css" href="css/style.css" />
     <link rel="stylesheet" type="text/css" href="css/meutv.css" />
     <script type="text/javascript" charset="utf-8" src="app.js"></script>
     <script type="text/javascript" charset="utf-8" src="ui.js"></script>
+    <!-- STATIC_APP_ASSETS_END -->
 </head>
-<body onload="UI.onLoad();" onunload="Main.onUnload();" tabindex="0">
+<body onload="if(window.MeuTVBoot){MeuTVBoot.start();}else if(window.UI){UI.onLoad();}" onunload="if(window.Main&&Main.onUnload){Main.onUnload();}" tabindex="0">
     <object id="pluginObjectAudio" border="0" classid="clsid:SAMSUNG-INFOLINK-AUDIO" style="position:absolute; left:0; top:0; width:0; height:0; opacity:0;"></object>
     <a id="keyAnchor" href="javascript:void(0);" style="position:absolute; left:0; top:0; width:1px; height:1px; opacity:0;">.</a>
+    <div id="bootSplash" class="meutv-boot-splash" style="display:none;">
+        <div class="meutv-boot-logo">Meu<b>TV</b></div>
+        <div class="meutv-boot-msg" id="bootSplashMsg">Conectando...</div>
+    </div>
 
     <!-- Icon sprite -->
-    <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden;" aria-hidden="true">
+    <div id="appSpriteWrap" style="position:absolute;width:0;height:0;overflow:hidden;"><!-- APP_SPRITE_START --><svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden;" aria-hidden="true">
         <defs>
             <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M15.5 15.5L21 21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
             <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h7M15 17h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="13" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
@@ -69,8 +82,9 @@
             <symbol id="i-weather-fog" viewBox="0 0 24 24"><path d="M7 15h10a4.5 4.5 0 0 0 .3-9A6 6 0 0 0 6 8 3.8 3.8 0 0 0 7 15z" fill="currentColor"/><path d="M4 18h16M6 21h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
             <symbol id="i-weather-snow" viewBox="0 0 24 24"><path d="M7 15h10a4.5 4.5 0 0 0 .3-9A6 6 0 0 0 6 8 3.8 3.8 0 0 0 7 15z" fill="currentColor"/><path d="M12 18v2M10.6 19l1 1.7M13.4 19l-1 1.7M12 22v.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
         </defs>
-    </svg>
+    </svg><!-- APP_SPRITE_END --></div>
 
+    <div id="appRoot"><!-- APP_ROOT_START -->
     <!-- ================= HOME ================= -->
     <div id="homeView" class="mc-view mc-home">
         <div id="homeBg" class="mc-bg-img"></div>
@@ -459,5 +473,7 @@
     </div>
 
     <div id="volToast" class="vol-toast" style="display:none;">Volume: 15</div>
+    <!-- APP_ROOT_END --></div>
+    <script type="text/javascript" charset="utf-8" src="boot.js"></script>
 </body>
 </html>

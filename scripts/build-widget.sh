@@ -34,9 +34,18 @@ ip = os.environ["TARGET_IP"]
 proxy_ip = os.environ["PROXY_IP"]
 
 sys.path.insert(0, str(root / "scripts"))
+import importlib.util
 import minify  # noqa: E402
 
+_ab_spec = importlib.util.spec_from_file_location("app_bundle", str(root / "proxy" / "core" / "app_bundle.py"))
+app_bundle = importlib.util.module_from_spec(_ab_spec)
+_ab_spec.loader.exec_module(app_bundle)
+
 app_dir = root / "app"
+src_manifest = app_bundle.get_manifest(app_dir)
+local_version = str(src_manifest.get("version") or "local")
+local_sprite_hash = str(src_manifest.get("sprite_hash") or "")
+
 stage = Path(tempfile.mkdtemp(prefix="meutv-widget-"))
 shutil.copytree(app_dir, stage, dirs_exist_ok=True)
 
@@ -51,6 +60,11 @@ sub_file(stage / "app.js", [
     (r'(var\s+LOG_URL\s*=\s*")http://[^"/]+(/log")', rf'\g<1>http://{proxy_ip}:7833\g<2>'),
     (r'http://[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:7833/remote', f'http://{proxy_ip}:7833/remote'),
 ])
+sub_file(stage / "boot.js", [
+    (r'(var\s+MEUTV_DEFAULT_PROXY\s*=\s*")http://[^":]+(:7833")', rf'\g<1>http://{proxy_ip}\g<2>'),
+    (r'var\s+MEUTV_LOCAL_VERSION\s*=\s*"[^"]*";', f'var MEUTV_LOCAL_VERSION = "{local_version}";'),
+    (r'var\s+MEUTV_LOCAL_SPRITE_HASH\s*=\s*"[^"]*";', f'var MEUTV_LOCAL_SPRITE_HASH = "{local_sprite_hash}";'),
+])
 sub_file(stage / "index.html", [
     (r'http://[^"<:]+:7833/remote', f'http://{proxy_ip}:7833/remote'),
 ])
@@ -58,14 +72,16 @@ sub_file(stage / "config.xml", [
     (r'(<link itemtype="string">)http://[^<]+(</link>)', rf'\g<1>http://{proxy_ip}:7833\g<2>'),
 ])
 
-# Bundle + minify JS (engine first, UI layer last).
+# Bundle + minify JS (engine first, UI layer last; keeps local bundle as instant/offline fallback).
 js = minify.minify_js(
     (stage / "app.js").read_text(encoding="utf-8") + "\n;\n" +
-    (stage / "ui.js").read_text(encoding="utf-8")
+    (stage / "ui.js").read_text(encoding="utf-8") + "\n;\n" +
+    "if(window.MeuTVBoot&&window.MeuTVBoot.onBundleExecuted){window.MeuTVBoot.onBundleExecuted();}\n"
 )
 (stage / "bundle.min.js").write_text(js, encoding="utf-8")
 (stage / "app.js").unlink()
 (stage / "ui.js").unlink()
+(stage / "boot.js").write_text(minify.minify_js((stage / "boot.js").read_text(encoding="utf-8")), encoding="utf-8")
 
 css = minify.minify_css(
     (stage / "css" / "style.css").read_text(encoding="utf-8") + "\n" +
@@ -78,17 +94,14 @@ css = minify.minify_css(
 index_path = stage / "index.html"
 html = index_path.read_text(encoding="utf-8")
 html = re.sub(
-    r'<script type="text/javascript"[^>]*src="app\.js"[^>]*></script>\s*<script type="text/javascript"[^>]*src="ui\.js"[^>]*></script>',
-    '<script type="text/javascript" charset="utf-8" src="bundle.min.js"></script>',
+    r'<!--\s*STATIC_APP_ASSETS_START\s*-->.*?<!--\s*STATIC_APP_ASSETS_END\s*-->',
+    '',
     html,
+    flags=re.S,
 )
-html = re.sub(
-    r'<link rel="stylesheet" type="text/css" href="css/style\.css" />\s*<link rel="stylesheet" type="text/css" href="css/meutv\.css" />',
-    '<link rel="stylesheet" type="text/css" href="css/style.min.css" />',
-    html,
-)
-if 'bundle.min.js' not in html or 'style.min.css' not in html:
-    raise SystemExit("Falha ao apontar index.html para os bundles minificados")
+html = html.replace('id="bootSplash" class="meutv-boot-splash" style="display:none;"', 'id="bootSplash" class="meutv-boot-splash"', 1)
+if 'src="boot.js"' not in html:
+    raise SystemExit("Falha ao manter boot.js em index.html do widget")
 index_path.write_text(html, encoding="utf-8")
 
 out_zips = [root / "www" / "Widget" / "MeuTV2.zip", root / "www" / "MeuTV2.zip"]

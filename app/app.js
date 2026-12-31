@@ -4,6 +4,12 @@ var PROXY_URL = "http://192.168.100.217:7833";
 var LOG_URL = "http://192.168.100.217:7833/log";
 var DEFAULT_PROXY_URL = PROXY_URL;
 var DEFAULT_LOG_URL = LOG_URL;
+if (typeof window !== "undefined" && window.MEUTV_BOOT_PROXY) {
+    PROXY_URL = String(window.MEUTV_BOOT_PROXY);
+    LOG_URL = PROXY_URL + "/log";
+    DEFAULT_PROXY_URL = PROXY_URL;
+    DEFAULT_LOG_URL = LOG_URL;
+}
 var IS_WEB_PREVIEW = (typeof window !== "undefined" && window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0);
 
 /* Optional ?proxy=http://host:port override (web preview / testing). */
@@ -255,6 +261,10 @@ var Main = {
     _lastHeartbeatTs: 0,
     _lastHeartbeatSig: "",
     pendingUpdate: false,
+    knownAppVersion: (typeof window !== "undefined" && window.MEUTV_APP_VERSION) ? String(window.MEUTV_APP_VERSION) : "",
+    pendingAppUpdate: false,
+    pendingAppVersion: "",
+    _appReloadTimer: null,
     currentChannelMeta: null,
     offlinePromptOpen: false,
     vodErrorOpen: false,
@@ -509,6 +519,7 @@ var Main = {
                 try {
                     var info = JSON.parse(ev.data || "{}");
                     if (info.iptv_version) self.onIptvVersionSignal(info.iptv_version, "");
+                    if (info.app_version) self.onAppVersionSignal(info.app_version, info.app_event || "");
                 } catch (eh) {}
             });
             this.evtSource.addEventListener("iptv_update", function(ev) {
@@ -517,7 +528,18 @@ var Main = {
                     if (payload.iptv_version) {
                         self.onIptvVersionSignal(payload.iptv_version, payload.iptv_event || "Lista IPTV atualizada no PC!");
                     }
+                    if (payload.app_version) {
+                        self.onAppVersionSignal(payload.app_version, payload.app_event || "");
+                    }
                 } catch (ep) {}
+            });
+            this.evtSource.addEventListener("app_update", function(ev) {
+                try {
+                    var ap = JSON.parse(ev.data || "{}");
+                    if (ap.app_version) {
+                        self.onAppVersionSignal(ap.app_version, ap.app_event || "Nova versão do app disponível");
+                    }
+                } catch (ea) {}
             });
         } catch (e) {}
     },
@@ -2653,6 +2675,48 @@ var Main = {
         }
         this.pendingUpdate = true;
         if (evtMsg) this.showVolToast(evtMsg);
+    },
+
+    onAppVersionSignal: function(ver, evtMsg) {
+        var nextVer = String(ver || "");
+        if (!nextVer) return;
+        if (!this.knownAppVersion) {
+            this.knownAppVersion = nextVer;
+            return;
+        }
+        if (nextVer === this.knownAppVersion) return;
+        if (this.pendingAppUpdate && this.pendingAppVersion === nextVer) return;
+        this.pendingAppUpdate = true;
+        this.pendingAppVersion = nextVer;
+
+        var activelyWatching = (this.view === "player" && this.isPlaying);
+        var activeEl = (typeof document !== "undefined") ? document.activeElement : null;
+        var typing = !!(activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA"));
+        if (activelyWatching || this.authGateActive || typing) {
+            if (evtMsg || activelyWatching) {
+                this.showVolToast("Nova atualização do app (aplicada ao sair do vídeo)");
+            }
+            return;
+        }
+        var self = this;
+        this.showVolToast("Nova atualização do MeuTV — atualizando...");
+        if (this._appReloadTimer) clearTimeout(this._appReloadTimer);
+        this._appReloadTimer = setTimeout(function() {
+            self._appReloadTimer = null;
+            if (self.view === "player" && self.isPlaying) return;
+            self.applyPendingAppUpdate();
+        }, 1500);
+    },
+
+    applyPendingAppUpdate: function() {
+        this.pendingAppUpdate = false;
+        if (this._appReloadTimer) {
+            clearTimeout(this._appReloadTimer);
+            this._appReloadTimer = null;
+        }
+        if (typeof window !== "undefined" && window.location && window.location.reload) {
+            window.location.reload();
+        }
     },
 
     applyPendingUpdate: function() {
@@ -6129,6 +6193,12 @@ var Main = {
         } else {
             document.getElementById("browseView").style.display = "block";
         }
+        if (this.pendingAppUpdate) {
+            var selfUpd = this;
+            this.showVolToast("Aplicando atualização do MeuTV...");
+            setTimeout(function() { selfUpd.applyPendingAppUpdate(); }, 600);
+            return;
+        }
         if (this.pendingUpdate) {
             this.applyPendingUpdate();
         }
@@ -8552,6 +8622,9 @@ var Main = {
                     }
                     if (data.iptv_version) {
                         self.onIptvVersionSignal(data.iptv_version, data.iptv_event || "Lista IPTV atualizada!");
+                    }
+                    if (data.app_version) {
+                        self.onAppVersionSignal(data.app_version, data.app_event || "");
                     }
                     var statusDev = String(data.device_id || "");
                     var castStateMatches = !statusDev || (statusDev === getDeviceId());

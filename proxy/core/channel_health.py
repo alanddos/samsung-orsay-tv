@@ -532,6 +532,9 @@ class ChannelHealthRegistry:
         self._last_auto_run: float = 0.0
         self.iptv_version: int = max(2, int(time.time()))
         self.iptv_event: str = ""
+        self.app_version: str = ""
+        self.app_event: str = ""
+        self._last_app_check: float = 0.0
         self.cleanup_state: Dict[str, Any] = {
             "running": False,
             "checked": 0,
@@ -614,6 +617,46 @@ class ChannelHealthRegistry:
         if (time.time() - self._last_save) >= 10.0:
             self._save_locked()
 
+    def _refresh_app_version_locked(self, force: bool = False) -> bool:
+        """Check current TV UI bundle version at most every 2s and emit update events on change."""
+        now = time.time()
+        if not force and self.app_version and (now - self._last_app_check) < 2.0:
+            return False
+        self._last_app_check = now
+        try:
+            from core import app_bundle
+
+            ver = app_bundle.current_version()
+        except Exception:
+            ver = ""
+        if not ver:
+            return False
+        if not self.app_version:
+            self.app_version = ver
+            return False
+        if ver != self.app_version:
+            self.app_version = ver
+            self.app_event = "Nova versão do app disponível"
+            self._event_cond.notify_all()
+            return True
+        return False
+
+    def bump_app_version(self, version: str = "", reason: str = "Nova versão do app disponível") -> str:
+        with self._lock:
+            ver = version
+            if not ver:
+                try:
+                    from core import app_bundle
+
+                    ver = app_bundle.current_version()
+                except Exception:
+                    ver = ""
+            if ver:
+                self.app_version = ver
+            self.app_event = reason
+            self._event_cond.notify_all()
+            return self.app_version
+
     def bump_iptv_version(self, reason: str = "") -> int:
         with self._lock:
             self.iptv_version += 1
@@ -621,24 +664,45 @@ class ChannelHealthRegistry:
             self._event_cond.notify_all()
             return self.iptv_version
 
-    def wait_for_event(self, last_version: int, timeout: float = 15.0) -> Optional[Dict[str, Any]]:
-        """Block up to timeout waiting for an IPTV version/event change for SSE push."""
+    def wait_for_event(
+        self,
+        last_version: int,
+        timeout: float = 15.0,
+        last_app_version: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Block up to timeout waiting for an IPTV or TV App bundle update for SSE push."""
+        deadline = time.time() + max(0.2, float(timeout))
         with self._lock:
-            if self.iptv_version <= last_version:
-                self._event_cond.wait(timeout=timeout)
-            if self.iptv_version > last_version:
-                return {
-                    "iptv_version": self.iptv_version,
-                    "iptv_event": self.iptv_event,
-                    "cleanup": dict(self.cleanup_state),
-                }
-            return None
+            while True:
+                self._refresh_app_version_locked()
+                iptv_changed = self.iptv_version > last_version
+                app_changed = bool(
+                    last_app_version is not None
+                    and self.app_version
+                    and self.app_version != last_app_version
+                )
+                if iptv_changed or app_changed:
+                    return {
+                        "iptv_version": self.iptv_version,
+                        "iptv_event": self.iptv_event,
+                        "app_version": self.app_version,
+                        "app_event": self.app_event,
+                        "kind": "app_update" if (app_changed and not iptv_changed) else "iptv_update",
+                        "cleanup": dict(self.cleanup_state),
+                    }
+                rem = deadline - time.time()
+                if rem <= 0:
+                    return None
+                self._event_cond.wait(timeout=min(rem, 2.0))
 
     def get_event_info(self) -> Dict[str, Any]:
         with self._lock:
+            self._refresh_app_version_locked()
             return {
                 "iptv_version": self.iptv_version,
                 "iptv_event": self.iptv_event,
+                "app_version": self.app_version,
+                "app_event": self.app_event,
             }
 
     def get_record(self, url: str) -> Dict[str, Any]:

@@ -2001,17 +2001,24 @@ def cleanup_channels():
 
 @iptv_bp.route("/events", methods=["GET"])
 def iptv_events_sse():
-    """Server-Sent Events stream pushing instant IPTV updates and cleanup notices to the TV."""
+    """Server-Sent Events stream pushing instant IPTV and TV app updates."""
     def event_stream():
         info = health_registry.get_event_info()
         last_ver = info["iptv_version"]
+        last_app = info.get("app_version") or ""
         yield f"event: hello\ndata: {json.dumps(info)}\n\n"
         try:
             while True:
-                evt = health_registry.wait_for_event(last_ver, timeout=15.0)
+                evt = health_registry.wait_for_event(
+                    last_ver, timeout=15.0, last_app_version=last_app
+                )
                 if evt:
-                    last_ver = evt["iptv_version"]
-                    yield f"event: iptv_update\ndata: {json.dumps(evt)}\n\n"
+                    if evt.get("iptv_version", 0) > last_ver:
+                        last_ver = evt["iptv_version"]
+                        yield f"event: iptv_update\ndata: {json.dumps(evt)}\n\n"
+                    if evt.get("app_version") and evt["app_version"] != last_app:
+                        last_app = evt["app_version"]
+                        yield f"event: app_update\ndata: {json.dumps(evt)}\n\n"
                 else:
                     yield ": keepalive\n\n"
         except GeneratorExit:
