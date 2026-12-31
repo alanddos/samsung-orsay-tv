@@ -344,6 +344,9 @@ var Main = {
     _pauseBufferLastEnd: 0,
     _pauseBufferLastGrowTs: 0,
     seriesEpisodes: [],
+    episodeMirrors: [],
+    _mirrorsLoaded: false,
+    _mirrorsFetchSeq: 0,
     seriesShowTitle: "",
     seriesGroup: "",
     seriesLoading: false,
@@ -1946,6 +1949,24 @@ var Main = {
                 title: this.cleanDisplayTitle(rawTitle) || "Sem título",
                 sub: showParts.join(" · "),
                 epBadge: "",
+                ep: null
+            };
+        }
+        if (it && it._isMirror) {
+            var mProv = it.provider || this.providerLabel(it, it.streamUrl);
+            var mRes = this.getResumePosition(it, it.streamUrl);
+            var mSubParts = [];
+            if (mRes > 3) mSubParts.push("Retomar de " + this.fmtTime(mRes));
+            else if (it.isCurrent) mSubParts.push("Reproduzindo agora");
+            if (it.quality && it.quality !== "Auto") mSubParts.push(it.quality);
+            var mEp = this.parseEpisodeTitle(rawTitle);
+            if (mEp && mEp.epName) mSubParts.push(mEp.code + " · " + mEp.epName);
+            else if (mEp) mSubParts.push(mEp.code + " · " + mEp.showName);
+            else if (rawTitle) mSubParts.push(this.cleanDisplayTitle(rawTitle));
+            return {
+                title: (mProv ? (mProv.toUpperCase() + " · ") : "") + (it.group || "Servidor"),
+                sub: mSubParts.join(" · "),
+                epBadge: mProv ? mProv.toUpperCase() : (it.quality || "AUTO"),
                 ep: null
             };
         }
@@ -4195,15 +4216,7 @@ var Main = {
             if (!chName && this.castMode && this.activeCastItem) chName = this.activeCastItem.channel || "";
             chEl.innerHTML = this.esc(chName || "");
         }
-        var metaEl = document.getElementById("osdMeta");
-        if (metaEl) {
-            var qual = (meta && meta.quality) ? meta.quality : (qualLabel || "");
-            var dur = "";
-            if (this.castMode && this.activeCastItem && this.activeCastItem.duration) dur = " • " + this.activeCastItem.duration;
-            else if (meta && meta.duration) dur = " • " + meta.duration;
-            var rat = (meta && meta.rating > 0) ? (" • ★ " + meta.rating) : "";
-            metaEl.innerHTML = this.esc((qual || "AUTO") + dur + rat);
-        }
+        this.updateOsdMeta(meta, qualLabel);
         var pEl = document.getElementById("osdProgress");
         if (pEl) {
             var pct0 = (meta && this.isLiveChannel() && typeof meta.epgProgress === "number" && meta.epgProgress > 0) ? Math.min(100, meta.epgProgress) : 0;
@@ -4897,8 +4910,20 @@ var Main = {
             if (!rem.streamUrl && streamUrl) rem.streamUrl = this.streamUrlWithStart(streamUrl, 0);
             UI.rememberIptv(rem);
         }
+        this.episodeMirrors = [];
+        this._mirrorsLoaded = false;
+        this._mirrorsFetchSeq = (this._mirrorsFetchSeq || 0) + 1;
+        if (this.seriesGroup && meta && meta.group && this.seriesGroup !== meta.group) {
+            this.seriesEpisodes = [];
+            this.seriesShowTitle = "";
+            this.seriesGroup = "";
+        }
+        this.updateOsdMeta(meta);
         if (!this.castMode && meta && this.isResumableItem(meta) && meta.source !== "files") {
             this.notifyContinueWatching(meta, streamUrl, false, playOffset);
+        }
+        if (!this.castMode && meta && meta.source !== "files") {
+            this.fetchEpisodeMirrors(meta, false);
         }
         if (!this.castMode && this.isSeriesEpisode(meta)) {
             this.ensureSeriesEpisodes(meta);
@@ -7101,6 +7126,10 @@ var Main = {
             if (this.isSeriesEpisode(this.currentChannelMeta) && this.seriesEpisodes && this.seriesEpisodes.length > 0) {
                 secs.push({ id: "series_eps", label: "Episódios", kind: "series_eps", query: "" });
             }
+            if (this.currentChannelMeta && this.currentChannelMeta.source !== "files") {
+                var srvCount = (this.episodeMirrors && this.episodeMirrors.length > 1) ? this.episodeMirrors.length : 0;
+                secs.push({ id: "providers", label: srvCount ? ("Servidores (" + srvCount + ")") : "Servidores", kind: "providers", query: "" });
+            }
             if (hasCurrentList) {
                 var lbl = (this.activeTab === 2) ? "Arquivos PC" : "Lista Atual";
                 secs.push({ id: "current", label: lbl, kind: "current", query: "" });
@@ -7167,6 +7196,11 @@ var Main = {
         }
         if (sec.kind === "series_eps") {
             return this.seriesEpisodes || [];
+        }
+        if (sec.kind === "providers") {
+            return (this.episodeMirrors && this.episodeMirrors.length > 0)
+                ? this.episodeMirrors
+                : this.fallbackProviderList();
         }
         if (sec.kind === "iptv_fav" || sec.kind === "iptv_cat" || sec.kind === "iptv_search") {
             var st = (this.trayPaginated && this.trayPaginated[sec.id]) ? this.trayPaginated[sec.id] : null;
@@ -7248,6 +7282,147 @@ var Main = {
         }
     },
 
+    providerLabel: function(meta, streamUrl) {
+        if (meta && meta.provider) return String(meta.provider);
+        var u = (meta && meta.url) ? String(meta.url) : "";
+        if (!u) {
+            var su = String(streamUrl || (meta && meta.streamUrl) || "");
+            var m = /[?&]b64=([^&]+)/.exec(su);
+            if (m && m[1] && typeof atob === "function") {
+                try { u = atob(decodeURIComponent(m[1])); } catch (e) {}
+            } else {
+                u = su;
+            }
+        }
+        var hm = /^https?:\/\/([^\/:?#]+)/i.exec(u);
+        if (!hm || !hm[1]) return "";
+        var host = hm[1].toLowerCase().replace(/^\[|\]$/g, "");
+        if (/^\d+(?:\.\d+){3}$/.test(host) || host.indexOf(":") !== -1) return host;
+        var parts = host.split(".");
+        if (parts.length >= 3 && /^(?:www|cdn\d*|cdn-\d+|live|stream\d*|vod\d*|tv|play|app|stmv\d*|video\d*|edge\d*|srv\d*|s\d+)$/.test(parts[0])) {
+            return parts[1];
+        }
+        return parts[0] || host;
+    },
+
+    updateOsdMeta: function(meta, qualLabel) {
+        var metaEl = document.getElementById("osdMeta");
+        if (!metaEl) return;
+        var qual = (meta && meta.quality) ? meta.quality : (qualLabel || "");
+        var prov = (!this.castMode && meta && meta.source !== "files") ? this.providerLabel(meta, this.currentStreamUrl) : "";
+        var mCnt = (prov && this.episodeMirrors && this.episodeMirrors.length > 1) ? (" (" + this.episodeMirrors.length + " serv.)") : "";
+        var dur = "";
+        if (this.castMode && this.activeCastItem && this.activeCastItem.duration) dur = this.activeCastItem.duration;
+        else if (meta && meta.duration) dur = meta.duration;
+        var rat = (meta && meta.rating > 0) ? ("\u2605 " + meta.rating) : "";
+        var html = this.esc(qual || "AUTO");
+        if (prov) {
+            html += " \u2022 " + '<span class="mc-po-prov">' + this.esc(prov + mCnt) + "</span>";
+        }
+        if (dur) html += " \u2022 " + this.esc(dur);
+        if (rat) html += " \u2022 " + this.esc(rat);
+        metaEl.innerHTML = html;
+    },
+
+    mapMirrorsResponse: function(list, curMeta, curStreamUrl) {
+        var mapped = this.mapIptvArray(list || []);
+        var curId = (curMeta && curMeta.id) ? String(curMeta.id) : "";
+        var curUrl = (curMeta && curMeta.url) ? String(curMeta.url) : "";
+        for (var i = 0; i < mapped.length; i++) {
+            var raw = (list || [])[i] || {};
+            mapped[i].url = raw.url || mapped[i].url || "";
+            mapped[i].host = raw.host || "";
+            mapped[i].provider = raw.provider || this.providerLabel(mapped[i], mapped[i].streamUrl);
+            mapped[i].isCurrent = !!(raw.isCurrent || (curId && mapped[i].id === curId) || (curUrl && mapped[i].url === curUrl) || (curStreamUrl && mapped[i].streamUrl === curStreamUrl));
+            mapped[i]._isMirror = true;
+            if (raw.duration && !mapped[i].duration) mapped[i].duration = raw.duration;
+            if (raw.rating && !mapped[i].rating) mapped[i].rating = raw.rating;
+        }
+        return mapped;
+    },
+
+    fallbackProviderList: function() {
+        var meta = this.currentChannelMeta;
+        if (!meta || meta.source === "files") return [];
+        var copy = {};
+        for (var k in meta) {
+            if (Object.prototype.hasOwnProperty.call(meta, k)) copy[k] = meta[k];
+        }
+        copy.streamUrl = copy.streamUrl || this.currentStreamUrl || "";
+        copy.provider = copy.provider || this.providerLabel(copy, copy.streamUrl);
+        copy.isCurrent = true;
+        copy._isMirror = true;
+        return [copy];
+    },
+
+    fetchEpisodeMirrors: function(meta, force) {
+        if (!meta || meta.source === "files" || this.castMode) return;
+        if (!force && this._mirrorsLoaded) return;
+        var qs = [];
+        var mTitle = meta.title || meta.name || "";
+        if (mTitle) qs.push("title=" + encodeURIComponent(mTitle));
+        if (meta.id) qs.push("id=" + encodeURIComponent(meta.id));
+        if (meta.url) qs.push("url=" + encodeURIComponent(meta.url));
+        var su = String(this.currentStreamUrl || meta.streamUrl || "");
+        var bm = /[?&]b64=([^&]+)/.exec(su);
+        if (!meta.url && bm && bm[1]) qs.push("b64=" + bm[1]);
+        var mk = (meta.kind === "direct_ts") ? (meta.isVod ? "vod" : "live") : (meta.kind || "");
+        if (mk) qs.push("kind=" + encodeURIComponent(mk));
+        if (!qs.length) return;
+
+        var seq = ++this._mirrorsFetchSeq;
+        var self = this;
+        this.xhrGet(PROXY_URL + "/api/iptv/mirrors?" + qs.join("&") + "&_t=" + (new Date().getTime()), function(st, txt) {
+            if (seq !== self._mirrorsFetchSeq || self.view !== "player" || self.castMode) return;
+            self._mirrorsLoaded = true;
+            if (st !== 200) return;
+            try {
+                var data = JSON.parse(txt);
+                var mapped = self.mapMirrorsResponse(data.mirrors || [], self.currentChannelMeta, self.currentStreamUrl);
+                if (mapped.length > 0) {
+                    var hasCur = false;
+                    for (var hi = 0; hi < mapped.length; hi++) {
+                        if (mapped[hi].isCurrent) { hasCur = true; break; }
+                    }
+                    if (!hasCur && self.currentChannelMeta) {
+                        mapped.unshift(self.fallbackProviderList()[0]);
+                    }
+                    self.episodeMirrors = mapped;
+                } else {
+                    self.episodeMirrors = self.fallbackProviderList();
+                }
+                self.updateOsdMeta(self.currentChannelMeta);
+                if (self.sideMenuOpen) {
+                    var activeSec = self.getActiveTraySection();
+                    var activeId = activeSec ? activeSec.id : "";
+                    self.buildTraySections(activeId);
+                    self.renderSideMenu();
+                    self.updateTrayFocus();
+                }
+            } catch (e) {}
+        });
+    },
+
+    openProvidersTray: function() {
+        if (this.view !== "player" || this.castMode) return;
+        if (!this.currentChannelMeta || this.currentChannelMeta.source === "files") return;
+        var self = this;
+        function pickTab() {
+            if (!self.traySections) return;
+            for (var i = 0; i < self.traySections.length; i++) {
+                if (self.traySections[i].kind === "providers") {
+                    if (self.traySectionIdx !== i) self.selectTraySection(i, true);
+                    else self.setTrayMode("cards");
+                    break;
+                }
+            }
+        }
+        if (!this.sideMenuOpen) {
+            this.openSideMenu();
+        }
+        pickTab();
+    },
+
     onTraySectionClick: function(idx) {
         if (!this.traySections || idx < 0 || idx >= this.traySections.length) return;
         var sec = this.traySections[idx];
@@ -7270,6 +7445,19 @@ var Main = {
         if (sec.kind === "series_eps" && this.seriesEpisodes && this.seriesEpisodes.length > 0) {
             var epIdx = this.findSeriesEpisodeIndex(this.seriesEpisodes, this.currentChannelMeta);
             if (epIdx >= 0) this.sideMenuIdx = epIdx;
+        }
+        if (sec.kind === "providers") {
+            var mList = this.getSideItems();
+            for (var mi = 0; mi < mList.length; mi++) {
+                if (mList[mi] && mList[mi].isCurrent) { this.sideMenuIdx = mi; break; }
+            }
+            this.renderSideMenu();
+            this.updateTrayFocus();
+            if (dropToCards) this.setTrayMode("cards");
+            if (!this._mirrorsLoaded && this.currentChannelMeta && !this.castMode) {
+                this.fetchEpisodeMirrors(this.currentChannelMeta, true);
+            }
+            return;
         }
         if (sec.kind === "current" || sec.kind === "results") {
             if (!this.castMode && sec.kind === "current" && this.items && this.cardIdx >= 0 && this.cardIdx < this.items.length) {
@@ -7621,6 +7809,18 @@ var Main = {
         }
         if ((sec.kind === "current" || sec.kind === "results") && this.playOrigin === "app") {
             this.cardIdx = idx;
+        }
+        if (sec.kind === "providers") {
+            var curM = this.currentChannelMeta;
+            var sameStream = !!(curM && ((chosen.id && curM.id === chosen.id) || (chosen.url && curM.url && chosen.url === curM.url)) && (!chosen.streamUrl || chosen.streamUrl === this.currentStreamUrl));
+            if (chosen.isCurrent && sameStream) {
+                this.closeSideMenu();
+                this.showVolToast("Já reproduzindo em " + ((chosen.provider || this.providerLabel(chosen) || "servidor").toUpperCase()));
+                return;
+            }
+            this.seriesEpisodes = [];
+            this.seriesShowTitle = "";
+            this.seriesGroup = "";
         }
         if (typeof UI !== "undefined" && UI.rememberIptv && chosen.kind === "direct_ts" && chosen.source !== "files") {
             UI.rememberIptv(chosen);

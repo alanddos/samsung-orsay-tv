@@ -1014,7 +1014,9 @@ html, body {
 .mc-po-voltar .ic { width: 17px; height: 17px; margin: 0; vertical-align: -3px; }
 .mc-po-voltar > span { display: none; }
 .mc-po-channel { display: inline-block; height: 28px; line-height: 28px; margin-left: 10px; color: #F8FAFC; font-size: 13px; font-weight: 600; vertical-align: top; max-width: 340px; white-space: nowrap; overflow: hidden; text-shadow: 0 1px 3px rgba(0,0,0,0.85); }
-.mc-po-meta { display: inline-block; height: 28px; line-height: 28px; margin-left: 10px; color: #CBD5E1; font-family: 'JetBrains Mono', monospace; font-size: 10px; vertical-align: top; text-shadow: 0 1px 3px rgba(0,0,0,0.85); }
+.mc-po-meta { display: inline-block; height: 28px; line-height: 28px; margin-left: 10px; color: #CBD5E1; font-family: 'JetBrains Mono', monospace; font-size: 10px; vertical-align: top; text-shadow: 0 1px 3px rgba(0,0,0,0.85); cursor: pointer; }
+.mc-po-meta:hover { color: #F8FAFC; text-decoration: underline; }
+.mc-po-prov { color: #93C5FD; font-weight: 700; }
 .mc-po-clock { color: #E2E8F0; text-shadow: 0 1px 3px rgba(0,0,0,0.85); }
 .mc-po-titlerow { position: relative; height: 42px; margin-top: 4px; }
 .mc-po-titles { float: left; max-width: 720px; }

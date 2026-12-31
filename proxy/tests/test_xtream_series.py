@@ -846,6 +846,116 @@ class XtreamSeriesTests(unittest.TestCase):
         self.assertIsNotNone(nxt3)
         self.assertEqual(nxt3["name"], "Solo Leveling S01E03")
 
+    def test_find_item_mirrors_and_api_endpoint(self):
+        import base64
+        from flask import Flask
+        from routes.iptv import iptv_bp
+
+        self.assertEqual(catalog_db.provider_label("http://dorencdn.online:80/series/u/p/1.mp4"), "dorencdn")
+        self.assertEqual(catalog_db.provider_label("http://dbonline.tech-cdn.top:80/series/u/p/2.mp4"), "dbonline")
+        self.assertEqual(catalog_db.provider_label("https://cdn.jmvstream.com/live/ch.m3u8"), "jmvstream")
+        self.assertEqual(catalog_db.provider_label("http://live.lixe.net/live/u/p/3.ts"), "lixe")
+        self.assertEqual(catalog_db.provider_label("http://186.219.52.187/live.m3u8"), "186.219.52.187")
+
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- My Hero Academia: Vigilantes S01E02 - Take off',
+            "http://dorencdn.online:80/series/u/p/5464753.mp4",
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- My Hero Academia: Vigilantes S01E02 - Take off',
+            "http://dorencdn.online:80/series/u/p/5464999.mp4",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",My Hero Academia Vigilantes S01E02',
+            "http://dbonline.tech-cdn.top:80/series/u/p/39272.mp4",
+            '#EXTINF:-1 group-title="SÉRIES / LEGENDADAS",My Hero Academia: Vigilantes [L] S01E02',
+            "http://encontreaquix.org:80/series/u/p/2886621.mp4",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",My Hero Academia Vigilantes S01E01',
+            "http://dbonline.tech-cdn.top:80/series/u/p/39271.mp4",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",My Hero Academia S01E02',
+            "http://dbonline.tech-cdn.top:80/series/u/p/10002.mp4",
+            '#EXTINF:-1 group-title="SÉRIES | MORTA",My Hero Academia Vigilantes S01E02',
+            "http://dead.example.org/series/u/p/999.mp4",
+            '#EXTINF:-1 group-title="Canais HBO",HBO HD',
+            "http://dorencdn.online:80/live/u/p/10.ts",
+            '#EXTINF:-1 group-title="Canais Filmes",HBO FHD',
+            "http://live.lixe.net/live/u/p/20.ts",
+            '#EXTINF:-1 group-title="Canais Filmes",HBO 2 FHD',
+            "http://live.lixe.net/live/u/p/21.ts",
+        ])
+        mirror_db = Path(self._tmp.name) / "mirrors.db"
+        catalog_db.import_text(m3u, label="Mirrors", source_key="test:mirrors", path=mirror_db)
+        catalog_db.mark_vod_host_health(
+            "dead.example.org", status="bad", fail_count=5, scope="series", path=mirror_db
+        )
+
+        cur_url = "http://dorencdn.online:80/series/u/p/5464753.mp4"
+        mirrors = catalog_db.find_item_mirrors(
+            "- My Hero Academia: Vigilantes S01E02 - Take off",
+            url=cur_url,
+            kind="vod",
+            path=mirror_db,
+        )
+        provs = [m["provider"] for m in mirrors]
+        self.assertEqual(provs, ["dorencdn", "dbonline", "encontreaquix"])
+        self.assertTrue(mirrors[0]["isCurrent"])
+        self.assertEqual(mirrors[0]["url"], cur_url)
+        self.assertEqual(mirrors[1]["group"], "SÉRIES | CRUNCHYROLL")
+        self.assertFalse(any("39271" in m["url"] or "10002" in m["url"] for m in mirrors))
+
+        live_mirrors = catalog_db.find_item_mirrors(
+            "HBO HD",
+            url="http://dorencdn.online:80/live/u/p/10.ts",
+            kind="live",
+            path=mirror_db,
+        )
+        self.assertEqual([m["provider"] for m in live_mirrors], ["dorencdn", "lixe"])
+        self.assertFalse(any("HBO 2" in m["name"] for m in live_mirrors))
+
+        app = Flask(__name__)
+        app.register_blueprint(iptv_bp, url_prefix="/api/iptv")
+        b64 = base64.b64encode(cur_url.encode("utf-8")).decode("ascii")
+        with mock.patch.dict(os.environ, {"CATALOG_DB": str(mirror_db), "CACHE_DIR": self._tmp.name}):
+            with app.test_client() as client:
+                res = client.get(
+                    f"/api/iptv/mirrors?title=-%20My%20Hero%20Academia:%20Vigilantes%20S01E02%20-%20Take%20off&b64={b64}&kind=vod",
+                    base_url="http://192.168.100.73:7833",
+                ).get_json()
+        self.assertEqual(res["total"], 3)
+        self.assertEqual(res["currentProvider"], "dorencdn")
+        self.assertEqual([m["provider"] for m in res["mirrors"]], ["dorencdn", "dbonline", "encontreaquix"])
+
+    def test_search_channels_fuzzy_tolerates_minor_typos(self):
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",My Hero Academia S01E01',
+            "http://ok.example.org/series/u/p/1.mp4",
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- My Hero Academia: Vigilantes S01E01',
+            "http://ok.example.org/series/u/p/2.mp4",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",Boku no Hero Academia S01E01',
+            "http://ok.example.org/series/u/p/3.mp4",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",Dungeon Meshi S01E01',
+            "http://ok.example.org/series/u/p/4.mp4",
+            '#EXTINF:-1 group-title="Infantil",My Little Pony S01E01',
+            "http://ok.example.org/series/u/p/5.mp4",
+            '#EXTINF:-1 group-title="Filmes | Ação",The Last Action Hero',
+            "http://ok.example.org/movie/u/p/6.mp4",
+        ])
+        fuzzy_db = Path(self._tmp.name) / "fuzzy.db"
+        catalog_db.import_text(m3u, label="Fuzzy", source_key="test:fuzzy", path=fuzzy_db)
+
+        r1 = catalog_db.list_channels(query="my hero academy", limit=20, path=fuzzy_db)
+        names1 = [c["name"] for c in r1["channels"]]
+        self.assertIn("My Hero Academia S01E01", names1)
+        self.assertIn("- My Hero Academia: Vigilantes S01E01", names1)
+        self.assertNotIn("My Little Pony S01E01", names1)
+        self.assertNotIn("The Last Action Hero", names1)
+
+        r2 = catalog_db.list_channels(query="hero academy", limit=20, path=fuzzy_db)
+        names2 = [c["name"] for c in r2["channels"]]
+        self.assertIn("My Hero Academia S01E01", names2)
+        self.assertIn("Boku no Hero Academia S01E01", names2)
+
+        r3 = catalog_db.list_channels(query="dunfeon", limit=20, path=fuzzy_db)
+        self.assertEqual([c["name"] for c in r3["channels"]], ["Dungeon Meshi S01E01"])
+
 
 if __name__ == "__main__":
     unittest.main()

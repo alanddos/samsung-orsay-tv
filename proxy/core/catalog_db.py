@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import difflib
 import hashlib
 import json
 import os
@@ -3077,6 +3078,40 @@ def _prefix_upper_bound(prefix: str) -> Optional[str]:
     return prefix[:-1] + chr(last + 1)
 
 
+def _fuzzy_row_score(tokens: Sequence[str], row: sqlite3.Row) -> Optional[float]:
+    """Score a catalog row against query tokens allowing minor spelling differences."""
+    nn = str(row["name_norm"] or "")
+    gn = norm_text(str(row["group_name"] or ""))
+    ge = norm_text(str(row["genre"] or "")) if "genre" in row.keys() else ""
+    rg = norm_text(str(row["raw_group"] or ""))
+    blob = f"{nn} {gn} {ge} {rg}"
+    cwords = [w for w in _SEARCH_NON_ALNUM_RE.sub(" ", blob).split() if w]
+    if not cwords:
+        return None
+    total = 0.0
+    for tok in tokens:
+        if tok in blob:
+            total += 1.0
+            continue
+        if len(tok) <= 2:
+            return None
+        best = 0.0
+        max_len_diff = max(3, len(tok) // 2)
+        for cw in cwords:
+            if abs(len(cw) - len(tok)) > max_len_diff:
+                continue
+            r = difflib.SequenceMatcher(None, tok, cw).ratio()
+            if r > best:
+                best = r
+                if best >= 0.95:
+                    break
+        if best < 0.72:
+            return None
+        total += best
+    avg = total / len(tokens)
+    return avg if avg >= 0.80 else None
+
+
 def _search_channels(
     *,
     category: str,
@@ -3253,6 +3288,96 @@ def _search_channels(
                     if matched_combo:
                         _collect(_hydrate_ids(conn, matched_combo))
 
+        # Pass 5: Typo-tolerant fuzzy fallback only when strict passes found 0 matches
+        # (e.g. "my hero academy" -> "My Hero Academia", "dunfeon" -> "Dungeon Meshi").
+        fuzzy_scores: Dict[str, float] = {}
+        if not raw_by_id and offset == 0 and tokens:
+            fuzz_ids: List[str] = []
+            seen_fuzz: set = set()
+
+            def _gather_fuzzy(cand_rows: Sequence[sqlite3.Row]) -> None:
+                for cr in cand_rows:
+                    cid_s = str(cr["id"] or "")
+                    if not cid_s or cid_s in seen_fuzz:
+                        continue
+                    seen_fuzz.add(cid_s)
+                    sc = _fuzzy_row_score(tokens, cr)
+                    if sc is not None:
+                        fuzzy_scores[cid_s] = sc
+                        fuzz_ids.append(cid_s)
+
+            # 5a: Multi-word drop-one-token subsets using fast B-tree prefix + LIKE.
+            if len(tokens) >= 2:
+                subsets = [
+                    [tokens[k] for k in range(len(tokens)) if k != drop_idx]
+                    for drop_idx in range(len(tokens) - 1, -1, -1)
+                ]
+                for sub in subsets:
+                    if len(fuzz_ids) >= pool_limit:
+                        break
+                    s0 = sub[0]
+                    sub_likes = ["%" + _like_escape(t) + "%" for t in sub[1:]]
+                    sub_conds = "".join(" AND c.name_norm LIKE ? ESCAPE '\\'" for _ in sub[1:])
+                    for pref in (s0, f"- {s0}", f"+ {s0}"):
+                        hi = _prefix_upper_bound(pref)
+                        if not hi:
+                            continue
+                        rows = conn.execute(
+                            f"""
+                            SELECT c.id, c.name_norm, c.group_name, c.genre, c.raw_group
+                            FROM channels c INDEXED BY idx_channels_active_name_norm
+                            WHERE {base_where}
+                              AND c.name_norm >= ? AND c.name_norm < ?{sub_conds}
+                            LIMIT 250
+                            """,
+                            simple_params + [pref, hi] + sub_likes,
+                        ).fetchall()
+                        _gather_fuzzy(rows)
+                if len(fuzz_ids) < 20:
+                    for sub in subsets:
+                        if len(fuzz_ids) >= 80:
+                            break
+                        longest_sub = max(sub, key=len)
+                        if len(longest_sub) >= 3:
+                            sub_all_conds = " AND ".join("c.name_norm LIKE ? ESCAPE '\\'" for _ in sub)
+                            sub_all_likes = ["%" + _like_escape(t) + "%" for t in sub]
+                            rows = conn.execute(
+                                f"""
+                                SELECT c.id, c.name_norm, c.group_name, c.genre, c.raw_group
+                                FROM channels c
+                                WHERE {base_where} AND {sub_all_conds}
+                                LIMIT 300
+                                """,
+                                simple_params + sub_all_likes,
+                            ).fetchall()
+                            _gather_fuzzy(rows)
+
+            # 5b: Stem + 3-char B-tree prefix scan when 5a didn't find enough (e.g. single-word typos).
+            if not fuzz_ids:
+                for tok in sorted(tokens, key=len, reverse=True):
+                    if len(tok) < 3 or len(fuzz_ids) >= pool_limit:
+                        continue
+                    p3 = tok[:3]
+                    for pref in (p3, f"- {p3}", f"+ {p3}"):
+                        hi = _prefix_upper_bound(pref)
+                        if not hi:
+                            continue
+                        rows = conn.execute(
+                            f"""
+                            SELECT c.id, c.name_norm, c.group_name, c.genre, c.raw_group
+                            FROM channels c INDEXED BY idx_channels_active_name_norm
+                            WHERE {base_where}
+                              AND c.name_norm >= ? AND c.name_norm < ?
+                            LIMIT 250
+                            """,
+                            simple_params + [pref, hi],
+                        ).fetchall()
+                        _gather_fuzzy(rows)
+
+            if fuzz_ids:
+                _collect(_hydrate_ids(conn, fuzz_ids[:pool_limit]))
+                truncated = False
+
         exact_total = None
         if not skip_total:
             if not truncated:
@@ -3318,7 +3443,7 @@ def _search_channels(
         )
         ep_tuple = _episode_sort_tuple(name) if is_ep else (0, 0)
         yr = -(int(r["year"] or 0)) if "year" in r.keys() else 0
-        return (match_tier, kind_tier, hr, prio, qr, yr, ep_tuple, name.lower())
+        return (match_tier, -round(fuzzy_scores.get(str(r["id"] or ""), 0.0), 3), kind_tier, hr, prio, qr, yr, ep_tuple, name.lower())
 
     # Sort preliminarily before deduplication so best quality/health survives.
     filtered_rows.sort(key=_base_score)
@@ -4561,10 +4686,246 @@ def get_channels_by_urls(
 
 
 _MIRROR_PREFIX_RE = re.compile(r"^[+\-]\s+")
+_GENERIC_PROVIDER_LABEL_RE = re.compile(
+    r"^(?:www|cdn\d*|cdn-\d+|live|stream\d*|vod\d*|tv|play|app|stmv\d*|video\d*|edge\d*|srv\d*|s\d+)$"
+)
+_IPV4_HOST_RE = re.compile(r"^\d+(?:\.\d+){3}$")
+_MIRROR_TAG_RE = re.compile(
+    r"(?:\s*\[(?:l|leg|dub|dual|legendado|dublado|4k|fhd|hd|sd)\]|\s*\((?:l|leg|dub|dual|legendado|dublado)\))",
+    re.IGNORECASE,
+)
+_LIVE_QUAL_TOKEN_RE = re.compile(r"\b(?:uhd|fhd|hd|sd|4k|h265|hevc|60fps)\b", re.IGNORECASE)
+_VOD_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 
 def _strip_mirror_prefix(nn: str) -> str:
     return _MIRROR_PREFIX_RE.sub("", nn).strip()
+
+
+def provider_label(url: str) -> str:
+    """Return a concise readable server/provider label extracted from a stream URL host."""
+    host, _ = _host_port(url or "")
+    if not host:
+        return ""
+    if ":" in host or _IPV4_HOST_RE.match(host):
+        return host
+    parts = [p for p in host.split(".") if p]
+    if not parts:
+        return host
+    if len(parts) >= 3 and _GENERIC_PROVIDER_LABEL_RE.match(parts[0]):
+        return parts[1]
+    return parts[0]
+
+
+def _mirror_core_key(name: str, is_episode: bool, is_live: bool) -> str:
+    """Build punctuation-agnostic comparison key for cross-provider mirror matching."""
+    raw = (series_show_key(name) or name) if is_episode else name
+    clean = _strip_mirror_prefix(norm_text(raw or ""))
+    clean = _MIRROR_TAG_RE.sub(" ", clean)
+    if is_live:
+        clean = _LIVE_QUAL_TOKEN_RE.sub(" ", clean)
+    return _SEARCH_NON_ALNUM_RE.sub(" ", clean).strip()
+
+
+def find_item_mirrors(
+    title: str,
+    *,
+    url: str = "",
+    cid: str = "",
+    kind: str = "",
+    limit: int = 16,
+    path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Find cross-provider mirror streams for the same episode, movie, or live channel.
+
+    Uses punctuation-agnostic normalization so titles like
+    '- My Hero Academia: Vigilantes S01E02 - Take off' match
+    'My Hero Academia Vigilantes S01E02' across different providers/categories
+    while excluding dead or quarantined hosts.
+    """
+    if not db_exists(path):
+        return []
+    ensure_schema(path)
+    cur_url = (url or "").strip()
+    cur_cid = (cid or "").strip()
+    raw_title = (title or "").strip()
+    req_kind = (kind or "").strip().lower()
+
+    if not raw_title and (cur_cid or cur_url):
+        seed = (
+            get_channels_by_cids([cur_cid], include_fallbacks=False, path=path)
+            if cur_cid
+            else get_channels_by_urls([cur_url], path=path)
+        )
+        if seed:
+            raw_title = str(seed[0].get("name") or "").strip()
+            if not req_kind:
+                req_kind = str(seed[0].get("kind") or "").strip().lower()
+    if not raw_title:
+        return []
+
+    is_live = req_kind == "live"
+    ep_tuple = (9999, 9999) if is_live else _episode_sort_tuple(raw_title)
+    is_episode = ep_tuple != (9999, 9999)
+    target_key = _mirror_core_key(raw_title, is_episode=is_episode, is_live=is_live)
+    words = [w for w in target_key.split() if w]
+    if not words:
+        return []
+
+    if len(words) >= 2:
+        w0, w1 = words[0], words[1]
+        base_prefixes = [f"{w0}{sep}{w1}" for sep in (" ", ": ", ". ", "-", ":", "")]
+    else:
+        base_prefixes = [words[0]]
+    search_prefixes = sorted(
+        {p for bp in base_prefixes for p in (bp, f"- {bp}", f"+ {bp}") if p}
+    )
+
+    dead_hosts = get_dead_hosts(path)
+    dead_vod_hosts = get_dead_vod_hosts_by_scope(path)
+    h_clauses, h_params = _host_visibility_clauses(dead_hosts, dead_vod_hosts)
+    base_clauses = ["c.active=1", "COALESCE(h.status,'unknown') <> 'bad'"] + h_clauses
+    base_params: List[Any] = list(h_params)
+    if is_episode or req_kind == "vod":
+        base_clauses.append("c.kind='vod'")
+    elif is_live:
+        base_clauses.append("c.kind='live'")
+
+    if is_episode:
+        _s_num, e_num = ep_tuple
+        ep_pats = sorted(
+            {
+                f"%e{e_num:02d}%",
+                f"%x{e_num:02d}%",
+                f"%e{e_num}%",
+                f"%x{e_num}%",
+                f"% {e_num:02d}%",
+                f"% {e_num}%",
+            }
+        )
+        base_clauses.append(
+            "(" + " OR ".join("c.name_norm LIKE ? ESCAPE '\\'" for _ in ep_pats) + ")"
+        )
+        base_params.extend(ep_pats)
+
+    where_base = " AND ".join(base_clauses)
+    sel_sql = _SELECT_CHANNEL.replace(
+        "FROM channels c",
+        "FROM channels c INDEXED BY idx_channels_active_name_norm",
+        1,
+    )
+
+    rows_by_id: Dict[str, sqlite3.Row] = {}
+    with _connect(path) as conn:
+        for pref in search_prefixes:
+            hi = _prefix_upper_bound(pref)
+            if not hi:
+                continue
+            rows = conn.execute(
+                f"""
+                {sel_sql}
+                WHERE {where_base}
+                  AND c.name_norm >= ? AND c.name_norm < ?
+                LIMIT 300
+                """,
+                base_params + [pref, hi],
+            ).fetchall()
+            for r in rows:
+                rid = str(r["id"] or "")
+                if rid and rid not in rows_by_id:
+                    rows_by_id[rid] = r
+            if len(rows_by_id) >= 500:
+                break
+
+    if not rows_by_id:
+        return []
+
+    target_no_year = _VOD_YEAR_RE.sub(" ", target_key)
+    target_no_year = " ".join(target_no_year.split())
+    target_years = _VOD_YEAR_RE.findall(target_key)
+
+    def _matches_row(row: sqlite3.Row) -> bool:
+        cname = str(row["name"] or "")
+        ckind = str(row["kind"] or "live").lower()
+        if is_episode:
+            if ckind != "vod":
+                return False
+            if _episode_sort_tuple(cname) != ep_tuple:
+                return False
+            return _mirror_core_key(cname, is_episode=True, is_live=False) == target_key
+        if is_live:
+            if ckind != "live":
+                return False
+            return _mirror_core_key(cname, is_episode=False, is_live=True) == target_key
+        if ckind == "live":
+            return False
+        if _episode_sort_tuple(cname) != (9999, 9999):
+            return False
+        ckey = _mirror_core_key(cname, is_episode=False, is_live=False)
+        if ckey == target_key:
+            return True
+        c_no_year = " ".join(_VOD_YEAR_RE.sub(" ", ckey).split())
+        if not c_no_year or c_no_year != target_no_year:
+            return False
+        c_years = _VOD_YEAR_RE.findall(ckey)
+        if target_years and c_years and target_years[-1] != c_years[-1]:
+            return False
+        return True
+
+    health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
+    buckets: Dict[Tuple[str, str], Tuple[Tuple[int, int, int, int, str], sqlite3.Row]] = {}
+    for row in rows_by_id.values():
+        if not _matches_row(row):
+            continue
+        r_url = str(row["url"] or "").strip()
+        r_cid = str(row["id"] or "").strip()
+        r_host = _host_port(r_url)[0] or "unknown"
+        r_group = norm_text(str(row["group_name"] or "outros"))
+        is_cur = bool((cur_cid and r_cid == cur_cid) or (cur_url and r_url == cur_url))
+        r_name = str(row["name"] or "")
+        has_tag = 1 if _MIRROR_TAG_RE.search(r_name) else 0
+        rank = (
+            0 if is_cur else 1,
+            health_rank.get(str(row["health"] or "unknown").lower(), 1),
+            has_tag,
+            int(row["priority"] or 0),
+            r_name.lower(),
+        )
+        bkey = (r_host, r_group)
+        prev = buckets.get(bkey)
+        if prev is None or rank < prev[0]:
+            buckets[bkey] = (rank, row)
+
+    if not buckets:
+        return []
+
+    ordered = sorted(
+        buckets.values(),
+        key=lambda item: (
+            item[0][0],
+            item[0][1],
+            item[0][2],
+            item[0][3],
+            provider_label(str(item[1]["url"] or "")),
+            str(item[1]["group_name"] or "").lower(),
+        ),
+    )
+    cap = max(1, min(int(limit or 16), 40))
+    chosen_rows = [item[1] for item in ordered[:cap]]
+    hydrated = _channels_with_fallbacks(chosen_rows, path=path)
+    out: List[Dict[str, Any]] = []
+    seen_urls: set = set()
+    for ch in hydrated:
+        cu = str(ch.get("url") or "").strip()
+        if not cu or cu in seen_urls:
+            continue
+        seen_urls.add(cu)
+        c_id = str(ch.get("id") or "").strip()
+        ch["host"] = _host_port(cu)[0]
+        ch["provider"] = provider_label(cu)
+        ch["isCurrent"] = bool((cur_cid and c_id == cur_cid) or (cur_url and cu == cur_url))
+        out.append(ch)
+    return out
 
 
 def find_mirrors_by_names(

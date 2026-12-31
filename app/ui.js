@@ -6094,13 +6094,51 @@ var UI = {
             backdrop: it.backdrop || it.thumb || "",
             cover: it.thumb || it.fallbackThumb || "",
             nowProgram: it.nowProgram || "",
-            nextProgram: it.nextProgram || ""
+            nextProgram: it.nextProgram || "",
+            provider: (window.Main && Main.providerLabel) ? Main.providerLabel(it, it.streamUrl) : (it.provider || ""),
+            mirrors: [],
+            mirrorIdx: -1
         };
         var modal = document.getElementById("detailsModal");
         if (modal) modal.style.display = "block";
         this.renderDetailsModal();
         if (this.detailsData.trailerId) {
             this.startDetailsTrailer(this.detailsData.trailerId);
+        }
+
+        if (!it.isShow && it.source !== "files" && window.Main && Main.xhrGet) {
+            var mqs = [];
+            var mTitle = it.title || it.name || "";
+            if (mTitle) mqs.push("title=" + encodeURIComponent(mTitle));
+            if (it.id) mqs.push("id=" + encodeURIComponent(it.id));
+            if (it.url) mqs.push("url=" + encodeURIComponent(it.url));
+            var b64m = /[?&]b64=([^&]+)/.exec(String(it.streamUrl || ""));
+            if (!it.url && b64m && b64m[1]) mqs.push("b64=" + b64m[1]);
+            var mKind = (it.kind === "direct_ts") ? (it.isVod ? "vod" : "live") : (it.kind || "");
+            if (mKind) mqs.push("kind=" + encodeURIComponent(mKind));
+            if (mqs.length) {
+                var detRef = this.detailsData;
+                var selfDet = this;
+                Main.xhrGet(PROXY_URL + "/api/iptv/mirrors?" + mqs.join("&") + "&_t=" + (new Date().getTime()), function(mst, mtxt) {
+                    if (selfDet.detailsData !== detRef || mst !== 200) return;
+                    try {
+                        var mdata = JSON.parse(mtxt);
+                        var mlist = Main.mapMirrorsResponse ? Main.mapMirrorsResponse(mdata.mirrors || [], it, it.streamUrl) : [];
+                        if (mlist.length > 0) {
+                            detRef.mirrors = mlist;
+                            var foundM = -1;
+                            for (var mi = 0; mi < mlist.length; mi++) {
+                                if (mlist[mi].isCurrent) { foundM = mi; break; }
+                            }
+                            detRef.mirrorIdx = foundM >= 0 ? foundM : 0;
+                            if (!detRef.provider && mlist[detRef.mirrorIdx].provider) {
+                                detRef.provider = mlist[detRef.mirrorIdx].provider;
+                            }
+                            selfDet.renderDetailsModal();
+                        }
+                    } catch (e) {}
+                });
+            }
         }
 
         var qs = [];
@@ -6248,6 +6286,7 @@ var UI = {
         if (titEl) titEl.innerHTML = this.esc(d.title || "Sem título");
         if (subEl) subEl.innerHTML = this.esc(d.sub || d.group || "");
         var metaParts = [];
+        if (d.provider) metaParts.push("Servidor: " + d.provider);
         if (d.tmdbGenre) metaParts.push(d.tmdbGenre);
         else if (d.genre) metaParts.push(d.genre);
         if (d.group && d.group !== d.genre) metaParts.push(d.group);
@@ -6269,11 +6308,27 @@ var UI = {
 
         var actions = [];
         var inPlayerSame = !!(window.Main && Main.view === "player" && Main.currentChannelMeta && this.detailsSourceItem && Main.currentChannelMeta.id === this.detailsSourceItem.id && !this.detailsSourceItem.isShow);
+        var playLabel = (this.detailsSourceItem && this.detailsSourceItem.isShow) ? "Ver Episódios" : "Assistir agora";
+        if (inPlayerSame) {
+            playLabel = "Continuar assistindo";
+        } else if (this.detailsSourceItem && !this.detailsSourceItem.isShow && window.Main && Main.getResumePosition) {
+            var detRes = Main.getResumePosition(this.detailsSourceItem, this.detailsSourceItem.streamUrl);
+            if (detRes > 3 && Main.fmtTime) playLabel = "Retomar de " + Main.fmtTime(detRes);
+        }
         actions.push({
             id: "play",
-            label: (this.detailsSourceItem && this.detailsSourceItem.isShow) ? "Ver Episódios" : (inPlayerSame ? "Continuar assistindo" : "Assistir agora"),
+            label: playLabel,
             cls: "primary"
         });
+        if (d.mirrors && d.mirrors.length > 1) {
+            var mIdx = (d.mirrorIdx >= 0 && d.mirrorIdx < d.mirrors.length) ? d.mirrorIdx : 0;
+            var curProvLbl = d.provider || (d.mirrors[mIdx] && d.mirrors[mIdx].provider) || "auto";
+            actions.push({
+                id: "switch_provider",
+                label: "Servidor: " + curProvLbl + " (" + (mIdx + 1) + "/" + d.mirrors.length + ")",
+                cls: ""
+            });
+        }
         if (this.detailsTrailerState === "playing" || this.detailsTrailerState === "loading") {
             actions.push({ id: "mute", label: this.detailsTrailerMuted ? "Som: OFF" : "Som: ON", cls: "" });
         }
@@ -6303,6 +6358,27 @@ var UI = {
         }
     },
 
+    cycleDetailsMirror: function() {
+        var d = this.detailsData;
+        if (!d || !d.mirrors || d.mirrors.length < 2) return;
+        var nextIdx = ((d.mirrorIdx >= 0 ? d.mirrorIdx : 0) + 1) % d.mirrors.length;
+        var chosen = d.mirrors[nextIdx];
+        if (!chosen) return;
+        d.mirrorIdx = nextIdx;
+        d.provider = chosen.provider || (window.Main && Main.providerLabel ? Main.providerLabel(chosen, chosen.streamUrl) : "");
+        d.group = chosen.group || d.group || "";
+        d.title = chosen.title || d.title || "";
+        d.quality = chosen.quality || d.quality || "";
+        this.detailsSourceItem = chosen;
+        this.renderDetailsModal();
+        if (window.Main && Main.showVolToast) {
+            var r = (Main.getResumePosition && Main.fmtTime) ? Main.getResumePosition(chosen, chosen.streamUrl) : 0;
+            var msg = "Servidor " + (nextIdx + 1) + "/" + d.mirrors.length + ": " + (d.provider || "") + (chosen.group ? (" • " + chosen.group) : "");
+            if (r > 3) msg += " (Retomar de " + Main.fmtTime(r) + ")";
+            Main.showVolToast(msg);
+        }
+    },
+
     activateDetailsAction: function(idx) {
         var act = (this.detailsActions || [])[idx];
         var d = this.detailsData;
@@ -6324,6 +6400,10 @@ var UI = {
                 return;
             }
             if (src) this.playItem(src, this.screen || "home");
+            return;
+        }
+        if (act.id === "switch_provider") {
+            this.cycleDetailsMirror();
             return;
         }
         if (act.id === "episodes" && d && d.showTitle) {

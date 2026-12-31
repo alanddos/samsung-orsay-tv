@@ -1744,6 +1744,81 @@ def iptv_resume():
     return jsonify({"ok": bool(entry), "entry": entry}), 200
 
 
+@iptv_bp.route("/mirrors", methods=["GET"])
+def iptv_mirrors():
+    """Return cross-provider stream mirrors for an episode, movie, or live channel."""
+    title = (request.args.get("title") or "").strip()
+    cid = (request.args.get("id") or "").strip()
+    raw_url = (request.args.get("url") or "").strip()
+    b64 = (request.args.get("b64") or "").strip()
+    kind = (request.args.get("kind") or "").strip().lower()
+    try:
+        limit = int(request.args.get("limit") or 16)
+    except Exception:
+        limit = 16
+    limit = max(1, min(limit, 40))
+
+    if not raw_url and b64:
+        try:
+            padded = b64 + "=" * (-len(b64) % 4)
+            raw_url = base64.b64decode(padded.encode("ascii")).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            raw_url = ""
+
+    if not title and not cid and not raw_url:
+        return jsonify({"mirrors": [], "total": 0, "currentProvider": ""}), 400
+
+    mirrors: List[Dict[str, Any]] = []
+    if _catalog_enabled():
+        mirrors = catalog_db.find_item_mirrors(
+            title,
+            url=raw_url,
+            cid=cid,
+            kind=kind,
+            limit=limit,
+        )
+    else:
+        channels, _ = _collect_all_channels()
+        norm_target = re.sub(r"[^a-z0-9]+", " ", catalog_db.norm_text(title or "")).strip()
+        seen = set()
+        for ch in channels:
+            cname = str(ch.get("name") or "")
+            if not cname:
+                continue
+            cnorm = re.sub(r"[^a-z0-9]+", " ", catalog_db.norm_text(cname)).strip()
+            if norm_target and cnorm != norm_target:
+                continue
+            cu = str(ch.get("url") or "").strip()
+            if not cu or cu in seen:
+                continue
+            seen.add(cu)
+            copy = dict(ch)
+            copy["host"] = catalog_db._host_port(cu)[0]
+            copy["provider"] = catalog_db.provider_label(cu)
+            copy["isCurrent"] = bool((cid and ch.get("id") == cid) or (raw_url and cu == raw_url))
+            mirrors.append(copy)
+            if len(mirrors) >= limit:
+                break
+
+    if mirrors and _catalog_enabled():
+        catalog_db.attach_rich_meta_to_channels(mirrors)
+
+    cur_prov = catalog_db.provider_label(raw_url) if raw_url else ""
+    if not cur_prov:
+        for m in mirrors:
+            if m.get("isCurrent") and m.get("provider"):
+                cur_prov = str(m["provider"])
+                break
+
+    return jsonify(
+        {
+            "mirrors": mirrors,
+            "total": len(mirrors),
+            "currentProvider": cur_prov,
+        }
+    ), 200
+
+
 @iptv_bp.route("/epg", methods=["GET"])
 def iptv_epg_lookup():
     """Return Now/Next EPG info + upcoming schedule + favorite state for a channel."""
