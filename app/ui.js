@@ -4208,8 +4208,9 @@ var UI = {
             var d = JSON.parse(txt) || {};
             var items = Main.mapIptvArray(d.channels || []);
             for (var i = 0; i < items.length; i++) {
-                var ipThumb = items[i].id ? ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + "/api/iptv/thumb/" + items[i].id) : (PROXY_URL + "/api/iptv/thumb/" + items[i].id)) : (items[i].thumb || "");
-                list.push({ type: "IPTV", cls: "live", icon: "tv", title: items[i].title, sub: items[i].sub || items[i].group || "", thumb: ipThumb, item: items[i] });
+                var ipThumb = items[i].thumb || (items[i].id ? ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + "/api/iptv/thumb/" + items[i].id) : (PROXY_URL + "/api/iptv/thumb/" + items[i].id)) : "");
+                var ipFb = items[i].fallbackThumb || items[i].backdrop || "";
+                list.push({ type: "IPTV", cls: "live", icon: "tv", title: items[i].title, sub: items[i].sub || items[i].group || "", thumb: ipThumb, fallbackThumb: ipFb, item: items[i] });
             }
             total = Number(d.total || list.length) || list.length;
             hasMore = !!d.has_more;
@@ -4591,9 +4592,19 @@ var UI = {
             var rDisp = (r.type === "IPTV" && r.item) ? this.cardDisplay(r.item, false) : null;
             var rTitle = rDisp ? rDisp.title : r.title;
             var rSub = rDisp ? (rDisp.sub || r.sub) : r.sub;
-            var img = r.thumb
-                ? ('<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(r.thumb) + '&quot;);"></div><div class="mc-card-shade"></div>')
-                : ('<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic(r.icon) + '</div>');
+            var img = "";
+            if (r.thumb || r.fallbackThumb) {
+                img = '<div class="mc-card-iconbg"></div>';
+                if (r.fallbackThumb && r.fallbackThumb !== r.thumb) {
+                    img += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(r.fallbackThumb) + '&quot;);"></div>';
+                }
+                if (r.thumb) {
+                    img += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(r.thumb) + '&quot;);"></div>';
+                }
+                img += '<div class="mc-card-shade"></div>';
+            } else {
+                img = '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic(r.icon) + '</div>';
+            }
             var rCorner = (r.type === "IPTV" && r.item) ? this.rightCornerBadgeHtml(r.item) : "";
             html += '<div id="searchRes-' + i + '" class="mc-sr-card' + last + '" onclick="UI.playSearchResult(' + i + ');">' +
                 img + this.searchBadge(r, rDisp) + rCorner +

@@ -4850,17 +4850,24 @@ def find_item_mirrors(
     ep_tuple = (9999, 9999) if is_live else _episode_sort_tuple(raw_title)
     is_episode = ep_tuple != (9999, 9999)
     target_key = _mirror_core_key(raw_title, is_episode=is_episode, is_live=is_live)
+    target_no_year = " ".join(_VOD_YEAR_RE.sub(" ", target_key).split())
     words = [w for w in target_key.split() if w]
     if not words:
         return []
+    words_no_year = [w for w in target_no_year.split() if w] if (not is_episode and not is_live and target_no_year) else []
 
-    if len(words) >= 2:
-        w0, w1 = words[0], words[1]
-        base_prefixes = [f"{w0}{sep}{w1}" for sep in (" ", ": ", ". ", "-", ":", "")]
-    else:
-        base_prefixes = [words[0]]
+    base_prefixes_set: set = set()
+    for wlist in (words, words_no_year):
+        if not wlist:
+            continue
+        if len(wlist) >= 2:
+            w0, w1 = wlist[0], wlist[1]
+            for sep in (" ", ": ", ". ", "-", ":", ""):
+                base_prefixes_set.add(f"{w0}{sep}{w1}")
+        else:
+            base_prefixes_set.add(wlist[0])
     search_prefixes = sorted(
-        {p for bp in base_prefixes for p in (bp, f"- {bp}", f"+ {bp}") if p}
+        {p for bp in base_prefixes_set for p in (bp, f"- {bp}", f"+ {bp}") if p}
     )
 
     dead_hosts = get_dead_hosts(path)

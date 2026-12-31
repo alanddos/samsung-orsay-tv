@@ -10,10 +10,11 @@ import re
 import subprocess
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Dict, Optional
 
-from flask import Blueprint, Response, redirect
+from flask import Blueprint, Response, redirect, request
 
 from core.config import CACHE_DIR
 from core.process import get_ffmpeg_binary, register_stream, unregister_stream
@@ -269,10 +270,25 @@ def thumb(cid: str):
     with _state:
         info = _known.get(cid)
     logo = (info or {}).get("logo") or ""
+    if not logo:
+        try:
+            from core import catalog_db
+            if catalog_db.db_exists():
+                found = catalog_db.get_channels_by_cids([cid], include_fallbacks=False)
+                if found:
+                    logo = str(found[0].get("logo") or "")
+        except Exception:
+            logo = ""
     if logo:
+        st_tok = (request.args.get("st") or "").strip()
         if logo.startswith("/logo"):
-            return redirect(logo, code=302)
-        b64 = base64.b64encode(logo.encode("utf-8")).decode("ascii")
-        return redirect(f"/logo?b64={b64}", code=302)
+            target = logo
+        else:
+            b64 = base64.b64encode(logo.encode("utf-8")).decode("ascii")
+            target = f"/logo?b64={b64}"
+        if st_tok and "st=" not in target:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}st={urllib.parse.quote(st_tok, safe='')}"
+        return redirect(target, code=302)
 
     return Response(status=404)

@@ -958,6 +958,39 @@ class XtreamSeriesTests(unittest.TestCase):
         self.assertEqual(res["currentProvider"], "dorencdn")
         self.assertEqual([m["provider"] for m in res["mirrors"]], ["dorencdn", "dbonline", "encontreaquix"])
 
+    def test_find_item_mirrors_matches_movies_with_year_and_prefix(self):
+        movie_db = Path(self._tmp.name) / "movie_mirrors.db"
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="Coletâneas Matrix",- Animatrix (2003)',
+            "http://dorencdn.online:80/movie/u/p/5555632.mp4",
+            '#EXTINF:-1 group-title="FILMES / ANIMAÇÃO",Animatrix',
+            "http://encontreaquix.org:80/movie/u/p/2773974.mp4",
+            '#EXTINF:-1 group-title="FILMES | Animação",Animatrix',
+            "http://dbonline.tech-cdn.top:80/movie/u/p/8649.mp4",
+            '#EXTINF:-1 group-title="FILMES / ANIMAÇÃO",Animatrix',
+            "http://feliznatalxp.live:80/movie/u/p/2773974.mp4",
+        ])
+        catalog_db.import_text(m3u, label="Movies", source_key="test:movies", path=movie_db)
+
+        m_from_plain = catalog_db.find_item_mirrors(
+            "Animatrix",
+            url="http://feliznatalxp.live:80/movie/u/p/2773974.mp4",
+            kind="vod",
+            path=movie_db,
+        )
+        self.assertEqual(len(m_from_plain), 4)
+
+        # Switching TO the year-tagged mirror must still return all 4 servers!
+        m_from_year = catalog_db.find_item_mirrors(
+            "- Animatrix (2003)",
+            url="http://dorencdn.online:80/movie/u/p/5555632.mp4",
+            kind="vod",
+            path=movie_db,
+        )
+        self.assertEqual(len(m_from_year), 4)
+        self.assertEqual({m["provider"] for m in m_from_year}, {"dorencdn", "encontreaquix", "dbonline", "feliznatalxp"})
+
     def test_search_channels_fuzzy_tolerates_minor_typos(self):
         m3u = "\n".join([
             "#EXTM3U",
