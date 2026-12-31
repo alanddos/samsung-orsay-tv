@@ -4268,17 +4268,35 @@ var Main = {
               (b.indexOf("AO VIVO") !== -1 ? "" : " mc-badge-blue")));
         var meta = this.currentChannelMeta;
         var epOsd = (!this.castMode && meta && this.isSeriesEpisode(meta)) ? this.parseEpisodeTitle(meta.title || title) : null;
-        var dispTitle = epOsd
-            ? (epOsd.epName ? (epOsd.code + " · " + epOsd.epName) : (epOsd.showName + " · " + epOsd.code))
-            : this.cleanDisplayTitle(title || "Reproduzindo");
+        var isLiveNow = !this.castMode && this.isLiveChannel();
+        var dispTitle;
+        if (epOsd) {
+            dispTitle = epOsd.epName
+                ? (epOsd.code + " · " + epOsd.epName)
+                : (epOsd.season > 0 ? ("Temporada " + epOsd.season + " · Episódio " + epOsd.padE) : ("Episódio " + epOsd.padE));
+        } else {
+            dispTitle = this.cleanDisplayTitle(title || "Reproduzindo");
+        }
         document.getElementById("osdTitle").innerHTML = this.esc(dispTitle || "Reproduzindo");
         document.getElementById("osdState").innerHTML = this.esc(stateLabel || "");
         document.getElementById("osdState").className = "mc-po-status";
         var chEl = document.getElementById("osdChannel");
         if (chEl) {
-            var chName = epOsd ? epOsd.showName : this.cleanDisplayTitle((meta && (meta.title || meta.name)) || "");
-            if (!chName && this.castMode && this.activeCastItem) chName = this.activeCastItem.channel || "";
+            var chName = "";
+            if (epOsd) {
+                chName = epOsd.showName;
+            } else if (this.castMode) {
+                chName = (this.activeCastItem && this.activeCastItem.channel) ? this.activeCastItem.channel : "";
+            } else if (isLiveNow) {
+                chName = this.cleanDisplayTitle((meta && (meta.title || meta.name)) || "");
+            } else {
+                chName = (meta && meta.group) ? meta.group : "";
+            }
+            if (chName && dispTitle && this.normTitle(chName) === this.normTitle(dispTitle)) {
+                chName = "";
+            }
             chEl.innerHTML = this.esc(chName || "");
+            chEl.style.display = chName ? "" : "none";
         }
         this.updateOsdMeta(meta, qualLabel);
         var pEl = document.getElementById("osdProgress");
@@ -4298,8 +4316,7 @@ var Main = {
         var epgEl = document.getElementById("osdEpg");
         if (epgEl) {
             if (epOsd) {
-                var epgTxt = epOsd.showName + ((meta && meta.group) ? (" • " + meta.group) : "");
-                epgEl.innerHTML = this.esc(epgTxt);
+                epgEl.innerHTML = this.esc((meta && meta.group) ? meta.group : "");
             } else {
                 epgEl.innerHTML = "";
             }
