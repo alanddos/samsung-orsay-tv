@@ -761,9 +761,7 @@ def _catalog_list_channels():
     response_total = page["total"]
     has_extra_meta = any((media_type, audio_filter, codec_filter, genre_filter, year_filter, has_epg))
     if not query and quality_filter in ("", "todas") and not has_extra_meta:
-        if category_filter and category_filter in cat_counts:
-            response_total = int(cat_counts[category_filter])
-        elif not category_filter or category_filter.lower() == "todas":
+        if not category_filter or category_filter.lower() == "todas":
             response_total = sum(int(v) for v in cat_counts.values())
 
     if _is_family_request():

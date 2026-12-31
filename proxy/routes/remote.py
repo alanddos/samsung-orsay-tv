@@ -1483,6 +1483,12 @@ function syncFullscreenState() {
     document.body.className = document.body.className.replace(/\s*is-fullscreen/g, '');
   }
   fitStage();
+  try {
+    var win = tvFrame && tvFrame.contentWindow;
+    if (win && win.Main && typeof win.Main.updateOsdFocusUI === 'function') {
+      win.Main.updateOsdFocusUI();
+    }
+  } catch (eSync) {}
   setTimeout(focusTv, 60);
 }
 function enterFullscreen() {

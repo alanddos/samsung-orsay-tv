@@ -38,6 +38,8 @@
             <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></symbol>
             <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6 4h4v16H6zm8 0h4v16h-4z" fill="currentColor"/></symbol>
             <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" fill="currentColor"/></symbol>
+            <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+            <symbol id="i-fullscreen-exit" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M15 20v-5h5M4 15h5v5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
             <symbol id="i-prev" viewBox="0 0 24 24"><path d="M18 5v14L8 12zM6 5v14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></symbol>
             <symbol id="i-next" viewBox="0 0 24 24"><path d="M6 5v14l10-7zM18 5v14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></symbol>
             <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
@@ -354,7 +356,7 @@
                         <span class="mc-po-ctl" id="osdChPrevBtn" title="Anterior" onclick="Main.zapRelative(-1);"><svg class="ic"><use xlink:href="#i-prev"></use></svg><span id="osdChPrevLabel">CH-</span></span>
                         <span class="mc-po-ctl mc-po-play" id="osdPauseBtn" title="Pausar" onclick="Main.togglePlayPause();"><svg class="ic"><use xlink:href="#i-pause"></use></svg><span id="osdPlayLabel">Pausar</span></span>
                         <span class="mc-po-ctl chplus" id="osdChNextBtn" title="Próximo" onclick="Main.zapRelative(1);"><span id="osdChNextLabel">CH+</span><svg class="ic"><use xlink:href="#i-next"></use></svg></span>
-                        <span class="mc-po-icon" id="osdStopBtn" title="Sair do player" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-stop"></use></svg></span>
+                        <span class="mc-po-icon" id="osdFullscreenBtn" title="Tela cheia (F)" onclick="Main.togglePlayerFullscreen();"><svg class="ic"><use id="osdFullscreenIcon" xlink:href="#i-fullscreen"></use></svg></span>
                     </div>
                     <div class="mc-po-cright">
                         <span class="mc-po-vol" id="osdVolBox">

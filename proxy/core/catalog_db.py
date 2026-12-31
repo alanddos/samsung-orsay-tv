@@ -865,6 +865,7 @@ def iter_m3u_entries(
 
         if not stream_url:
             continue
+        norm_group = normalize_category(group)
         host, port = _host_port(stream_url)
         quality, height = parse_quality_from_name(name, raw_group=group)
         meta = extract_entry_metadata(name, group, stream_url)
@@ -873,8 +874,8 @@ def iter_m3u_entries(
             "url": stream_url,
             "name": name,
             "nameNorm": norm_text(name),
-            "groupKey": channel_group_key(name, group),
-            "group": normalize_category(group),
+            "groupKey": channel_group_key(name, norm_group),
+            "group": norm_group,
             "rawGroup": group,
             "quality": quality,
             "height": height,
@@ -3492,7 +3493,7 @@ def _search_channels(
     deduped.sort(key=lambda pair: (pair[0],) + _base_score(pair[1]))
     ordered_rows = [pair[1] for pair in deduped]
     page_rows = ordered_rows[offset : offset + limit]
-    total = exact_total if exact_total is not None else len(ordered_rows)
+    total = len(ordered_rows) if not truncated else (exact_total if exact_total is not None else len(ordered_rows))
     has_more = ((offset + len(page_rows)) < total) or (truncated and len(page_rows) >= limit)
     return {
         "channels": _channels_with_fallbacks(page_rows, path=path),
@@ -3618,6 +3619,7 @@ def list_channels(
     sort: str = "",
     has_epg: bool = False,
     include_fallbacks: bool = True,
+    dedupe: bool = True,
 ) -> Dict[str, Any]:
     """Return one page of channels plus the total count for the same filters."""
     cat = (category or "").strip()
@@ -3834,64 +3836,116 @@ def list_channels(
             if fast_order
             else f"c.priority ASC, {health_rank} ASC, c.name COLLATE NOCASE ASC"
         )
+    dedupe_cat = bool(dedupe and cat and cat.lower() != "todas")
+    # Within a single category, different providers may have imported under
+    # slightly different raw group strings before normalize_category() (giving
+    # different group_key hashes for the exact same normalized channel name).
+    dedupe_key_expr = "COALESCE(NULLIF(c.name_norm,''), NULLIF(c.group_key,''), c.id)"
+    # Prefer lowest priority, then healthiest row, then lowest rowid within each unique channel.
+    dedupe_pick_expr = f"MIN((c.priority * 10 + {health_rank}) * 100000000 + c.rowid) AS _dedupe_rank"
     with _connect(path) as conn:
-        if skip_total and not rm_join:
-            total_row = conn.execute(
-                f"SELECT COUNT(*) FROM channels c WHERE {' AND '.join(simple_clauses)}",
-                simple_params,
-            ).fetchone()
-        else:
+        if dedupe_cat:
             total_row = conn.execute(
                 f"""
-                SELECT COUNT(*) FROM channels c
+                SELECT COUNT(DISTINCT {dedupe_key_expr}) FROM channels c
                 LEFT JOIN channel_health h ON h.channel_id=c.id{rm_join}
                 WHERE {where}
                 """,
                 params,
             ).fetchone()
-        total = int(total_row[0]) if total_row else 0
-        if fast_order and not rm_join:
-            # Only touch a small candidate pool with the health join. The base
-            # query uses idx_channels_group/idx_channels_priority_name and
-            # stops immediately; the outer filter hides bad/unstable channels.
-            outer_where = " AND ".join(outer_clauses) if outer_clauses else "1=1"
-            base_sql = (
-                f"SELECT c.* FROM channels c WHERE {' AND '.join(simple_clauses)} "
-                f"ORDER BY {order_by} LIMIT ?"
+            total = int(total_row[0]) if total_row else 0
+            sel_dedupe = _SELECT_CHANNEL.replace(
+                "FROM channels c",
+                f", {dedupe_pick_expr}\n    FROM channels c",
+                1,
             )
-            page_sql = _SELECT_CHANNEL.replace(
-                "FROM channels c", f"FROM ({base_sql}) c", 1
-            )
-            page_sql += f" WHERE {outer_where} ORDER BY {order_by} LIMIT ? OFFSET ?"
-            pool = offset + limit + 400
-            rows: List[sqlite3.Row] = []
-            for _attempt in range(3):
-                rows = conn.execute(
-                    page_sql,
-                    simple_params + [pool] + outer_params + [limit, offset],
-                ).fetchall()
-                if len(rows) >= limit or pool >= 50000:
-                    break
-                pool *= 4
-        else:
-            sel_sql = _SELECT_CHANNEL
             if rm_join:
-                sel_sql = sel_sql.replace(
+                sel_dedupe = sel_dedupe.replace(
                     "LEFT JOIN channel_health h ON h.channel_id=c.id",
                     f"LEFT JOIN channel_health h ON h.channel_id=c.id{rm_join}",
                     1,
                 )
             rows = conn.execute(
                 f"""
-                {sel_sql}
+                {sel_dedupe}
                 WHERE {where}
+                GROUP BY {dedupe_key_expr}
                 ORDER BY {order_by}
                 LIMIT ? OFFSET ?
                 """,
                 params + [limit, offset],
             ).fetchall()
+        else:
+            if skip_total and not rm_join:
+                total_row = conn.execute(
+                    f"SELECT COUNT(*) FROM channels c WHERE {' AND '.join(simple_clauses)}",
+                    simple_params,
+                ).fetchone()
+            else:
+                total_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM channels c
+                    LEFT JOIN channel_health h ON h.channel_id=c.id{rm_join}
+                    WHERE {where}
+                    """,
+                    params,
+                ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+            if fast_order and not rm_join:
+                # Only touch a small candidate pool with the health join. The base
+                # query uses idx_channels_group/idx_channels_priority_name and
+                # stops immediately; the outer filter hides bad/unstable channels.
+                outer_where = " AND ".join(outer_clauses) if outer_clauses else "1=1"
+                base_sql = (
+                    f"SELECT c.* FROM channels c WHERE {' AND '.join(simple_clauses)} "
+                    f"ORDER BY {order_by} LIMIT ?"
+                )
+                page_sql = _SELECT_CHANNEL.replace(
+                    "FROM channels c", f"FROM ({base_sql}) c", 1
+                )
+                page_sql += f" WHERE {outer_where} ORDER BY {order_by} LIMIT ? OFFSET ?"
+                pool = offset + limit + 400
+                rows = []
+                for _attempt in range(3):
+                    rows = conn.execute(
+                        page_sql,
+                        simple_params + [pool] + outer_params + [limit, offset],
+                    ).fetchall()
+                    if len(rows) >= limit or pool >= 50000:
+                        break
+                    pool *= 4
+            else:
+                sel_sql = _SELECT_CHANNEL
+                if rm_join:
+                    sel_sql = sel_sql.replace(
+                        "LEFT JOIN channel_health h ON h.channel_id=c.id",
+                        f"LEFT JOIN channel_health h ON h.channel_id=c.id{rm_join}",
+                        1,
+                    )
+                rows = conn.execute(
+                    f"""
+                    {sel_sql}
+                    WHERE {where}
+                    ORDER BY {order_by}
+                    LIMIT ? OFFSET ?
+                    """,
+                    params + [limit, offset],
+                ).fetchall()
+            if dedupe and rows:
+                seen_gk: set = set()
+                uniq_rows: List[sqlite3.Row] = []
+                for r in rows:
+                    dk = (
+                        f"{r['name_norm'] or r['group_key'] or r['id']}|"
+                        f"{str(r['group_name'] or '').lower()}"
+                    )
+                    if dk in seen_gk:
+                        continue
+                    seen_gk.add(dk)
+                    uniq_rows.append(r)
+                rows = uniq_rows
     return {
-        "channels": _channels_with_fallbacks(rows, path=path),
+        "channels": _channels_with_fallbacks(rows, path=path) if include_fallbacks else [_row_to_channel(r) for r in rows],
         "total": total,
         "offset": offset,
         "has_more": (offset + len(rows)) < total,

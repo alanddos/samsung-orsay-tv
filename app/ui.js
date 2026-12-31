@@ -967,7 +967,11 @@ var UI = {
                 try { writePrefKey("meutv_resume_v1", JSON.stringify(rmap)); } catch (er) {}
             }
         }
+        var srcList = (row && row.items) ? row.items : [];
         this.playItem(it, "home");
+        if (window.Main && Main.seedPlaybackQueue) {
+            Main.seedPlaybackQueue(it, srcList, { group: it.group || "" });
+        }
     },
 
     setHomeHeroItem: function(it) {
@@ -1393,7 +1397,16 @@ var UI = {
     },
 
     activateHomeHero: function() {
-        if (this.home.hero) this.playItem(this.home.hero, "home");
+        if (this.home.hero) {
+            var itH = this.home.hero;
+            var favList = (this.home.favDeduplicated && this.home.favDeduplicated.length)
+                ? this.home.favDeduplicated
+                : (this.home.cards || []);
+            this.playItem(itH, "home");
+            if (window.Main && Main.seedPlaybackQueue) {
+                Main.seedPlaybackQueue(itH, favList, { group: itH.group || "" });
+            }
+        }
         else if (this.proxyReady) this.openApp(1);
         else { this.proxyReady = false; Main.resolveProxy(true, function(ok) { UI.onProxyReady(ok); }); }
     },
@@ -1405,7 +1418,12 @@ var UI = {
                 return;
             }
             var it = this.home.cards[idx];
-            if (it) this.playItem(it, "home");
+            if (it) {
+                this.playItem(it, "home");
+                if (window.Main && Main.seedPlaybackQueue) {
+                    Main.seedPlaybackQueue(it, this.home.cards || [], { group: it.group || "" });
+                }
+            }
         } else {
             var list = this.app.viewItems || this.app.items || [];
             var it2 = list[idx];
@@ -2501,6 +2519,10 @@ var UI = {
             return;
         }
         this.playItem(it, "app");
+        if (window.Main && Main.seedPlaybackQueue) {
+            var grp = (row.kind === "iptv_cat" && row.query) ? row.query : (it.group || "");
+            Main.seedPlaybackQueue(it, row.items || [], { group: grp, useAppFilters: (row.kind === "iptv_cat") });
+        }
     },
 
     goAppRow: function(idx) {
@@ -2601,6 +2623,10 @@ var UI = {
         Main.cardIdx = idx;
         this.app.cardIdx = idx;
         this.playItem(it, "app");
+        if (window.Main && Main.seedPlaybackQueue) {
+            var grp = (row.kind === "iptv_cat" && row.query) ? row.query : (it.group || "");
+            Main.seedPlaybackQueue(it, row.items || [], { group: grp, useAppFilters: (row.kind === "iptv_cat") });
+        }
     },
 
     updateAppGridScroll: function() {
@@ -3178,6 +3204,10 @@ var UI = {
         Main.items = items;
         Main.cardIdx = idx;
         this.playItem(it, "app");
+        if (window.Main && Main.seedPlaybackQueue) {
+            var grp = (row.kind === "iptv_cat" && row.query) ? row.query : (it.group || "");
+            Main.seedPlaybackQueue(it, row.items || [], { group: grp, useAppFilters: (row.kind === "iptv_cat") });
+        }
     },
 
     catFocusStripInnerHtml: function(it) {
@@ -4600,7 +4630,15 @@ var UI = {
         var r = this.search.results[idx];
         if (!r) return;
         if (this.search.query) Main.saveYtSearchTerm(this.search.query);
+        var srList = [];
+        for (var si = 0; si < this.search.results.length; si++) {
+            if (this.search.results[si] && this.search.results[si].item) srList.push(this.search.results[si].item);
+        }
         this.playItem(r.item, "search");
+        if (window.Main && Main.seedPlaybackQueue) {
+            var singleOnly = (srList.length <= 1);
+            Main.seedPlaybackQueue(r.item, srList, { group: r.item.group || "", skipCategoryFetch: !singleOnly });
+        }
     },
 
     /* ---------- FOCUS ---------- */
@@ -6421,6 +6459,9 @@ var UI = {
                     }
                 }
                 this.playItem(src, playOriginArg);
+                if (window.Main && Main.seedPlaybackQueue && window.Main.view === "player" && (!Main.items || Main.items.length <= 1)) {
+                    Main.seedPlaybackQueue(src, (d && d.mirrors) ? d.mirrors : [src], { group: src.group || "" });
+                }
             }
             return;
         }

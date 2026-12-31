@@ -750,6 +750,59 @@ class CatalogSearchTests(unittest.TestCase):
         self.assertEqual(len(re_movies), 4)
         self.assertIn("FILMES / AÇÃO", {c["group"] for c in re_movies})
 
+    def test_category_listing_deduplicates_cdn_clones_and_keeps_fallbacks(self):
+        dedupe_db = Path(self.tmp.name) / "dedupe.db"
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="DISCOVERY",DISCOVERY CHANNEL FHD',
+            "http://cdn1.example.org/live/disc_fhd.ts",
+            '#EXTINF:-1 group-title="DISCOVERY",DISCOVERY CHANNEL FHD',
+            "http://cdn2.example.org/live/disc_fhd.ts",
+            '#EXTINF:-1 group-title="DISCOVERY",DISCOVERY CHANNEL FHD',
+            "http://cdn3.example.org/live/disc_fhd.ts",
+            '#EXTINF:-1 group-title="DISCOVERY",DISCOVERY CHANNEL HD',
+            "http://cdn1.example.org/live/disc_hd.ts",
+            '#EXTINF:-1 group-title="DISCOVERY",DISCOVERY KIDS',
+            "http://cdn2.example.org/live/kids.ts",
+        ])
+        catalog_db.import_text(m3u, label="Dedupe", source_key="test:dedupe", path=dedupe_db)
+        cid_cdn1 = catalog_db.channel_id_for_url("http://cdn1.example.org/live/disc_fhd.ts")
+        cid_cdn2 = catalog_db.channel_id_for_url("http://cdn2.example.org/live/disc_fhd.ts")
+        with catalog_db._connect(dedupe_db) as conn:
+            conn.execute(
+                "INSERT INTO channel_health(channel_id, status, checked_at) VALUES (?, 'unstable', 1000)",
+                (cid_cdn1,),
+            )
+            conn.execute(
+                "INSERT INTO channel_health(channel_id, status, checked_at) VALUES (?, 'ok', 1000)",
+                (cid_cdn2,),
+            )
+            conn.commit()
+        res = catalog_db.list_channels(category="DISCOVERY", limit=60, path=dedupe_db)
+        self.assertEqual(res["total"], 3)
+        names = [c["name"] for c in res["channels"]]
+        self.assertEqual(len(names), 3)
+        fhd = next(c for c in res["channels"] if c["name"] == "DISCOVERY CHANNEL FHD")
+        # Healthy cdn2 wins primary slot; remaining CDNs become automatic fallbacks
+        self.assertIn("cdn2.example.org", fhd["url"])
+        fb_urls = [fb["url"] for fb in fhd["fallbacks"]]
+        self.assertTrue(any("cdn1.example.org" in u for u in fb_urls))
+        self.assertTrue(any("cdn3.example.org" in u for u in fb_urls))
+
+        raw_res = catalog_db.list_channels(category="DISCOVERY", limit=60, dedupe=False, path=dedupe_db)
+        self.assertEqual(raw_res["total"], 5)
+
+        # Even legacy rows with differing group_key hashes inside the same category collapse cleanly
+        with catalog_db._connect(dedupe_db) as conn:
+            conn.execute(
+                "UPDATE channels SET group_key='legacy-other-gk' WHERE id=?",
+                (cid_cdn1,),
+            )
+            conn.commit()
+        res_legacy = catalog_db.list_channels(category="DISCOVERY", limit=60, path=dedupe_db)
+        self.assertEqual(res_legacy["total"], 3)
+        self.assertEqual(len(res_legacy["channels"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
