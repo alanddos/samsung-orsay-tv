@@ -32,6 +32,7 @@ var UI = {
         railOffset: 0,
         loaded: 0,
         favorites: [],
+        continueItems: [],
         yt: [],
         files: [],
         categories: [],
@@ -407,10 +408,10 @@ var UI = {
         }
         var self = this;
         var ts = "_t=" + now;
-        var pending = 5;
+        var pending = 6;
         var applied = false;
         var homeTimer = null;
-        var favs = [], yts = [], files = [], status = null, cats = [];
+        var favs = [], conts = [], yts = [], files = [], status = null, cats = [];
         function done() {
             pending--;
             if (pending > 0) return;
@@ -418,6 +419,7 @@ var UI = {
             if (applied) return;
             applied = true;
             self.home.favorites = favs;
+            self.home.continueItems = self.mapContinue(conts);
             self.home.yt = yts;
             self.home.files = files;
             self.home.status = status;
@@ -444,6 +446,10 @@ var UI = {
                     }
                 } catch (e5) {}
             }
+            done();
+        });
+        Main.xhrGet(PROXY_URL + "/api/iptv/continue?limit=16&" + ts, function(st, txt) {
+            if (st === 200) { try { conts = (JSON.parse(txt) || {}).items || []; } catch (e0) {} }
             done();
         });
         Main.xhrGet(PROXY_URL + "/api/iptv/favorites?limit=16&" + ts, function(st, txt) {
@@ -502,6 +508,86 @@ var UI = {
                 sizeMb: list[i].sizeMb,
                 thumb: "",
                 streamUrl: PROXY_URL + list[i].streamPath
+            });
+        }
+        return out;
+    },
+
+    mapContinue: function(items) {
+        var out = [];
+        for (var i = 0; i < (items || []).length; i++) {
+            var c = items[i] || {};
+            var isSer = (c.mediaType === "series");
+            var fin = !!c.finished;
+            var nx = (fin && isSer && c.nextEpisode && c.nextEpisode.streamPath) ? c.nextEpisode : null;
+            var srcId = nx ? (nx.id || "") : (c.cid || "");
+            var srcUrl = nx ? (nx.url || "") : (c.url || "");
+            var srcStreamPath = nx ? (nx.streamPath || "") : (c.streamPath || "");
+            var playTitle = nx ? (nx.title || c.showTitle || "") : (c.epTitle || c.showTitle || "Sem título");
+            var showName = c.showTitle || ((window.Main && Main.cleanDisplayTitle) ? Main.cleanDisplayTitle(playTitle) : playTitle);
+            var epMeta = (isSer && window.Main && Main.parseEpisodeTitle) ? Main.parseEpisodeTitle(nx ? nx.title : (c.epTitle || "")) : null;
+            var epCode = epMeta && epMeta.code ? epMeta.code : ((c.epNum > 0) ? ("S" + (c.epSeason < 10 ? "0" : "") + (c.epSeason || 1) + "E" + (c.epNum < 10 ? "0" : "") + c.epNum) : "");
+            var badge = "";
+            var subLine = "";
+            if (isSer) {
+                if (nx) {
+                    badge = epCode ? ("PRÓX. " + epCode) : "PRÓX. EP";
+                    subLine = "Concluído anterior • Próximo: " + (epCode || playTitle);
+                } else if (fin) {
+                    badge = epCode ? ("EP " + epCode.replace(/^S\d+E/i, "")) : "CONCLUÍDO";
+                    subLine = (epCode ? (epCode + " concluído • ") : "") + "Ver episódios";
+                } else {
+                    badge = epCode || "SÉRIE";
+                    if (c.posLabel && c.durLabel) subLine = epCode + " • " + c.posLabel + " / " + c.durLabel;
+                    else if (c.posLabel) subLine = epCode + " • em " + c.posLabel;
+                    else subLine = (epCode ? (epCode + " • ") : "") + (c.group || "Continuar");
+                }
+            } else {
+                badge = "FILME";
+                if (c.posLabel && c.durLabel) subLine = c.posLabel + " / " + c.durLabel;
+                else if (c.posLabel) subLine = "Retomar de " + c.posLabel;
+                else subLine = c.group || "Continuar";
+            }
+            var q = this.qualityFromName((nx && nx.name) || playTitle || "");
+            var rawThumb = c.richThumb || "";
+            if (rawThumb && rawThumb.indexOf("http") !== 0 && window.PROXY_URL) {
+                rawThumb = (window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + rawThumb) : (PROXY_URL + rawThumb);
+            }
+            var cidThumb = srcId ? ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + "/api/iptv/thumb/" + srcId) : (PROXY_URL + "/api/iptv/thumb/" + srcId)) : "";
+            var logoThumb = c.logo ? ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + c.logo) : (PROXY_URL + c.logo)) : "";
+            out.push({
+                kind: (nx && nx.kind) || c.kind || "vod",
+                source: "iptv",
+                mediaType: c.mediaType || "series",
+                isVod: true,
+                isShow: isSer,
+                isContinueCard: true,
+                continueKey: c.key || "",
+                continueFinished: fin,
+                openShowOnActivate: (isSer && !nx && (fin || !srcStreamPath)),
+                showTitle: showName,
+                epTitle: c.epTitle || "",
+                continueBadge: badge,
+                continueSub: subLine,
+                progressPct: fin ? 0 : (parseInt(c.pct || 0, 10) || 0),
+                resumePosHint: fin ? 0 : (parseInt(c.posSec || 0, 10) || 0),
+                id: srcId,
+                groupKey: (nx && nx.groupKey) || c.groupKey || "",
+                fallbacks: (nx && nx.fallbacks) || c.fallbacks || [],
+                url: srcUrl,
+                title: playTitle,
+                sub: subLine,
+                group: (nx && nx.group) || c.group || "IPTV",
+                quality: q || ((nx && nx.quality) || ""),
+                rating: parseFloat(c.rating || 0) || 0,
+                year: parseInt(c.year || 0, 10) || 0,
+                tmdbGenre: c.tmdbGenre || "",
+                plot: c.plot || "",
+                episodesCount: parseInt(c.episodesCount || 0, 10) || 0,
+                thumb: rawThumb || cidThumb || logoThumb,
+                fallbackThumb: logoThumb || cidThumb || rawThumb,
+                streamUrl: srcStreamPath ? (PROXY_URL + srcStreamPath) : "",
+                lastWatched: parseInt(c.updatedAt || 0, 10) || 0
             });
         }
         return out;
@@ -575,6 +661,9 @@ var UI = {
                 last.isShow = !!(window.Main && Main.isSeriesEpisode && Main.isSeriesEpisode(last));
                 hero = last;
             }
+        }
+        if (!hero && this.home.continueItems && this.home.continueItems.length && !this.home.continueItems[0].openShowOnActivate && this.home.continueItems[0].streamUrl) {
+            hero = this.home.continueItems[0];
         }
         if (!hero && rawFavs.length) hero = rawFavs[0];
         this.home.hero = hero;
@@ -655,6 +744,10 @@ var UI = {
             return { isSeeAll: true, seeAllTab: tab, title: title };
         }
         var rows = [];
+        var cw = this.home.continueItems || [];
+        if (cw.length) {
+            rows.push(carry({ id: "continuar", title: "Continuar assistindo", kind: "local", unit: "títulos", items: cw, loaded: true, loading: false, total: cw.length, offset: 0 }));
+        }
         var favs = (this.home.favDeduplicated && this.home.favDeduplicated.length)
             ? this.home.favDeduplicated
             : this.mapFavs(this.home.favorites || []);
@@ -693,8 +786,11 @@ var UI = {
             badge = '<span class="mc-card-badge">ARQUIVO</span>';
             iconName = "folder";
         }
-        var title = disp.title || "Sem título";
-        var sub = disp.sub || "";
+        var title = it.isContinueCard ? (it.showTitle || disp.title || "Sem título") : (disp.title || "Sem título");
+        var sub = it.isContinueCard ? (it.continueSub || disp.sub || "") : (disp.sub || "");
+        var progHtml = (it.progressPct > 0)
+            ? ('<div class="mc-card-prog"><div class="mc-card-prog-fill" style="width:' + Math.min(100, it.progressPct) + '%;"></div></div>')
+            : "";
         var click = ' onclick="UI.activateHomeRowCard(' + rowIdx + ',' + itemIdx + ');"';
         if (it.thumb || it.fallbackThumb) {
             var mediaHtml = '<div class="mc-card-iconbg"></div>';
@@ -707,13 +803,13 @@ var UI = {
             mediaHtml += '<div class="mc-card-shade"></div>';
             return '<div id="' + id + '" class="' + cls + '"' + click + '>' + mediaHtml +
                 badge + '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
-                '<div class="mc-card-sub">' + this.esc(sub) + '</div></div></div>';
+                '<div class="mc-card-sub">' + this.esc(sub) + '</div></div>' + progHtml + '</div>';
         }
         return '<div id="' + id + '" class="' + cls + ' mc-card-textonly"' + click + '>' +
             '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic(iconName) + '</div>' +
             (it.duration ? ('<span class="mc-card-dur">' + this.esc(it.duration) + '</span>') : badge) +
             '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
-            '<div class="mc-card-sub">' + this.esc(sub) + '</div></div></div>';
+            '<div class="mc-card-sub">' + this.esc(sub) + '</div></div>' + progHtml + '</div>';
     },
 
     homeRowCardsHtml: function(row, rowIdx) {
@@ -850,6 +946,24 @@ var UI = {
         if (it.isSeeAll) {
             this.openApp(it.seeAllTab);
             return;
+        }
+        if (it.isContinueCard && (it.openShowOnActivate || !it.streamUrl)) {
+            this.openShowByTitle(it.showTitle || it.title, it.group || "");
+            return;
+        }
+        if (it.isContinueCard && it.resumePosHint > 3 && !it.continueFinished && window.Main && Main.resumeKeysFor && Main.loadResumeMap) {
+            var curResume = Main.getResumePosition ? Main.getResumePosition(it, it.streamUrl) : 0;
+            if (!(curResume > 3)) {
+                var rmap = Main.loadResumeMap();
+                var rkeys = Main.resumeKeysFor(it, it.streamUrl);
+                var rent = { p: it.resumePosHint, u: new Date().getTime() };
+                for (var ri = 0; ri < rkeys.length; ri++) {
+                    if (ri === 0 || rkeys[ri].indexOf("vod:") === 0 || rkeys[ri].indexOf("id:") === 0) {
+                        rmap[rkeys[ri]] = rent;
+                    }
+                }
+                try { writePrefKey("meutv_resume_v1", JSON.stringify(rmap)); } catch (er) {}
+            }
         }
         this.playItem(it, "home");
     },
@@ -2699,8 +2813,8 @@ var UI = {
     },
 
     iptvBadgeHtml: function(it, disp) {
-        var lbl = (it && it.isShow) ? 'SÉRIE' : ((disp && disp.epBadge) || (it && it.isVod ? 'SOB DEMANDA' : 'AO VIVO'));
-        var cls = ((it && it.isShow) || (disp && disp.epBadge) || (it && it.isVod)) ? 'vod' : 'live';
+        var lbl = (it && it.continueBadge) ? it.continueBadge : ((it && it.isShow) ? 'SÉRIE' : ((disp && disp.epBadge) || (it && it.isVod ? 'SOB DEMANDA' : 'AO VIVO')));
+        var cls = ((it && (it.continueBadge || it.isShow || it.isVod)) || (disp && disp.epBadge)) ? 'vod' : 'live';
         return '<span class="mc-card-badge ' + cls + '">' + this.esc(lbl) + '</span>';
     },
 
@@ -5271,6 +5385,15 @@ var UI = {
         this.showView(which);
         if (which === "home") {
             this.loadHome(false);
+            if (window.Main && Main._vodHomeRefreshPending) {
+                Main._vodHomeRefreshPending = false;
+                var selfR = this;
+                setTimeout(function() {
+                    if (selfR.screen === "home" && selfR.proxyReady && (!window.Main || Main.view !== "player")) {
+                        selfR.loadHome(true);
+                    }
+                }, 420);
+            }
             this.startViewerPoll();
         }
         this.refreshFocus();
@@ -5284,6 +5407,7 @@ var UI = {
         this.home.hero = null;
         this.home.cards = [];
         this.home.favorites = [];
+        this.home.continueItems = [];
         this.home.yt = [];
         this.home.files = [];
         this.home.categories = [];

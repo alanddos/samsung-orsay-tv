@@ -816,6 +816,36 @@ class XtreamSeriesTests(unittest.TestCase):
                         self.assertEqual(rd["episodesCount"], 12)
                         self.assertTrue(rd["plot"].startswith("PT:"))
 
+    def test_find_next_series_episode_skips_dead_hosts(self):
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Solo Leveling S01E01',
+            "http://alive.example.org/series/u/p/1.mp4",
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Solo Leveling S01E02',
+            "http://dead.example.org/series/u/p/2.mp4",
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Solo Leveling S01E02',
+            "http://alive.example.org/series/u/p/20.mp4",
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Solo Leveling S01E03',
+            "http://alive.example.org/series/u/p/3.mp4",
+        ])
+        catalog_db.import_text(m3u, label="Test", source_key="test:next", path=self.db_path)
+        catalog_db.mark_vod_host_health(
+            "dead.example.org", status="bad", fail_count=5, scope="series", path=self.db_path
+        )
+
+        nxt = catalog_db.find_next_series_episode(
+            "Solo Leveling", "Solo Leveling S01E01", path=self.db_path
+        )
+        self.assertIsNotNone(nxt)
+        self.assertEqual(nxt["name"], "Solo Leveling S01E02")
+        self.assertIn("alive.example.org", nxt["url"])
+
+        nxt3 = catalog_db.find_next_series_episode(
+            "Solo Leveling", "Solo Leveling S01E02", path=self.db_path
+        )
+        self.assertIsNotNone(nxt3)
+        self.assertEqual(nxt3["name"], "Solo Leveling S01E03")
+
 
 if __name__ == "__main__":
     unittest.main()

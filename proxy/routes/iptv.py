@@ -37,17 +37,21 @@ from core.epg import (
 from core.iptv_profile import (
     add_favorite_channel,
     backfill_favorite_urls,
+    clear_continue_watching,
     clear_favorites,
     clear_resumes,
+    delete_continue_watching,
     delete_resume,
     fmt_watch_time,
     get_category_scores,
+    get_continue_watching,
     get_favorites_summary,
     get_hidden_cids,
     get_resumes,
     get_watch_map,
     hide_channel,
     is_favorite_channel,
+    mark_continue_watching,
     record_category_access,
     remove_favorite_channel,
     save_resume,
@@ -1406,6 +1410,24 @@ def _resolve_b64_url(raw_url: str, raw_b64: str) -> str:
     return u
 
 
+def _lookup_healthy_mirrors(names: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Resolve normalized channel/episode titles to healthy mirror entries."""
+    if not names:
+        return {}
+    if _catalog_enabled():
+        return catalog_db.find_mirrors_by_names(names)
+    want_norms = {catalog_db.norm_text(n) for n in names if n}
+    if not want_norms:
+        return {}
+    all_channels, _ = _collect_all_channels()
+    out: Dict[str, Dict[str, Any]] = {}
+    for cc in all_channels:
+        nn = catalog_db.norm_text(cc.get("name") or "")
+        if nn in want_norms and nn not in out:
+            out[nn] = cc
+    return out
+
+
 @iptv_bp.route("/favorites", methods=["GET", "POST", "DELETE"])
 def iptv_favorites():
     """List, add/toggle, or remove favorite IPTV channels."""
@@ -1475,17 +1497,7 @@ def iptv_favorites():
                 cand_name = rt or (ch_cur.get("name") if ch_cur else "") or (fav.get("name") or "")
                 if cand_name:
                     mirror_names.append(cand_name)
-        mirrors_by_norm: Dict[str, Dict[str, Any]] = {}
-        if mirror_names:
-            if _catalog_enabled():
-                mirrors_by_norm = catalog_db.find_mirrors_by_names(mirror_names)
-            else:
-                want_norms = {catalog_db.norm_text(n) for n in mirror_names if n}
-                all_channels, _ = _collect_all_channels()
-                for cc in all_channels:
-                    nn = catalog_db.norm_text(cc.get("name") or "")
-                    if nn in want_norms and nn not in mirrors_by_norm:
-                        mirrors_by_norm[nn] = cc
+        mirrors_by_norm = _lookup_healthy_mirrors(mirror_names)
         active_favs: List[Dict[str, Any]] = []
         for fav in favs:
             resume_t = (fav.pop("resume_title", "") or "").strip()
@@ -1545,6 +1557,111 @@ def iptv_favorites():
     return jsonify({"favorites": favs, "total": len(favs)}), 200
 
 
+@iptv_bp.route("/continue", methods=["GET", "DELETE"])
+def iptv_continue():
+    """Return or dismiss persistent Continue Watching items (series/animes + unfinished VOD)."""
+    device_id = device_from_request(request)
+    if request.method == "DELETE":
+        if request.args.get("clear") == "1":
+            return jsonify({"ok": True, "cleared": clear_continue_watching(device_id=device_id)}), 200
+        payload = request.get_json(silent=True) or {}
+        key = str(request.args.get("key") or payload.get("key") or "").strip()
+        return jsonify({"ok": True, "removed": delete_continue_watching(key, device_id=device_id)}), 200
+
+    limit = min(30, max(1, int(request.args.get("limit", "16") or 16)))
+    items = get_continue_watching(limit=limit, device_id=device_id)
+    if not items:
+        return jsonify({"items": [], "total": 0}), 200
+
+    use_cat = _catalog_enabled()
+    dead_hosts = set(catalog_db.get_dead_hosts()) if use_cat else set()
+    cids = [it["cid"] for it in items if it.get("cid")]
+    if use_cat:
+        by_cid = {ch["id"]: ch for ch in catalog_db.get_channels_by_cids(cids)} if cids else {}
+    else:
+        all_channels, _ = _collect_all_channels()
+        by_cid = {c["id"]: c for c in all_channels}
+
+    mirror_names: List[str] = []
+    for it in items:
+        ch_cur = by_cid.get(it.get("cid") or "")
+        cur_host = (urllib.parse.urlsplit(it.get("url") or "").hostname or "").lower()
+        ch_host = (urllib.parse.urlsplit((ch_cur or {}).get("url") or "").hostname or "").lower()
+        if not ch_cur or (cur_host and cur_host in dead_hosts) or (ch_host and ch_host in dead_hosts):
+            cand = it.get("ep_title") or it.get("show_title") or ""
+            if cand:
+                mirror_names.append(cand)
+    mirrors_by_norm = _lookup_healthy_mirrors(mirror_names)
+
+    rich_keys: List[str] = []
+    for it in items:
+        st = it.get("show_title") or it.get("ep_title") or ""
+        rk = catalog_db.rich_meta_show_key(st)
+        if rk:
+            rich_keys.append(rk)
+    rich_map = catalog_db.get_rich_meta_map(rich_keys) if (use_cat and rich_keys) else {}
+
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        ch = by_cid.get(it.get("cid") or "")
+        ch_host = (urllib.parse.urlsplit((ch or {}).get("url") or "").hostname or "").lower()
+        if ch and ch_host and ch_host in dead_hosts:
+            alt = None
+            for fb in (ch.get("fallbacks") or []):
+                fb_h = (urllib.parse.urlsplit(fb.get("url") or "").hostname or "").lower()
+                if fb_h and fb_h not in dead_hosts:
+                    alt = fb
+                    break
+            ch = alt
+        if not ch:
+            rnorm = catalog_db.norm_text(it.get("ep_title") or it.get("show_title") or "")
+            mir = mirrors_by_norm.get(rnorm) if rnorm else None
+            if mir:
+                ch = mir
+
+        show_t = it.get("show_title") or it.get("ep_title") or ""
+        rk = catalog_db.rich_meta_show_key(show_t)
+        rm = rich_map.get(rk) or {}
+        next_ep = None
+        if use_cat and it.get("media_type") == "series" and it.get("finished"):
+            next_ep = catalog_db.find_next_series_episode(show_t, it.get("ep_title") or "")
+
+        row: Dict[str, Any] = {
+            "key": it.get("key") or "",
+            "mediaType": it.get("media_type") or "series",
+            "showTitle": show_t,
+            "epTitle": it.get("ep_title") or show_t,
+            "epSeason": int(it.get("ep_season") or 0),
+            "epNum": int(it.get("ep_num") or 0),
+            "cid": (ch.get("id") if ch else "") or (it.get("cid") or ""),
+            "url": (ch.get("url") if ch else "") or (it.get("url") or ""),
+            "group": (ch.get("group") if ch else "") or (it.get("group") or ""),
+            "logo": (ch.get("logo") if ch else "") or (it.get("logo") or ""),
+            "streamPath": (ch.get("streamPath") if ch else "") or "",
+            "kind": (ch.get("kind") if ch else "") or "vod",
+            "groupKey": (ch.get("groupKey") if ch else "") or "",
+            "fallbacks": (ch.get("fallbacks") if ch else []) or [],
+            "posSec": int(it.get("pos") or 0),
+            "posLabel": it.get("pos_label") or "",
+            "durSec": int(it.get("dur_sec") or 0),
+            "durLabel": it.get("dur_label") or "",
+            "pct": int(it.get("pct") or 0),
+            "finished": bool(it.get("finished")),
+            "watchLabel": it.get("watch_label") or "",
+            "updatedAt": int(it.get("updated_at") or 0),
+            "rating": rm.get("rating") or (ch.get("rating") if ch else 0) or 0,
+            "year": rm.get("year") or (ch.get("year") if ch else 0) or 0,
+            "tmdbGenre": rm.get("tmdbGenre") or (ch.get("tmdbGenre") if ch else "") or "",
+            "richThumb": rm.get("richThumb") or (ch.get("richThumb") if ch else "") or "",
+            "plot": rm.get("plot") or (ch.get("plot") if ch else "") or "",
+            "episodesCount": rm.get("episodesCount") or (ch.get("episodesCount") if ch else 0) or 0,
+        }
+        if next_ep:
+            row["nextEpisode"] = next_ep
+        out.append(row)
+    return jsonify({"items": out, "total": len(out)}), 200
+
+
 @iptv_bp.route("/resume", methods=["GET", "POST", "DELETE"])
 def iptv_resume():
     """Get, save, or delete VOD resume positions for the active device/account."""
@@ -1560,6 +1677,35 @@ def iptv_resume():
     if (request.method == "DELETE" and request.args.get("clear") == "1") or action == "clear":
         cleared = clear_resumes(device_id=device_id)
         return jsonify({"ok": True, "cleared": cleared}), 200
+    if action == "touch":
+        cw_entry = mark_continue_watching(
+            title=str(payload.get("title") or ""),
+            url=str(payload.get("url") or ""),
+            cid=str(payload.get("cid") or ""),
+            group=str(payload.get("group") or ""),
+            logo=str(payload.get("logo") or ""),
+            pos=float(payload.get("pos") or 0),
+            duration=float(payload.get("duration") or 0),
+            finished=False,
+            media_type=str(payload.get("media_type") or ""),
+            device_id=device_id,
+        )
+        return jsonify({"ok": True, "continue": cw_entry}), 200
+    if action == "finish":
+        removed = delete_resume(keys, device_id=device_id)
+        cw_entry = mark_continue_watching(
+            title=str(payload.get("title") or ""),
+            url=str(payload.get("url") or ""),
+            cid=str(payload.get("cid") or ""),
+            group=str(payload.get("group") or ""),
+            logo=str(payload.get("logo") or ""),
+            pos=0,
+            duration=float(payload.get("duration") or 0),
+            finished=True,
+            media_type=str(payload.get("media_type") or ""),
+            device_id=device_id,
+        )
+        return jsonify({"ok": True, "removed": removed, "continue": cw_entry}), 200
     if request.method == "DELETE" or action == "delete":
         removed = delete_resume(keys, device_id=device_id)
         return jsonify({"ok": True, "removed": removed}), 200
@@ -1569,6 +1715,11 @@ def iptv_resume():
         duration=payload.get("duration") or 0,
         title=str(payload.get("title") or ""),
         device_id=device_id,
+        cid=str(payload.get("cid") or ""),
+        url=str(payload.get("url") or ""),
+        group=str(payload.get("group") or ""),
+        logo=str(payload.get("logo") or ""),
+        media_type=str(payload.get("media_type") or ""),
     )
     if entry:
         try:

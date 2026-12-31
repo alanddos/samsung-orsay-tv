@@ -4515,14 +4515,39 @@ var Main = {
             keys: syncKeys,
             pos: Math.round(pos),
             duration: (this.mediaDuration > 0) ? this.mediaDuration : 0,
-            title: (meta && meta.title) ? meta.title : ""
+            title: (meta && meta.title) ? meta.title : "",
+            cid: (meta && meta.id) ? meta.id : "",
+            url: (meta && meta.url) ? meta.url : (this.currentStreamUrl || ""),
+            group: (meta && meta.group) ? meta.group : "",
+            logo: (meta && meta.fallbackThumb) ? meta.fallbackThumb : ((meta && meta.logo) ? meta.logo : ""),
+            media_type: (meta && this.isSeriesEpisode(meta)) ? "series" : ((meta && meta.isVod) ? "movie" : "")
         };
+        if (typeof UI !== "undefined" && UI.home) UI.home.loaded = 0;
         if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function" && typeof Blob !== "undefined") {
             try {
                 var blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
                 if (navigator.sendBeacon(this.withSessionUrl(PROXY_URL + "/api/iptv/resume?" + deviceQueryParam()), blob)) return;
             } catch (eb) {}
         }
+        this.xhrPost(PROXY_URL + "/api/iptv/resume", payload, function() {});
+    },
+
+    notifyContinueWatching: function(meta, streamUrl, markFinished, posSec) {
+        if (!PROXY_URL || !meta || this.castMode) return;
+        if (!this.isResumableItem(meta) || meta.source === "files") return;
+        var payload = {
+            action: markFinished ? "finish" : "touch",
+            keys: markFinished ? this.resumeKeysFor(meta, streamUrl) : [],
+            title: meta.title || "",
+            cid: meta.id || "",
+            url: meta.url || streamUrl || "",
+            group: meta.group || "",
+            logo: meta.fallbackThumb || meta.logo || "",
+            duration: (this.mediaDuration > 0) ? this.mediaDuration : 0,
+            pos: (typeof posSec === "number" && isFinite(posSec) && posSec > 0) ? Math.round(posSec) : 0,
+            media_type: this.isSeriesEpisode(meta) ? "series" : (meta.isVod ? "movie" : "")
+        };
+        if (typeof UI !== "undefined" && UI.home) UI.home.loaded = 0;
         this.xhrPost(PROXY_URL + "/api/iptv/resume", payload, function() {});
     },
 
@@ -4545,9 +4570,11 @@ var Main = {
         });
     },
 
-    clearResumePosition: function(meta, streamUrl) {
+    clearResumePosition: function(meta, streamUrl, markFinished) {
+        var useMeta = meta || this.currentChannelMeta;
+        var useUrl = streamUrl || this.currentStreamUrl;
         var map = this.loadResumeMap();
-        var keys = this.resumeKeysFor(meta || this.currentChannelMeta, streamUrl || this.currentStreamUrl);
+        var keys = this.resumeKeysFor(useMeta, useUrl);
         var changed = false;
         for (var i = 0; i < keys.length; i++) {
             if (map[keys[i]]) {
@@ -4555,9 +4582,14 @@ var Main = {
                 changed = true;
             }
         }
-        if (!changed) return;
-        try { writePrefKey("meutv_resume_v1", JSON.stringify(map)); } catch (e) {}
-        if (PROXY_URL && keys && keys.length) {
+        if (changed) {
+            try { writePrefKey("meutv_resume_v1", JSON.stringify(map)); } catch (e) {}
+        }
+        if (markFinished && useMeta && !this.castMode && useMeta.source !== "files") {
+            this.notifyContinueWatching(useMeta, useUrl, true, 0);
+            return;
+        }
+        if (changed && PROXY_URL && keys && keys.length) {
             this.xhrPost(PROXY_URL + "/api/iptv/resume", { action: "delete", keys: keys }, function() {});
         }
     },
@@ -4835,6 +4867,9 @@ var Main = {
             for (var mk in meta) if (Object.prototype.hasOwnProperty.call(meta, mk)) rem[mk] = meta[mk];
             if (!rem.streamUrl && streamUrl) rem.streamUrl = this.streamUrlWithStart(streamUrl, 0);
             UI.rememberIptv(rem);
+        }
+        if (!this.castMode && meta && this.isResumableItem(meta) && meta.source !== "files") {
+            this.notifyContinueWatching(meta, streamUrl, false, playOffset);
         }
         if (!this.castMode && this.isSeriesEpisode(meta)) {
             this.ensureSeriesEpisodes(meta);
@@ -5877,7 +5912,7 @@ var Main = {
         if (terminalEnd && this.isResumableItem(this.currentChannelMeta)) {
             if (this._vodNaturallyEnded) {
                 // OK pressed after natural end restarts intentionally from 0.
-                this.clearResumePosition(this.currentChannelMeta, this.currentStreamUrl);
+                this.clearResumePosition(this.currentChannelMeta, this.currentStreamUrl, true);
                 this.directSeekOffset = 0;
                 this.vodResumeAt = null;
                 resumeAt = 0;
@@ -5910,6 +5945,10 @@ var Main = {
             this._durationTimer = null;
         }
         this.saveResumePosition(true);
+        if (this.currentChannelMeta && this.isResumableItem(this.currentChannelMeta) && typeof UI !== "undefined" && UI.home) {
+            UI.home.loaded = 0;
+            this._vodHomeRefreshPending = true;
+        }
         this._playSeq = (this._playSeq || 0) + 1;
         this._offloadAttemptSeq = (this._offloadAttemptSeq || 0) + 1;
         this._clearOffloadEngine();
@@ -6578,12 +6617,12 @@ var Main = {
             var el = document.getElementById("playerOsd");
             if (!el || Main.view !== "player") return;
             if (Main.sideMenuOpen || Main.epgGuideOpen || Main.kbOpen || Main.offlinePromptOpen) return;
-            if (Main._progressDragging || Main._volumeDragging) {
+            if (Main._progressDragging || Main._volumeDragging || Main._osdHover) {
                 Main.showOsd();
                 return;
             }
             el.style.display = "none";
-        }, 5000);
+        }, 3500);
     },
 
     osdSeekTargetFromEvent: function(ev) {
@@ -6636,6 +6675,20 @@ var Main = {
             }, wheelOpts);
         }
         var osd = document.getElementById("playerOsd");
+        if (this.videoEl && this.videoEl.addEventListener) {
+            this.videoEl.addEventListener("click", function(ev) {
+                if (self.view !== "player") return;
+                if (self.sideMenuOpen || self.epgGuideOpen || self.kbOpen || self.offlinePromptOpen) return;
+                if (ev && ev.stopPropagation) ev.stopPropagation();
+                if (self.isOsdVisible()) {
+                    if (self.osdTimer) { clearTimeout(self.osdTimer); self.osdTimer = null; }
+                    if (osd) osd.style.display = "none";
+                } else {
+                    self.showOsd();
+                    if (self.isLiveChannel()) self.showEpgOverlay();
+                }
+            });
+        }
         if (osd && osd.querySelectorAll) {
             var bars = osd.querySelectorAll(".mc-po-top, .mc-po-bottom");
             for (var bi = 0; bi < bars.length; bi++) {
@@ -7889,7 +7942,7 @@ var Main = {
                         : (isFinite(rawEndDur) && rawEndDur >= 15 && rawEndCur >= 10 && rawEndCur >= rawEndDur - 3);
                     if (nearNaturalEnd) {
                         self._vodNaturallyEnded = true;
-                        self.clearResumePosition(self.currentChannelMeta, self.currentStreamUrl);
+                        self.clearResumePosition(self.currentChannelMeta, self.currentStreamUrl, true);
                         self.isPlaying = false;
                         if (self.isSeriesEpisode(self.currentChannelMeta)) {
                             var endedMeta = self.currentChannelMeta;

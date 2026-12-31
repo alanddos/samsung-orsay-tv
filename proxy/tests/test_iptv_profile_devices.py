@@ -277,6 +277,151 @@ class IptvProfileDeviceTests(unittest.TestCase):
         self.assertEqual(favs[0].get("resume_title"), "Rooster Fighter S01E04")
         self.assertGreaterEqual(favs[0]["watch_sec"], 3720)
 
+    def test_continue_watching_deduplicates_and_survives_episode_completion(self):
+        dev = "web-cw"
+        # Live TV and radio never enter Continue Watching even with long watch times
+        iptv_profile.record_iptv_watch(
+            "http://cdn.test/live/hbo2.ts", 7200.0, name="HBO 2 FHD", group="CANAIS HBO", device_id=dev
+        )
+        iptv_profile.record_iptv_watch(
+            "http://cdn.test/live/radio.ts", 600.0, name="Jovem Pan FM", group="Rádios", device_id=dev
+        )
+        self.assertEqual(iptv_profile.get_continue_watching(device_id=dev), [])
+
+        # Watching Ep 01, Ep 02, Ep 03 collapses into ONE show entry at Ep 03
+        iptv_profile.record_iptv_watch(
+            "http://cdn.test/series/dungeon_01.mp4", 1200.0,
+            name="Dungeon Meshi S01E01", group="SÉRIES / CRUNCHOROLL", device_id=dev
+        )
+        iptv_profile.record_iptv_watch(
+            "http://cdn.test/series/dungeon_02.mp4", 1200.0,
+            name="Dungeon Meshi S01E02", group="SÉRIES / CRUNCHOROLL", device_id=dev
+        )
+        iptv_profile.save_resume(
+            ["ep:ep3", "vod:dungeon meshi s01e03"],
+            pos=720,
+            duration=1440,
+            title="Dungeon Meshi S01E03",
+            url="http://cdn.test/series/dungeon_03.mp4",
+            group="SÉRIES / CRUNCHOROLL",
+            media_type="series",
+            device_id=dev,
+        )
+        cw = iptv_profile.get_continue_watching(device_id=dev)
+        self.assertEqual(len(cw), 1)
+        self.assertEqual(cw[0]["media_type"], "series")
+        self.assertEqual(cw[0]["show_title"], "Dungeon Meshi")
+        self.assertEqual(cw[0]["ep_title"], "Dungeon Meshi S01E03")
+        self.assertEqual(cw[0]["pct"], 50)
+        self.assertFalse(cw[0]["finished"])
+
+        # Finishing Ep 03 clears second-level resume marker, but KEEPS the anime in Continue Watching
+        iptv_profile.delete_resume(["ep:ep3", "vod:dungeon meshi s01e03"], device_id=dev)
+        iptv_profile.mark_continue_watching(
+            title="Dungeon Meshi S01E03",
+            url="http://cdn.test/series/dungeon_03.mp4",
+            group="SÉRIES / CRUNCHOROLL",
+            duration=1440,
+            finished=True,
+            media_type="series",
+            device_id=dev,
+        )
+        self.assertEqual(iptv_profile.get_resumes(dev), {})
+        cw_after = iptv_profile.get_continue_watching(device_id=dev)
+        self.assertEqual(len(cw_after), 1)
+        self.assertTrue(cw_after[0]["finished"])
+        self.assertEqual(cw_after[0]["show_title"], "Dungeon Meshi")
+        self.assertEqual(cw_after[0]["ep_num"], 3)
+
+        # Unfinished movie appears, and disappears from active list once finished
+        iptv_profile.save_resume(
+            ["vod:o menino e a garca (2023)"],
+            pos=1800,
+            duration=7200,
+            title="O Menino e a Garça (2023)",
+            url="http://cdn.test/movie/garca.mp4",
+            group="Filmes | Animação",
+            media_type="movie",
+            device_id=dev,
+        )
+        cw_mov = iptv_profile.get_continue_watching(device_id=dev)
+        self.assertEqual({x["media_type"] for x in cw_mov}, {"series", "movie"})
+        iptv_profile.mark_continue_watching(
+            title="O Menino e a Garça (2023)",
+            url="http://cdn.test/movie/garca.mp4",
+            group="Filmes | Animação",
+            duration=7200,
+            finished=True,
+            media_type="movie",
+            device_id=dev,
+        )
+        cw_done = iptv_profile.get_continue_watching(device_id=dev)
+        self.assertEqual([x["show_title"] for x in cw_done], ["Dungeon Meshi"])
+
+        # Delete dismisses show cleanly
+        self.assertTrue(iptv_profile.delete_continue_watching(cw_done[0]["key"], device_id=dev))
+        self.assertEqual(iptv_profile.get_continue_watching(device_id=dev), [])
+
+    def test_continue_watching_routes_touch_finish_and_delete(self):
+        try:
+            from flask import Flask
+            from routes.iptv import iptv_bp
+        except Exception as exc:
+            self.skipTest(f"flask/rotas indisponiveis: {exc}")
+
+        app = Flask(__name__)
+        app.register_blueprint(iptv_bp)
+        client = app.test_client()
+        hdr = {"X-Device-Id": "tv-cw-1"}
+
+        # Start episode ("touch") immediately registers the show even before saving seek position
+        r1 = client.post(
+            "/api/iptv/resume",
+            headers=hdr,
+            json={
+                "action": "touch",
+                "title": "Frieren S01E05",
+                "url": "http://cdn.test/series/frieren_5.mp4",
+                "group": "ANIMES",
+                "media_type": "series",
+                "duration": 1440,
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        rc1 = client.get("/api/iptv/continue", headers=hdr).get_json()
+        self.assertEqual(len(rc1["items"]), 1)
+        self.assertEqual(rc1["items"][0]["showTitle"], "Frieren")
+        self.assertFalse(rc1["items"][0]["finished"])
+
+        # Natural finish keeps Frieren in /api/iptv/continue with finished=True
+        r2 = client.post(
+            "/api/iptv/resume",
+            headers=hdr,
+            json={
+                "action": "finish",
+                "keys": ["vod:frieren s01e05"],
+                "title": "Frieren S01E05",
+                "url": "http://cdn.test/series/frieren_5.mp4",
+                "group": "ANIMES",
+                "media_type": "series",
+                "duration": 1440,
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        rc2 = client.get("/api/iptv/continue", headers=hdr).get_json()
+        self.assertEqual(len(rc2["items"]), 1)
+        self.assertTrue(rc2["items"][0]["finished"])
+
+        # Device isolation on /api/iptv/continue
+        rc_other = client.get("/api/iptv/continue", headers={"X-Device-Id": "web-other"}).get_json()
+        self.assertEqual(rc_other["items"], [])
+
+        # DELETE removes it
+        r_del = client.delete(f"/api/iptv/continue?key={rc2['items'][0]['key']}", headers=hdr)
+        self.assertEqual(r_del.status_code, 200)
+        self.assertTrue(r_del.get_json()["removed"])
+        self.assertEqual(client.get("/api/iptv/continue", headers=hdr).get_json()["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

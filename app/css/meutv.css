@@ -426,6 +426,19 @@ html, body {
 .mc-card-badge.yt { background-color: #F8FAFC; color: #0B0E14; }
 .mc-card-badge.dur { left: auto; right: 8px; }
 .mc-card-badge.dur.rating { background-color: rgba(250,204,21,0.94); color: #111827; font-weight: 700; }
+.mc-card-prog {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background-color: rgba(255,255,255,0.22);
+    z-index: 3;
+}
+.mc-card-prog-fill {
+    height: 100%;
+    background-color: #3B82F6;
+}
 .mc-card-iconbg {
     position: absolute;
     left: 0;
@@ -975,66 +988,55 @@ html, body {
     top: 0;
     width: 960px;
     box-sizing: border-box;
-    height: 132px;
-    padding: 16px 24px;
-    background: -webkit-linear-gradient(top, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.45) 55%, rgba(0,0,0,0) 100%);
-    background: linear-gradient(to bottom, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.45) 55%, rgba(0,0,0,0) 100%);
+    height: 100px;
+    padding: 10px 24px 0 24px;
+    background: -webkit-linear-gradient(top, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.34) 68%, rgba(0,0,0,0) 100%);
+    background: linear-gradient(to bottom, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.34) 68%, rgba(0,0,0,0) 100%);
 }
-.mc-po-top-left { float: left; height: 36px; line-height: 36px; }
-.mc-po-top-right { float: right; height: 36px; line-height: 36px; white-space: nowrap; }
+.mc-po-top-head { position: relative; height: 28px; }
+.mc-po-top-left { float: left; height: 28px; line-height: 28px; }
+.mc-po-top-right { float: right; height: 28px; line-height: 28px; white-space: nowrap; }
 .mc-po-voltar {
     display: inline-block;
-    height: 34px;
-    line-height: 34px;
-    padding: 0 14px;
-    margin-right: 12px;
-    border: 1px solid rgba(255,255,255,0.25);
-    border-radius: 17px;
-    background-color: rgba(22,27,38,0.82);
+    height: 26px;
+    line-height: 26px;
+    padding: 0 11px;
+    margin-right: 10px;
+    border: 1px solid rgba(255,255,255,0.20);
+    border-radius: 14px;
+    background-color: rgba(15,20,30,0.52);
     color: #F8FAFC;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
     vertical-align: top;
 }
-.mc-po-voltar .ic { width: 16px; height: 16px; margin-right: 7px; vertical-align: -3px; }
-.mc-po-channel { display: inline-block; height: 36px; line-height: 36px; margin-left: 12px; color: #F8FAFC; font-size: 14px; font-weight: 600; vertical-align: top; max-width: 330px; white-space: nowrap; overflow: hidden; }
-.mc-po-meta { display: inline-block; height: 36px; line-height: 36px; margin-left: 10px; color: #94A3B8; font-family: 'JetBrains Mono', monospace; font-size: 10px; vertical-align: top; }
-.mc-po-clock { color: #E2E8F0; }
-
-/* Bottom controls */
-.mc-po-bottom {
-    pointer-events: auto;
-    position: absolute;
-    left: 0;
-    bottom: 0;
-    width: 960px;
-    box-sizing: border-box;
-    padding: 0 24px 18px 24px;
-    background: -webkit-linear-gradient(top, rgba(0,0,0,0) 0%, rgba(0,0,0,0.55) 30%, rgba(0,0,0,0.96) 100%);
-    background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.55) 30%, rgba(0,0,0,0.96) 100%);
-}
-.mc-po-titlerow { position: relative; height: 76px; }
-.mc-po-titles { float: left; max-width: 700px; }
+.mc-po-voltar .ic { width: 14px; height: 14px; margin-right: 5px; vertical-align: -2px; }
+.mc-po-channel { display: inline-block; height: 28px; line-height: 28px; margin-left: 10px; color: #F8FAFC; font-size: 13px; font-weight: 600; vertical-align: top; max-width: 340px; white-space: nowrap; overflow: hidden; text-shadow: 0 1px 3px rgba(0,0,0,0.85); }
+.mc-po-meta { display: inline-block; height: 28px; line-height: 28px; margin-left: 10px; color: #CBD5E1; font-family: 'JetBrains Mono', monospace; font-size: 10px; vertical-align: top; text-shadow: 0 1px 3px rgba(0,0,0,0.85); }
+.mc-po-clock { color: #E2E8F0; text-shadow: 0 1px 3px rgba(0,0,0,0.85); }
+.mc-po-titlerow { position: relative; height: 42px; margin-top: 4px; }
+.mc-po-titles { float: left; max-width: 720px; }
 .mc-po-title {
     color: #F8FAFC;
     font-family: 'Plus Jakarta Sans', Arial, sans-serif;
-    font-size: 28px;
-    line-height: 34px;
+    font-size: 18px;
+    line-height: 22px;
     font-weight: 700;
-    letter-spacing: -0.3px;
+    letter-spacing: -0.2px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.92);
 }
-.mc-po-sub { margin-top: 3px; color: #CBD5E1; font-size: 12px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 700px; }
+.mc-po-sub { margin-top: 2px; color: #CBD5E1; font-size: 11px; line-height: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 720px; text-shadow: 0 1px 3px rgba(0,0,0,0.92); }
 .mc-po-status {
     float: right;
-    height: 22px;
-    line-height: 22px;
-    margin-top: 5px;
-    padding: 0 9px;
+    height: 20px;
+    line-height: 20px;
+    margin-top: 2px;
+    padding: 0 8px;
     border-radius: 4px;
-    background-color: rgba(22,27,38,0.85);
+    background-color: rgba(15,20,30,0.55);
     color: #22C55E;
     font-family: 'JetBrains Mono', monospace;
     font-size: 9px;
@@ -1043,29 +1045,42 @@ html, body {
 }
 .mc-po-status.paused { color: #EAB308; }
 
+/* Bottom controls — ultra-compact YouTube-style scrim leaving subtitle band clear */
+.mc-po-bottom {
+    pointer-events: auto;
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 960px;
+    box-sizing: border-box;
+    padding: 14px 24px 7px 24px;
+    background: -webkit-linear-gradient(top, rgba(0,0,0,0) 0%, rgba(0,0,0,0.26) 40%, rgba(0,0,0,0.68) 100%);
+    background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.26) 40%, rgba(0,0,0,0.68) 100%);
+}
+
 /* Progress */
-.mc-po-progressrow { position: relative; height: 18px; margin-top: 4px; }
-.mc-po-ptime { float: left; width: 112px; height: 18px; line-height: 18px; color: #E2E8F0; font-family: 'JetBrains Mono', monospace; font-size: 10px; white-space: nowrap; }
-.mc-po-live { float: right; height: 18px; line-height: 18px; color: #60A5FA; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 600; }
+.mc-po-progressrow { position: relative; height: 14px; margin-top: 0; }
+.mc-po-ptime { float: left; width: 112px; height: 14px; line-height: 14px; color: #F1F5F9; font-family: 'JetBrains Mono', monospace; font-size: 10px; white-space: nowrap; text-shadow: 0 1px 3px rgba(0,0,0,0.95); }
+.mc-po-live { float: right; height: 14px; line-height: 14px; color: #93C5FD; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 600; text-shadow: 0 1px 3px rgba(0,0,0,0.95); }
 .mc-po-progress {
     position: absolute;
     left: 120px;
     right: 88px;
     top: 0;
-    height: 18px;
+    height: 14px;
 }
 .mc-po-progress.seekable { cursor: pointer; }
 .mc-po-progress-track {
     position: relative;
-    margin-top: 7px;
-    height: 4px;
-    background-color: rgba(255,255,255,0.22);
+    margin-top: 5px;
+    height: 3px;
+    background-color: rgba(255,255,255,0.28);
     border-radius: 2px;
     overflow: hidden;
 }
 .mc-po-progress.seekable:hover .mc-po-progress-track {
-    margin-top: 6px;
-    height: 6px;
+    margin-top: 4px;
+    height: 5px;
     border-radius: 3px;
 }
 .mc-po-progress .progress-buffer {
@@ -1107,46 +1122,46 @@ html, body {
 }
 
 /* Controls */
-.mc-po-controls { position: relative; height: 40px; margin-top: 8px; }
-.mc-po-cleft { float: left; height: 40px; }
-.mc-po-cright { float: right; height: 40px; white-space: nowrap; }
+.mc-po-controls { position: relative; height: 30px; margin-top: 4px; }
+.mc-po-cleft { float: left; height: 30px; }
+.mc-po-cright { float: right; height: 30px; white-space: nowrap; }
 .mc-po-ctl {
     display: inline-block;
-    height: 38px;
-    line-height: 38px;
-    padding: 0 16px;
-    margin-right: 8px;
-    border: 1px solid rgba(255,255,255,0.22);
-    border-radius: 19px;
-    background-color: rgba(22,27,38,0.85);
+    height: 28px;
+    line-height: 28px;
+    padding: 0 11px;
+    margin-right: 6px;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 14px;
+    background-color: rgba(15,20,30,0.48);
     color: #F8FAFC;
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 600;
     vertical-align: top;
 }
-.mc-po-ctl .ic { width: 16px; height: 16px; margin-right: 7px; vertical-align: -3px; }
-.mc-po-ctl.chplus .ic { margin-right: 0; margin-left: 7px; }
+.mc-po-ctl .ic { width: 14px; height: 14px; margin-right: 5px; vertical-align: -2px; }
+.mc-po-ctl.chplus .ic { margin-right: 0; margin-left: 5px; }
 .mc-po-ctl.mc-po-play {
-    background-color: rgba(59,130,246,0.22);
+    background-color: rgba(59,130,246,0.24);
     color: #F8FAFC;
-    border-color: rgba(96,165,250,0.48);
+    border-color: rgba(96,165,250,0.45);
     box-shadow: none;
 }
 .mc-po-icon {
     display: inline-block;
-    width: 38px;
-    height: 38px;
-    line-height: 38px;
+    width: 28px;
+    height: 28px;
+    line-height: 28px;
     text-align: center;
-    margin-right: 8px;
-    border: 1px solid rgba(255,255,255,0.22);
-    border-radius: 19px;
-    background-color: rgba(22,27,38,0.85);
+    margin-right: 6px;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 14px;
+    background-color: rgba(15,20,30,0.48);
     color: #F8FAFC;
     vertical-align: top;
 }
 .mc-po-cright .mc-po-icon:last-child { margin-right: 0; }
-.mc-po-icon .ic { width: 17px; height: 17px; vertical-align: -4px; }
+.mc-po-icon .ic { width: 14px; height: 14px; vertical-align: -3px; }
 .mc-po-icon.fav-on {
     color: #FACC15;
     border-color: #CA8A04;
@@ -1158,9 +1173,9 @@ html, body {
 }
 .mc-po-vol {
     display: inline-block;
-    height: 40px;
-    line-height: 40px;
-    margin-right: 10px;
+    height: 30px;
+    line-height: 30px;
+    margin-right: 8px;
     vertical-align: top;
     white-space: nowrap;
 }

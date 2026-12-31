@@ -4460,6 +4460,60 @@ def find_show_sample_candidates(
     return ordered[:limit]
 
 
+def find_next_series_episode(
+    show_title: str,
+    current_ep_title: str = "",
+    path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the next healthy episode for *show_title* after *current_ep_title* using local SQLite."""
+    cur_order = _episode_sort_tuple(current_ep_title)
+    if cur_order[0] >= 9999:
+        return None
+    clean_show = _strip_mirror_prefix(norm_text(series_show_key(show_title) or show_title))
+    if not clean_show or not db_exists(path):
+        return None
+    ensure_schema(path)
+    dead = set(get_dead_hosts(path))
+    dead_vod = get_dead_vod_hosts_by_scope(path)
+    dead |= set(dead_vod.get("series") or ()) | set(dead_vod.get("vod") or ())
+    like = f"%{_like_escape(clean_show)}%"
+    with _connect(path) as conn:
+        rows = list(
+            conn.execute(
+                f"""
+                {_SELECT_CHANNEL}
+                WHERE c.active=1 AND c.media_type='series'
+                  AND c.name_norm LIKE ? ESCAPE '\\'
+                ORDER BY c.priority ASC
+                LIMIT 400
+                """,
+                (like,),
+            ).fetchall()
+        )
+    best_row: Optional[sqlite3.Row] = None
+    best_key: Optional[Tuple[int, Tuple[int, int], int]] = None
+    for r in rows:
+        r_name = str(r["name"] or "")
+        r_show = _strip_mirror_prefix(norm_text(series_show_key(r_name) or ""))
+        if r_show != clean_show:
+            continue
+        ep_ord = _episode_sort_tuple(r_name)
+        if ep_ord[0] >= 9999 or ep_ord <= cur_order:
+            continue
+        host = str(r["host"] or "").lower()
+        is_dead = 1 if (host and host in dead) else 0
+        if is_dead:
+            continue
+        cand_key = (is_dead, ep_ord, int(r["priority"] or 0))
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_row = r
+    if best_row is None:
+        return None
+    enriched = _channels_with_fallbacks([best_row], path=path)
+    return enriched[0] if enriched else None
+
+
 def get_channels_by_cids(
     cids: Sequence[str], path: Optional[Path] = None, include_fallbacks: bool = True
 ) -> List[Dict[str, Any]]:

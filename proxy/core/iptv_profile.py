@@ -15,6 +15,7 @@ from core.sanitize import clean_http_url, clean_text, clean_url as sanitize_url
 
 MAX_IPTV_PROFILE_CHANNELS = 300
 MAX_IPTV_RESUMES = 80
+MAX_CONTINUE_WATCHING = 30
 MIN_WATCH_SESSION_SEC = 8.0
 
 _INTERNAL_LOGO_RE = re.compile(r"^/logo\?b64=[A-Za-z0-9+/=%_-]+$")
@@ -23,6 +24,16 @@ _EP_SUFFIX_RE = re.compile(r"\s*(?:[ST]\d{1,2}\s*E\d{1,3}|\d{1,2}\s*x\s*\d{1,3}|
 _EP_NUM_RE = re.compile(r"(?:[ST](\d{1,2})\s*E(\d{1,3})|(\d{1,2})\s*x\s*(\d{1,3})|(?:ep\.?|epis[oó]dio)\s*(\d{1,3}))", re.I)
 _EP_YEAR_RE = re.compile(r"\s*\(\s*\d{4}\s*\)")
 _EP_SEP_RE = re.compile(r"[\s\-–—:|•]+$")
+_VOD_EXT_RE = re.compile(r"\.(mp4|mkv|avi|mov|m4v|webm)(?:\?|$)", re.I)
+_RADIO_GROUP_RE = re.compile(r"\b(?:r[aá]dios?|web\s*r[aá]dio|podcast)\b", re.I)
+_LIVE_GROUP_RE = re.compile(
+    r"\b(?:canais|canal|tv\s*aberta|ao\s*vivo|live|esportes?|not[ií]cias?|telecine|hbo|premiere|combate|24\s*h)\b",
+    re.I,
+)
+_VOD_GROUP_RE = re.compile(
+    r"\b(?:filmes?|cinema|vod|on[\s\-]*demand|s[eé]ries?|animes?|doramas?|novelas?|crunch[yo]roll|netflix|disney|hbo\s*max|prime\s*video|paramount|apple\s*tv|star\+)\b",
+    re.I,
+)
 
 
 def _norm_basic(val: str) -> str:
@@ -30,20 +41,65 @@ def _norm_basic(val: str) -> str:
     return "".join(c for c in txt if not unicodedata.combining(c)).lower().strip()
 
 
-def _series_show_norm(title: str) -> str:
-    """Return normalized show name when title is an episode, else ''."""
-    raw = str(title or "").strip()
+def _extract_show_title(title: str) -> str:
+    """Return human-readable series/anime show title when *title* has an episode marker."""
+    raw = clean_text(title, 120)
     if not raw:
         return ""
-    stripped = _EP_SUFFIX_RE.sub("", raw).strip()
-    stripped = _EP_YEAR_RE.sub("", stripped)
+    ep_stripped = _EP_SUFFIX_RE.sub("", raw).strip()
+    norm_raw = _norm_basic(_EP_SEP_RE.sub("", raw).strip())
+    if _norm_basic(_EP_SEP_RE.sub("", ep_stripped).strip()) == norm_raw:
+        return ""
+    stripped = _EP_YEAR_RE.sub("", ep_stripped)
     stripped = re.sub(r"\s+", " ", stripped).strip()
     stripped = _EP_SEP_RE.sub("", stripped).strip()
     norm_s = _norm_basic(stripped)
-    norm_raw = _norm_basic(_EP_SEP_RE.sub("", raw).strip())
     if not norm_s or norm_s == norm_raw:
         return ""
-    return norm_s
+    return stripped
+
+
+def _series_show_norm(title: str) -> str:
+    """Return normalized show name when title is an episode, else ''."""
+    show = _extract_show_title(title)
+    return _norm_basic(show) if show else ""
+
+
+def _classify_vod_entry(
+    name: str,
+    group: str = "",
+    url: str = "",
+    media_type: str = "",
+    force_vod: bool = False,
+) -> Tuple[str, str, str]:
+    """Return (media_type, cw_key, show_title) for VOD/series items, or ('', '', '') for live/radio."""
+    clean_name = clean_text(name, 120)
+    clean_group = clean_text(group, 60)
+    low_url = (url or "").strip().lower().split("?", 1)[0]
+    mt = (media_type or "").strip().lower()
+    if mt in ("live", "radio") or _RADIO_GROUP_RE.search(clean_group):
+        return ("", "", "")
+
+    is_direct_vod = bool(_VOD_EXT_RE.search(low_url) or "/series/" in low_url or "/movie/" in low_url)
+    show_title = _extract_show_title(clean_name)
+    if mt not in ("series", "movie") and not is_direct_vod and not force_vod:
+        if _LIVE_GROUP_RE.search(clean_group):
+            return ("", "", "")
+        if not show_title and not _VOD_GROUP_RE.search(clean_group):
+            return ("", "", "")
+
+    if mt == "series" or "/series/" in low_url or show_title:
+        resolved_show = show_title or clean_name
+        norm_show = _norm_basic(resolved_show)
+        if not norm_show:
+            return ("", "", "")
+        return ("series", f"series:{norm_show}", resolved_show)
+
+    cid = channel_id_for_url(url.strip()) if (url or "").strip() else ""
+    fallback_norm = _norm_basic(clean_name)
+    if not cid and not fallback_norm:
+        return ("", "", "")
+    return ("movie", f"movie:{cid or fallback_norm}", clean_name)
 
 
 def _episode_order_tuple(title: str) -> Tuple[int, int]:
@@ -94,7 +150,15 @@ def fmt_watch_time(watch_sec: float) -> str:
 
 
 def _default_profile() -> Dict[str, Any]:
-    return {"channels": {}, "cat_scores": {}, "resumes": {}, "hidden": {}, "updated_at": 0}
+    return {
+        "channels": {},
+        "cat_scores": {},
+        "resumes": {},
+        "continue_watching": {},
+        "cw_dismissed": {},
+        "hidden": {},
+        "updated_at": 0,
+    }
 
 
 def _load_profile_locked(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
@@ -107,6 +171,10 @@ def _load_profile_locked(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Any]:
                     data["cat_scores"] = {}
                 if not isinstance(data.get("resumes"), dict):
                     data["resumes"] = {}
+                if not isinstance(data.get("continue_watching"), dict):
+                    data["continue_watching"] = {}
+                if not isinstance(data.get("cw_dismissed"), dict):
+                    data["cw_dismissed"] = {}
                 if not isinstance(data.get("hidden"), dict):
                     data["hidden"] = {}
                 for ch in data.get("channels", {}).values():
@@ -132,6 +200,129 @@ def _save_profile_locked(data: Dict[str, Any], device_id: str = DEFAULT_DEVICE_I
         os.replace(tmp, pfile)
     except Exception:
         pass
+
+
+def _trim_continue_locked(cw: Dict[str, Any]) -> None:
+    if len(cw) <= MAX_CONTINUE_WATCHING:
+        return
+    ordered = sorted(
+        cw.items(),
+        key=lambda kv: (
+            int((kv[1] or {}).get("updated_at") or 0) if isinstance(kv[1], dict) else 0,
+            float((kv[1] or {}).get("watch_sec") or 0) if isinstance(kv[1], dict) else 0.0,
+        ),
+        reverse=True,
+    )
+    trimmed = dict(ordered[:MAX_CONTINUE_WATCHING])
+    cw.clear()
+    cw.update(trimmed)
+
+
+def _upsert_continue_locked(
+    data: Dict[str, Any],
+    *,
+    name: str,
+    group: str = "",
+    url: str = "",
+    cid: str = "",
+    logo: str = "",
+    pos: float = 0.0,
+    duration: float = 0.0,
+    watch_delta: float = 0.0,
+    finished: Optional[bool] = None,
+    media_type: str = "",
+    force_vod: bool = False,
+    explicit_event: bool = False,
+    updated_at: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Create or update a show/movie entry in ``continue_watching`` (never Live TV)."""
+    clean_url = sanitize_url(url)
+    clean_name = clean_text(name, 120)
+    clean_group = clean_text(group, 60)
+    resolved_cid = (cid or "").strip() or (channel_id_for_url(clean_url) if clean_url else "")
+    mt, cw_key, show_title = _classify_vod_entry(
+        clean_name, clean_group, clean_url, media_type=media_type, force_vod=force_vod
+    )
+    if not cw_key:
+        return None
+
+    cw = data.setdefault("continue_watching", {})
+    dismissed = data.get("cw_dismissed")
+    if isinstance(dismissed, dict):
+        dismissed.pop(cw_key, None)
+    now_ts = int(updated_at or time.time())
+    cur = cw.get(cw_key)
+    cur_dict: Dict[str, Any] = dict(cur) if isinstance(cur, dict) else {}
+
+    ep_ord = _episode_order_tuple(clean_name) if mt == "series" else (0, 0)
+    cur_ep_name = clean_text(cur_dict.get("ep_title"), 120)
+    cur_ord = _episode_order_tuple(cur_ep_name) if (mt == "series" and cur_ep_name) else (0, 0)
+    same_ep = bool(cur_ep_name and _norm_basic(cur_ep_name) == _norm_basic(clean_name))
+
+    should_update_ep = (
+        not cur_dict
+        or same_ep
+        or explicit_event
+        or ep_ord >= cur_ord
+        or now_ts >= int(cur_dict.get("updated_at") or 0)
+    )
+
+    out: Dict[str, Any] = {
+        "key": cw_key,
+        "media_type": mt,
+        "show_title": show_title or cur_dict.get("show_title") or clean_name,
+        "ep_title": cur_ep_name or clean_name,
+        "ep_season": int(cur_dict.get("ep_season") or 0),
+        "ep_num": int(cur_dict.get("ep_num") or 0),
+        "cid": cur_dict.get("cid") or resolved_cid,
+        "url": cur_dict.get("url") or clean_url,
+        "group": clean_group or cur_dict.get("group") or "",
+        "logo": _clean_logo(logo) or _clean_logo(cur_dict.get("logo")),
+        "pos": int(cur_dict.get("pos") or 0),
+        "duration": round(float(cur_dict.get("duration") or 0.0), 1),
+        "finished": bool(cur_dict.get("finished")),
+        "watch_sec": round(float(cur_dict.get("watch_sec") or 0.0) + max(0.0, float(watch_delta or 0.0)), 1),
+        "updated_at": max(now_ts, int(cur_dict.get("updated_at") or 0)),
+    }
+
+    if should_update_ep:
+        if clean_name:
+            out["ep_title"] = clean_name
+        if ep_ord != (0, 0):
+            out["ep_season"] = ep_ord[0]
+            out["ep_num"] = ep_ord[1]
+        if resolved_cid:
+            out["cid"] = resolved_cid
+        if clean_url:
+            out["url"] = clean_url
+        if clean_group:
+            out["group"] = clean_group
+        try:
+            dur_v = round(float(duration or 0.0), 1)
+            if dur_v > 0:
+                out["duration"] = dur_v
+        except (TypeError, ValueError):
+            pass
+        if finished is True:
+            out["finished"] = True
+            out["pos"] = 0
+        elif finished is False:
+            out["finished"] = False
+            try:
+                pos_v = int(round(float(pos or 0)))
+            except (TypeError, ValueError):
+                pos_v = 0
+            if pos_v > 3:
+                out["pos"] = pos_v
+            elif not same_ep:
+                out["pos"] = 0
+        elif not same_ep:
+            out["finished"] = False
+            out["pos"] = 0
+
+    cw[cw_key] = out
+    _trim_continue_locked(cw)
+    return out
 
 
 def _trim_channels_locked(channels: Dict[str, Any]) -> None:
@@ -211,6 +402,16 @@ def record_iptv_watch(
             cscores = data.setdefault("cat_scores", {})
             gkey = resolved_group.strip().lower()
             cscores[gkey] = round(float(cscores.get(gkey) or 0.0) + max(0.5, delta / 12.0), 2)
+        _upsert_continue_locked(
+            data,
+            name=resolved_name or str(cur.get("name") or ""),
+            group=resolved_group or str(cur.get("group") or ""),
+            url=clean_url,
+            cid=cid,
+            logo=clean_logo or str(cur.get("logo") or ""),
+            watch_delta=delta,
+            updated_at=now_ts,
+        )
         _trim_channels_locked(channels)
         _save_profile_locked(data, device_id)
 
@@ -262,107 +463,6 @@ def update_channel_meta(url: str, name: str = "", group: str = "", logo: str = "
             changed = True
         if changed:
             _save_profile_locked(data, device_id)
-
-
-def _trim_resumes_locked(resumes: Dict[str, Any]) -> None:
-    if len(resumes) <= MAX_IPTV_RESUMES:
-        return
-    ordered = sorted(
-        resumes.items(),
-        key=lambda kv: int((kv[1] or {}).get("u") or 0) if isinstance(kv[1], dict) else 0,
-        reverse=True,
-    )
-    trimmed = dict(ordered[:MAX_IPTV_RESUMES])
-    resumes.clear()
-    resumes.update(trimmed)
-
-
-def get_resumes(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Dict[str, Any]]:
-    """Return VOD resume positions saved on the server for this device/account."""
-    with _lock:
-        data = _load_profile_locked(device_id)
-        resumes = data.get("resumes") or {}
-        out: Dict[str, Dict[str, Any]] = {}
-        for k, v in resumes.items():
-            if isinstance(v, dict) and float(v.get("p") or 0) > 3:
-                out[str(k)] = dict(v)
-        return out
-
-
-def save_resume(
-    keys: List[str],
-    pos: float,
-    duration: float = 0.0,
-    title: str = "",
-    device_id: str = DEFAULT_DEVICE_ID,
-) -> Dict[str, Any]:
-    """Persist VOD resume seconds under one or more canonical/fallback keys."""
-    try:
-        pos_sec = int(round(float(pos)))
-    except (TypeError, ValueError):
-        pos_sec = 0
-    if pos_sec <= 3:
-        return {}
-    clean_keys = [str(k).strip()[:240] for k in (keys or []) if str(k).strip()]
-    if not clean_keys:
-        return {}
-    now_ms = int(time.time() * 1000)
-    entry: Dict[str, Any] = {"p": pos_sec, "u": now_ms}
-    try:
-        dur_val = round(float(duration or 0.0), 1)
-        if dur_val > 0:
-            entry["d"] = dur_val
-    except (TypeError, ValueError):
-        pass
-    clean_title = clean_text(title, 120)
-    if clean_title:
-        entry["t"] = clean_title
-    with _lock:
-        data = _load_profile_locked(device_id)
-        resumes = data.setdefault("resumes", {})
-        for k in clean_keys[:6]:
-            resumes[k] = dict(entry)
-        _trim_resumes_locked(resumes)
-        _save_profile_locked(data, device_id)
-    return entry
-
-
-def delete_resume(keys: List[str], device_id: str = DEFAULT_DEVICE_ID) -> bool:
-    """Remove VOD resume entries (e.g. when playback completes naturally)."""
-    clean_keys = [str(k).strip()[:240] for k in (keys or []) if str(k).strip()]
-    if not clean_keys:
-        return False
-    with _lock:
-        data = _load_profile_locked(device_id)
-        resumes = data.get("resumes") or {}
-        removed = False
-        for k in clean_keys:
-            if k in resumes:
-                del resumes[k]
-                removed = True
-        if removed:
-            _save_profile_locked(data, device_id)
-        return removed
-
-
-def hide_channel(cid: str, name: str = "", device_id: str = DEFAULT_DEVICE_ID) -> bool:
-    """Hide a channel locally for this device/account without marking it bad globally."""
-    key = (cid or "").strip()
-    if not key:
-        return False
-    with _lock:
-        data = _load_profile_locked(device_id)
-        hidden = data.setdefault("hidden", {})
-        hidden[key] = {"name": clean_text(name, 120), "at": int(time.time())}
-        _save_profile_locked(data, device_id)
-        return True
-
-
-def get_hidden_cids(device_id: str = DEFAULT_DEVICE_ID) -> set:
-    with _lock:
-        data = _load_profile_locked(device_id)
-        hidden = data.get("hidden") or {}
-        return {str(k) for k in hidden.keys() if str(k)}
 
 
 def get_watch_map(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Dict[str, Any]]:
@@ -597,6 +697,11 @@ def save_resume(
     duration: float = 0.0,
     title: str = "",
     device_id: str = DEFAULT_DEVICE_ID,
+    cid: str = "",
+    url: str = "",
+    group: str = "",
+    logo: str = "",
+    media_type: str = "",
 ) -> Dict[str, Any]:
     """Persist VOD resume seconds under one or more canonical/fallback keys."""
     try:
@@ -610,23 +715,358 @@ def save_resume(
         return {}
     now_ms = int(time.time() * 1000)
     entry: Dict[str, Any] = {"p": pos_sec, "u": now_ms}
+    dur_val = 0.0
     try:
         dur_val = round(float(duration or 0.0), 1)
         if dur_val > 0:
             entry["d"] = dur_val
     except (TypeError, ValueError):
-        pass
+        dur_val = 0.0
     clean_title = clean_text(title, 120)
     if clean_title:
         entry["t"] = clean_title
+    inferred_cid = (cid or "").strip()
+    if not inferred_cid:
+        for k in clean_keys:
+            if k.startswith("id:") and len(k) > 3:
+                inferred_cid = k[3:]
+                break
+    has_vod_key = any(k.startswith("vod:") for k in clean_keys)
     with _lock:
         data = _load_profile_locked(device_id)
         resumes = data.setdefault("resumes", {})
         for k in clean_keys[:6]:
             resumes[k] = dict(entry)
         _trim_resumes_locked(resumes)
+        if clean_title or url:
+            _upsert_continue_locked(
+                data,
+                name=clean_title or _resume_display_title(clean_keys[0], entry),
+                group=group,
+                url=url,
+                cid=inferred_cid,
+                logo=logo,
+                pos=pos_sec,
+                duration=dur_val,
+                finished=False,
+                media_type=media_type,
+                force_vod=bool(media_type in ("series", "movie") or has_vod_key),
+                explicit_event=True,
+                updated_at=now_ms // 1000,
+            )
         _save_profile_locked(data, device_id)
     return entry
+
+
+def _delete_matching_resumes_locked(
+    data: Dict[str, Any],
+    *,
+    cid: str = "",
+    ep_norm: str = "",
+    show_norm: str = "",
+) -> bool:
+    """Remove second-level resume entries matching *cid*, episode title, or show title."""
+    resumes = data.get("resumes") or {}
+    removed = False
+    for rk in list(resumes.keys()):
+        rv = resumes.get(rk)
+        rt = _resume_display_title(str(rk), rv) if isinstance(rv, dict) else ""
+        rtn = _norm_basic(rt) if rt else ""
+        match_cid = bool(cid and (rk == f"id:{cid}"))
+        match_ep = bool(ep_norm and rtn == ep_norm)
+        match_show = bool(show_norm and (_series_show_norm(rt) == show_norm or rtn == show_norm))
+        if match_cid or match_ep or match_show:
+            del resumes[rk]
+            removed = True
+    return removed
+
+
+def mark_continue_watching(
+    title: str = "",
+    url: str = "",
+    cid: str = "",
+    group: str = "",
+    logo: str = "",
+    pos: float = 0.0,
+    duration: float = 0.0,
+    finished: Optional[bool] = None,
+    media_type: str = "",
+    device_id: str = DEFAULT_DEVICE_ID,
+) -> Optional[Dict[str, Any]]:
+    """Explicitly record a VOD/series playback start or natural completion in Continue Watching."""
+    if not (title or url):
+        return None
+    with _lock:
+        data = _load_profile_locked(device_id)
+        res = _upsert_continue_locked(
+            data,
+            name=title,
+            group=group,
+            url=url,
+            cid=cid,
+            logo=logo,
+            pos=pos,
+            duration=duration,
+            finished=finished,
+            media_type=media_type,
+            force_vod=True,
+            explicit_event=True,
+        )
+        if res is not None:
+            if finished is True:
+                _delete_matching_resumes_locked(
+                    data,
+                    cid=str(res.get("cid") or ""),
+                    ep_norm=_norm_basic(res.get("ep_title") or title),
+                    show_norm=_norm_basic(res.get("show_title") or "") if res.get("media_type") == "movie" else "",
+                )
+            _save_profile_locked(data, device_id)
+        return dict(res) if res else None
+
+
+def get_continue_watching(limit: int = 20, device_id: str = DEFAULT_DEVICE_ID) -> List[Dict[str, Any]]:
+    """Return Continue Watching items deduplicated by show (series/animes + unfinished VOD)."""
+    with _lock:
+        data = _load_profile_locked(device_id)
+        hidden = {str(k) for k in (data.get("hidden") or {}).keys() if str(k)}
+        dismissed = data.get("cw_dismissed") or {}
+        stored = data.get("continue_watching") or {}
+        by_key: Dict[str, Dict[str, Any]] = {}
+        for k, v in stored.items():
+            if not isinstance(v, dict):
+                continue
+            item = dict(v)
+            item["key"] = str(item.get("key") or k)
+            by_key[item["key"]] = item
+
+        # Backfill seamlessly from existing watch history and resumes without mutating disk.
+        resumes_by_norm: Dict[str, Tuple[int, int, float]] = {}
+        for rkey, rval in (data.get("resumes") or {}).items():
+            if not isinstance(rval, dict):
+                continue
+            try:
+                rp = int(round(float(rval.get("p") or 0)))
+            except (TypeError, ValueError):
+                rp = 0
+            rt = _resume_display_title(str(rkey), rval)
+            rts = int(rval.get("u") or 0)
+            rts_sec = rts // 1000 if rts > 10_000_000_000 else rts
+            try:
+                rd = round(float(rval.get("d") or 0.0), 1)
+            except (TypeError, ValueError):
+                rd = 0.0
+            if rt and rp > 3:
+                rn = _norm_basic(rt)
+                prev_r = resumes_by_norm.get(rn)
+                if not prev_r or rts_sec >= prev_r[0]:
+                    resumes_by_norm[rn] = (rts_sec, rp, rd)
+
+        for ch_cid, ch in (data.get("channels") or {}).items():
+            if not isinstance(ch, dict) or float(ch.get("watch_sec") or 0.0) <= 0:
+                continue
+            cname = clean_text(ch.get("name"), 120)
+            cgroup = clean_text(ch.get("group"), 60)
+            curl = sanitize_url(ch.get("url"))
+            mt, cw_key, show_title = _classify_vod_entry(cname, cgroup, curl)
+            if not cw_key:
+                continue
+            last_w = int(ch.get("last_watched") or 0)
+            r_info = resumes_by_norm.get(_norm_basic(cname))
+            pos_v = r_info[1] if r_info else 0
+            dur_v = r_info[2] if r_info else 0.0
+            upd_v = max(last_w, r_info[0] if r_info else 0)
+            if int(dismissed.get(cw_key) or 0) >= upd_v:
+                continue
+            cand_ord = _episode_order_tuple(cname) if mt == "series" else (0, 0)
+            existing = by_key.get(cw_key)
+            if not existing:
+                by_key[cw_key] = {
+                    "key": cw_key,
+                    "media_type": mt,
+                    "show_title": show_title or cname,
+                    "ep_title": cname,
+                    "ep_season": cand_ord[0],
+                    "ep_num": cand_ord[1],
+                    "cid": str(ch.get("cid") or ch_cid),
+                    "url": curl,
+                    "group": cgroup,
+                    "logo": _clean_logo(ch.get("logo")),
+                    "pos": pos_v,
+                    "duration": dur_v,
+                    "finished": (mt == "movie" and pos_v <= 3),
+                    "watch_sec": round(float(ch.get("watch_sec") or 0.0), 1),
+                    "updated_at": upd_v,
+                }
+            else:
+                ex_ord = _episode_order_tuple(existing.get("ep_title") or "") if mt == "series" else (0, 0)
+                if upd_v > int(existing.get("updated_at") or 0) and cand_ord >= ex_ord:
+                    existing["ep_title"] = cname
+                    existing["ep_season"] = cand_ord[0]
+                    existing["ep_num"] = cand_ord[1]
+                    if curl:
+                        existing["url"] = curl
+                    existing["cid"] = str(ch.get("cid") or ch_cid)
+                    if pos_v > 3:
+                        existing["pos"] = pos_v
+                        existing["finished"] = False
+                    if dur_v > 0:
+                        existing["duration"] = dur_v
+                    existing["updated_at"] = upd_v
+
+        for rkey, rval in (data.get("resumes") or {}).items():
+            if not isinstance(rval, dict):
+                continue
+            try:
+                rp = int(round(float(rval.get("p") or 0)))
+            except (TypeError, ValueError):
+                rp = 0
+            if rp <= 3:
+                continue
+            rt = _resume_display_title(str(rkey), rval)
+            if not rt:
+                continue
+            mt, cw_key, show_title = _classify_vod_entry(rt, force_vod=True)
+            if not cw_key:
+                continue
+            rts = int(rval.get("u") or 0)
+            rts_sec = rts // 1000 if rts > 10_000_000_000 else rts
+            if int(dismissed.get(cw_key) or 0) >= rts_sec:
+                continue
+            try:
+                rd = round(float(rval.get("d") or 0.0), 1)
+            except (TypeError, ValueError):
+                rd = 0.0
+            cid_hint = str(rkey)[3:] if str(rkey).startswith("id:") else ""
+            existing = by_key.get(cw_key)
+            if not existing:
+                rt_norm = _norm_basic(rt)
+                for ex in by_key.values():
+                    if (cid_hint and ex.get("cid") == cid_hint) or (
+                        rt_norm and _norm_basic(ex.get("ep_title") or ex.get("show_title") or "") == rt_norm
+                    ):
+                        existing = ex
+                        cw_key = str(ex.get("key") or cw_key)
+                        break
+            if not existing or rts_sec > int(existing.get("updated_at") or 0):
+                ep_ord = _episode_order_tuple(rt) if mt == "series" else (0, 0)
+                by_key[cw_key] = {
+                    "key": cw_key,
+                    "media_type": mt,
+                    "show_title": show_title or rt,
+                    "ep_title": rt,
+                    "ep_season": ep_ord[0],
+                    "ep_num": ep_ord[1],
+                    "cid": cid_hint or (existing.get("cid") if existing else ""),
+                    "url": existing.get("url") if existing else "",
+                    "group": existing.get("group") if existing else "",
+                    "logo": existing.get("logo") if existing else "",
+                    "pos": rp,
+                    "duration": rd or (existing.get("duration") if existing else 0.0),
+                    "finished": False,
+                    "watch_sec": existing.get("watch_sec") if existing else float(rp),
+                    "updated_at": rts_sec,
+                }
+
+        results: List[Dict[str, Any]] = []
+        for entry in by_key.values():
+            mt = str(entry.get("media_type") or "")
+            cid_e = str(entry.get("cid") or "")
+            if cid_e and cid_e in hidden and mt == "movie":
+                continue
+            pos_e = int(entry.get("pos") or 0)
+            dur_e = float(entry.get("duration") or 0.0)
+            fin_e = bool(entry.get("finished"))
+            if mt == "movie" and (fin_e or pos_e <= 3):
+                continue
+            item = dict(entry)
+            item["pos_label"] = fmt_watch_time(pos_e) if pos_e > 0 else ""
+            item["dur_sec"] = int(round(dur_e)) if dur_e > 0 else 0
+            item["dur_label"] = fmt_watch_time(dur_e) if dur_e > 0 else ""
+            item["pct"] = min(99, max(1, int(round((pos_e / dur_e) * 100)))) if (not fin_e and dur_e > 1 and pos_e > 3) else 0
+            item["watch_label"] = fmt_watch_time(float(item.get("watch_sec") or 0.0))
+            results.append(item)
+
+        results.sort(
+            key=lambda c: (int(c.get("updated_at") or 0), float(c.get("watch_sec") or 0.0)),
+            reverse=True,
+        )
+        return results[:max(1, int(limit or 20))]
+
+
+def delete_continue_watching(key: str, device_id: str = DEFAULT_DEVICE_ID) -> bool:
+    """Remove a single show/movie from Continue Watching (and matching resume entries)."""
+    clean_key = (key or "").strip()[:240]
+    if not clean_key:
+        return False
+    with _lock:
+        data = _load_profile_locked(device_id)
+        cw = data.get("continue_watching") or {}
+        dismissed = data.setdefault("cw_dismissed", {})
+        removed = False
+        now_ts = int(time.time())
+        if clean_key in cw:
+            entry = cw.pop(clean_key, None)
+            dismissed[clean_key] = now_ts
+            removed = True
+            if isinstance(entry, dict):
+                show_norm = _norm_basic(entry.get("show_title") or entry.get("ep_title") or "")
+                _delete_matching_resumes_locked(
+                    data,
+                    cid=str(entry.get("cid") or ""),
+                    show_norm=show_norm,
+                )
+        else:
+            # Even if the entry only came from legacy channels/resumes backfill, remember dismissal.
+            for ch in (data.get("channels") or {}).values():
+                if not isinstance(ch, dict):
+                    continue
+                _, ck, _ = _classify_vod_entry(
+                    clean_text(ch.get("name"), 120),
+                    clean_text(ch.get("group"), 60),
+                    sanitize_url(ch.get("url")),
+                )
+                if ck == clean_key:
+                    dismissed[clean_key] = now_ts
+                    removed = True
+            if clean_key.startswith(("series:", "movie:")):
+                sn = clean_key.split(":", 1)[1]
+                if _delete_matching_resumes_locked(data, show_norm=sn):
+                    dismissed[clean_key] = now_ts
+                    removed = True
+        if len(dismissed) > 100:
+            top = dict(sorted(dismissed.items(), key=lambda kv: int(kv[1] or 0), reverse=True)[:100])
+            data["cw_dismissed"] = top
+        if removed:
+            _save_profile_locked(data, device_id)
+        return removed
+
+
+def clear_continue_watching(device_id: str = DEFAULT_DEVICE_ID) -> bool:
+    """Clear explicit Continue Watching list (and suppress legacy backfill) for this device/account."""
+    with _lock:
+        data = _load_profile_locked(device_id)
+        cw = data.get("continue_watching") or {}
+        now_ts = int(time.time())
+        dismissed = data.setdefault("cw_dismissed", {})
+        had_any = bool(cw)
+        for ck in list(cw.keys()):
+            dismissed[str(ck)] = now_ts
+        for ch in (data.get("channels") or {}).values():
+            if not isinstance(ch, dict) or float(ch.get("watch_sec") or 0.0) <= 0:
+                continue
+            _, ck, _ = _classify_vod_entry(
+                clean_text(ch.get("name"), 120),
+                clean_text(ch.get("group"), 60),
+                sanitize_url(ch.get("url")),
+            )
+            if ck:
+                dismissed[ck] = now_ts
+                had_any = True
+        if not had_any:
+            return False
+        data["continue_watching"] = {}
+        _save_profile_locked(data, device_id)
+        return True
 
 
 def delete_resume(keys: List[str], device_id: str = DEFAULT_DEVICE_ID) -> bool:
@@ -810,6 +1250,14 @@ def merge_profile_from(src_scope: str, dst_scope: str) -> Dict[str, int]:
                 dst_res[rkey] = dict(rval)
                 merged_res += 1
 
+        dst_cw = dst.setdefault("continue_watching", {})
+        for ckey, cval in (src.get("continue_watching") or {}).items():
+            if not isinstance(cval, dict):
+                continue
+            cur_c = dst_cw.get(ckey)
+            if not isinstance(cur_c, dict) or int(cval.get("updated_at") or 0) > int(cur_c.get("updated_at") or 0):
+                dst_cw[ckey] = dict(cval)
+
         dst_hid = dst.setdefault("hidden", {})
         for hcid, hval in (src.get("hidden") or {}).items():
             if hcid not in dst_hid:
@@ -818,5 +1266,6 @@ def merge_profile_from(src_scope: str, dst_scope: str) -> Dict[str, int]:
 
         _trim_channels_locked(dst_ch)
         _trim_resumes_locked(dst_res)
+        _trim_continue_locked(dst_cw)
         _save_profile_locked(dst, dst_id)
         return {"channels": merged_ch, "resumes": merged_res, "hidden": merged_hid}

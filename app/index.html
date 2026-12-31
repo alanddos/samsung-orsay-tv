@@ -306,18 +306,18 @@
 
         <div id="playerOsd" class="player-osd mc-player-osd">
             <div class="mc-po-top">
-                <div class="mc-po-top-left">
-                    <span class="mc-po-voltar" id="osdVoltarBtn" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-back"></use></svg><span>Voltar</span></span>
-                    <span class="mc-badge-live" id="osdType">AO VIVO</span>
-                    <span class="mc-po-channel" id="osdChannel">Canal</span>
-                    <span class="mc-po-meta" id="osdMeta"></span>
+                <div class="mc-po-top-head">
+                    <div class="mc-po-top-left">
+                        <span class="mc-po-voltar" id="osdVoltarBtn" onclick="Main.stopPlayback(true);"><svg class="ic"><use xlink:href="#i-back"></use></svg><span>Voltar</span></span>
+                        <span class="mc-badge-live" id="osdType">AO VIVO</span>
+                        <span class="mc-po-channel" id="osdChannel">Canal</span>
+                        <span class="mc-po-meta" id="osdMeta"></span>
+                    </div>
+                    <div class="mc-po-top-right">
+                        <span class="mc-weather" id="osdWeather"></span>
+                        <span class="mc-clock mc-po-clock" id="osdClock"></span>
+                    </div>
                 </div>
-                <div class="mc-po-top-right">
-                    <span class="mc-weather" id="osdWeather"></span>
-                    <span class="mc-clock mc-po-clock" id="osdClock"></span>
-                </div>
-            </div>
-            <div class="mc-po-bottom">
                 <div class="mc-po-titlerow">
                     <div class="mc-po-titles">
                         <h1 class="mc-po-title" id="osdTitle">Carregando...</h1>
@@ -325,6 +325,8 @@
                     </div>
                     <span class="mc-po-status" id="osdState">CARREGANDO...</span>
                 </div>
+            </div>
+            <div class="mc-po-bottom">
                 <div class="mc-po-progressrow">
                     <span class="mc-po-ptime" id="osdTime">0:00 / --:--</span>
                     <div class="mc-po-progress" id="osdProgressBar">
