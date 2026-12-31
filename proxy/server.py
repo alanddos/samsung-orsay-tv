@@ -89,8 +89,11 @@ def create_app() -> Flask:
     register_routes(app)
 
     try:
-        from core import anime_meta
+        from core import anime_meta, app_bundle
+        from core.config import background_disabled
 
+        if not background_disabled():
+            app_bundle.warm_async()
         anime_meta.start_background_anime_warmup()
     except Exception:
         pass

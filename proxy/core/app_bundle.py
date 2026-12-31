@@ -252,7 +252,7 @@ def _git_short_commit(root: Path) -> str:
     return ""
 
 
-def _build_bundle(root: Path, stat_sig: Tuple[Tuple[str, int, int], ...]) -> Dict[str, Any]:
+def _build_bundle(root: Path, stat_sig: Tuple[Tuple[str, int, int], ...], compile_assets: bool = True) -> Dict[str, Any]:
     raw_parts: Dict[str, str] = {}
     hasher = hashlib.sha1()
     for rel in _CORE_FILES:
@@ -281,8 +281,9 @@ def _build_bundle(root: Path, stat_sig: Tuple[Tuple[str, int, int], ...]) -> Dic
         + raw_parts["ui.js"]
         + "\n;\nif(window.MeuTVBoot&&window.MeuTVBoot.onBundleExecuted){window.MeuTVBoot.onBundleExecuted();}\n"
     )
-    js_bundle = minify_js(js_raw)
-    css_bundle = minify_css(raw_parts["css/style.css"] + "\n" + raw_parts["css/meutv.css"])
+    css_raw = raw_parts["css/style.css"] + "\n" + raw_parts["css/meutv.css"]
+    js_bundle = minify_js(js_raw) if compile_assets else None
+    css_bundle = minify_css(css_raw) if compile_assets else None
 
     manifest = {
         "ok": True,
@@ -294,8 +295,8 @@ def _build_bundle(root: Path, stat_sig: Tuple[Tuple[str, int, int], ...]) -> Dic
         "sprite_path": "/api/app/sprite.html",
         "css_path": "/api/app/css/bundle.css",
         "js_path": "/api/app/js/bundle.js",
-        "js_bytes": len(js_bundle.encode("utf-8")),
-        "css_bytes": len(css_bundle.encode("utf-8")),
+        "js_bytes": len((js_bundle if js_bundle is not None else js_raw).encode("utf-8")),
+        "css_bytes": len((css_bundle if css_bundle is not None else css_raw).encode("utf-8")),
         "body_bytes": len(body_html.encode("utf-8")),
     }
     return {
@@ -304,12 +305,35 @@ def _build_bundle(root: Path, stat_sig: Tuple[Tuple[str, int, int], ...]) -> Dic
         "manifest": manifest,
         "body_html": body_html,
         "sprite_html": sprite_html,
+        "js_raw": js_raw,
+        "css_raw": css_raw,
         "js_bundle": js_bundle,
         "css_bundle": css_bundle,
     }
 
 
-def _get_cached_bundle(app_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+def _compile_asset(bundle: Dict[str, Any], name: str) -> Optional[str]:
+    val = bundle.get(name)
+    if val is not None:
+        return val
+    if name == "js_bundle":
+        compiled = minify_js(bundle.get("js_raw") or "")
+        with _CACHE_LOCK:
+            bundle["js_bundle"] = compiled
+            bundle["manifest"]["js_bytes"] = len(compiled.encode("utf-8"))
+        return compiled
+    if name == "css_bundle":
+        compiled = minify_css(bundle.get("css_raw") or "")
+        with _CACHE_LOCK:
+            bundle["css_bundle"] = compiled
+            bundle["manifest"]["css_bytes"] = len(compiled.encode("utf-8"))
+        return compiled
+    return None
+
+
+def _get_cached_bundle(
+    app_dir: Optional[Path] = None, compile_assets: bool = False
+) -> Optional[Dict[str, Any]]:
     root = resolve_app_dir(app_dir)
     if not root:
         return None
@@ -318,17 +342,31 @@ def _get_cached_bundle(app_dir: Optional[Path] = None) -> Optional[Dict[str, Any
     with _CACHE_LOCK:
         cached = _BUNDLE_CACHE.get(key)
         if cached and cached.get("sig") == stat_sig:
-            return cached
-    built = _build_bundle(root, stat_sig)
+            if not compile_assets or (cached.get("js_bundle") is not None and cached.get("css_bundle") is not None):
+                return cached
+    built = _build_bundle(root, stat_sig, compile_assets=compile_assets)
     with _CACHE_LOCK:
         _BUNDLE_CACHE[key] = built
     return built
 
 
+def warm_async(app_dir: Optional[Path] = None) -> None:
+    """Pre-compile OTA bundles in background so boot manifest + assets stay instant."""
+    def _warm() -> None:
+        try:
+            _get_cached_bundle(app_dir, compile_assets=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True, name="AppBundle-Warm").start()
+
+
 def get_manifest(app_dir: Optional[Path] = None) -> Dict[str, Any]:
-    bundle = _get_cached_bundle(app_dir)
+    bundle = _get_cached_bundle(app_dir, compile_assets=False)
     if not bundle:
         return {"ok": False, "version": "", "hash": "", "sprite_hash": ""}
+    if bundle.get("js_bundle") is None or bundle.get("css_bundle") is None:
+        warm_async(app_dir)
     return dict(bundle["manifest"])
 
 
@@ -364,9 +402,11 @@ def current_version(app_dir: Optional[Path] = None) -> str:
 
 
 def get_asset(name: str, app_dir: Optional[Path] = None) -> Optional[str]:
-    bundle = _get_cached_bundle(app_dir)
+    bundle = _get_cached_bundle(app_dir, compile_assets=False)
     if not bundle:
         return None
+    if name in ("js_bundle", "css_bundle"):
+        return _compile_asset(bundle, name)
     return bundle.get(name)
 
 

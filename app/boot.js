@@ -277,7 +277,7 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
                 return;
             }
             var cand = candidates[idx];
-            xhrText(cand + "/api/app/manifest?_t=" + (new Date().getTime()), 1600, function(st, txt) {
+            xhrText(cand + "/api/app/manifest?_t=" + (new Date().getTime()), 2500, function(st, txt) {
                 if (st === 200 && txt) {
                     try {
                         var m = JSON.parse(txt);
