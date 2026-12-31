@@ -1305,6 +1305,51 @@ class StreamDeviceTests(unittest.TestCase):
             with health_registry._lock:
                 health_registry.iptv_event = saved_event
 
+    def test_night_mode_adds_dynamic_compression_filters_with_video_copy(self):
+        cmd_vod = stream_mod._build_direct_vod_fmp4_cmd(
+            "https://cdn.example.com/movie/film.mp4",
+            start_offset=0,
+            v_codec="h264",
+            a_codec="aac",
+            night_mode=True,
+        )
+        self.assertEqual(cmd_vod[cmd_vod.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd_vod[cmd_vod.index("-c:a") + 1], "aac")
+        af_vod = cmd_vod[cmd_vod.index("-af") + 1]
+        self.assertIn("acompressor=", af_vod)
+        self.assertIn("aresample=async=1:first_pts=0", af_vod)
+
+        relay = object.__new__(stream_mod.StreamRelay)
+        relay.start_offset = 0.0
+        relay.night_mode = True
+        cmd_live = relay._build_ffmpeg_cmd("https://cdn.example.com/live/ch.ts")
+        self.assertEqual(cmd_live[cmd_live.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd_live[cmd_live.index("-c:a") + 1], "aac")
+        self.assertIn("acompressor=", cmd_live[cmd_live.index("-af") + 1])
+
+    def test_stream_vod_mp4_night_mode_routes_to_fmp4_compressor(self):
+        import base64
+        from flask import Flask, Response
+
+        vod_url = "https://cdn.example.com/movie/late_night_film.mp4"
+        test_app = Flask("nightvodtest")
+        test_app.register_blueprint(stream_mod.stream_bp)
+        b64 = base64.b64encode(vod_url.encode("utf-8")).decode("ascii")
+
+        with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
+             mock.patch("routes.stream.catalog_db.get_dead_hosts", return_value=[]), \
+             mock.patch("routes.stream.catalog_db.get_dead_vod_hosts", return_value=[]), \
+             mock.patch("routes.stream._ensure_vod_fmp4_reachable", return_value=None), \
+             mock.patch("routes.stream._stream_vod_passthrough") as mock_pass, \
+             mock.patch("routes.stream._stream_vod_fmp4", return_value=Response(b"NIGHT_FMP4", status=200)) as mock_fmp4:
+            with test_app.test_client() as client:
+                resp = client.get(f"/stream.ts?b64={b64}&fmt=mp4&night=1")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_data(), b"NIGHT_FMP4")
+        mock_pass.assert_not_called()
+        self.assertTrue(mock_fmp4.call_args.kwargs.get("night_mode"))
+
 
 if __name__ == "__main__":
     unittest.main()

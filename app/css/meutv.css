@@ -1216,6 +1216,16 @@ html, body {
     border-color: #FFFFFF;
     color: #1E1E1E;
 }
+.mc-po-ctl.night-on {
+    color: #93C5FD;
+    border-color: #3B82F6;
+    background-color: rgba(59,130,246,0.24);
+}
+.mc-po-ctl.night-on.focused {
+    background-color: #3B82F6;
+    border-color: #FFFFFF;
+    color: #FFFFFF;
+}
 
 /* Guia EPG modal */
 .mc-epg-modal {

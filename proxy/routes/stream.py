@@ -756,11 +756,13 @@ class StreamRelay:
         logo: str = "",
         start_offset: float = 0.0,
         device_id: str = DEFAULT_DEVICE_ID,
+        night_mode: bool = False,
     ) -> None:
         self.url = url
         self.key = url
         self.device_id = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
         self.start_offset = max(0.0, float(start_offset or 0.0))
+        self.night_mode = bool(night_mode)
         self.name = (name or "").strip()
         self.group = (group or "").strip()
         self.logo = (logo or "").strip()
@@ -858,6 +860,10 @@ class StreamRelay:
             '-b:a', '192k',
             '-ar', '44100',
             '-ac', '2',
+        ])
+        if getattr(self, "night_mode", False):
+            ffmpeg_cmd.extend(['-af', _NIGHT_AUDIO_AF])
+        ffmpeg_cmd.extend([
             '-avoid_negative_ts', 'make_zero',
             '-max_muxing_queue_size', '1024',
             '-f', 'mpegts',
@@ -1491,11 +1497,14 @@ def _get_or_create_relay(
     logo: str = "",
     start_offset: float = 0.0,
     device_id: str = DEFAULT_DEVICE_ID,
+    night_mode: bool = False,
 ) -> StreamRelay:
     norm_dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
     stale_relays: List[StreamRelay] = []
     with _relays_lock:
         key = url if start_offset <= 0 else f"{url}|seek:{int(start_offset)}"
+        if night_mode:
+            key += "|night:1"
         relay = _active_relays.get(key)
         if relay is not None and not relay.done:
             relay.set_meta(name, group, logo)
@@ -1522,6 +1531,7 @@ def _get_or_create_relay(
             logo=logo,
             start_offset=start_offset,
             device_id=device_id,
+            night_mode=night_mode,
         )
         relay.key = key
         _active_relays[key] = relay
@@ -1576,11 +1586,19 @@ def media_duration():
     return jsonify({"duration": duration}), 200
 
 
+_NIGHT_AUDIO_AF = (
+    "highpass=f=85,"
+    "acompressor=threshold=-26dB:ratio=6:attack=4:release=250:makeup=5dB,"
+    "alimiter=limit=0.92"
+)
+
+
 def _build_direct_vod_fmp4_cmd(
     target_url: str,
     start_offset: float = 0.0,
     v_codec: str = "",
     a_codec: str = "",
+    night_mode: bool = False,
 ) -> List[str]:
     """Single-stage direct VOD -> fragmented MP4 remux (no MPEG-TS or +genpts drift)."""
     cmd = [
@@ -1608,8 +1626,9 @@ def _build_direct_vod_fmp4_cmd(
         cmd.extend(['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p'])
     else:
         cmd.extend(['-c:v', 'copy'])
-    if a_codec and a_codec not in ('aac', 'mp3', 'opus'):
-        cmd.extend(['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-af', 'aresample=async=1:first_pts=0'])
+    if (a_codec and a_codec not in ('aac', 'mp3', 'opus')) or night_mode:
+        af_str = f"{_NIGHT_AUDIO_AF},aresample=async=1:first_pts=0" if night_mode else "aresample=async=1:first_pts=0"
+        cmd.extend(['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-af', af_str])
     else:
         cmd.extend(['-c:a', 'copy'])
     cmd.extend([
@@ -2352,11 +2371,18 @@ def _stream_vod_fmp4(
     start_sec: float = 0.0,
     force_probe: bool = False,
     viewer_meta: Optional[Dict[str, str]] = None,
+    night_mode: bool = False,
 ) -> Response:
     """Single-stage direct VOD -> fragmented MP4 remux (for seek/MKV/codec fallback)."""
     v_codec, a_codec = _probe_vod_codecs(url, timeout=10.0)
 
-    cmd = _build_direct_vod_fmp4_cmd(url, start_offset=start_sec, v_codec=v_codec, a_codec=a_codec)
+    cmd = _build_direct_vod_fmp4_cmd(
+        url,
+        start_offset=start_sec,
+        v_codec=v_codec,
+        a_codec=a_codec,
+        night_mode=night_mode,
+    )
     popen_kwargs = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
     if os.name != 'nt':
         popen_kwargs['start_new_session'] = True
@@ -2486,6 +2512,7 @@ def stream():
     fmt = (request.args.get('fmt') or ('mp4' if request.path.endswith('.mp4') else 'ts')).strip().lower()
     preview = (request.args.get('preview') == '1')
     remux = (request.args.get('remux') == '1')
+    night = (request.args.get('night') == '1')
     name = (request.args.get('name') or '').strip()
     group = (request.args.get('group') or '').strip()
     logo = (request.args.get('logo') or '').strip()
@@ -2527,7 +2554,7 @@ def stream():
         if cached_dead:
             return Response(b'', status=cached_dead, headers={'Access-Control-Allow-Origin': '*'})
         is_tv_dev = device_id.startswith("tv-")
-        if start_sec <= 0 and not remux and _is_direct_browser_vod_url(url):
+        if start_sec <= 0 and not remux and not night and _is_direct_browser_vod_url(url):
             if is_tv_dev or not _vod_needs_browser_transcode(url):
                 direct_resp = _stream_vod_passthrough(
                     url,
@@ -2555,6 +2582,7 @@ def stream():
             start_sec=start_sec,
             force_probe=remux,
             viewer_meta=viewer_meta,
+            night_mode=night,
         )
 
     relay = _get_or_create_relay(
@@ -2564,6 +2592,7 @@ def stream():
         logo=logo,
         start_offset=start_sec,
         device_id=device_id,
+        night_mode=night,
     )
     start_seq = relay.subscribe(preview, device_id=device_id, viewer_meta=viewer_meta)
     unsub_done = [False]

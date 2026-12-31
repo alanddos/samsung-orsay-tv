@@ -345,6 +345,7 @@
                             <span class="mc-po-icon" id="osdMuteBtn" title="Mudo" onclick="Main.toggleMute();"><svg class="ic"><use id="osdMuteIcon" xlink:href="#i-volume"></use></svg></span>
                             <input type="range" id="osdVolumeSlider" class="mc-po-volslider" min="0" max="100" step="1" value="100" title="Volume" onkeydown="event.stopPropagation();" oninput="Main.onVolumeSliderInput(this.value);" onchange="Main.onVolumeSliderChange(this.value);" onmousedown="Main.onVolumeSliderDown();" onmouseup="Main.onVolumeSliderUp();" ontouchstart="Main.onVolumeSliderDown();" ontouchend="Main.onVolumeSliderUp();" />
                         </span>
+                        <span class="mc-po-ctl" id="osdNightBtn" title="Modo Noturno: equilibra diálogos e reduz explosões (N)" onclick="Main.toggleNightMode();"><svg class="ic"><use xlink:href="#i-weather-moon"></use></svg><span id="osdNightLabel">Noturno</span></span>
                         <span class="mc-po-ctl" id="osdEpgBtn" onclick="Main.openEpgGuide();"><svg class="ic"><use xlink:href="#i-guide"></use></svg><span>Guia EPG</span></span>
                         <span class="mc-po-icon" id="osdFavBtn" onclick="Main.toggleChannelFavorite();"><svg class="ic"><use xlink:href="#i-star"></use></svg></span>
                     </div>

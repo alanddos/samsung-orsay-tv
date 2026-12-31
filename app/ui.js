@@ -3197,19 +3197,21 @@ var UI = {
         var audioLabel = this.iptvAudioLabel((window.Main && Main.iptvAudio) ? Main.iptvAudio : "");
         var noHevc = !!(window.Main && Main.iptvNoHevc);
         var hideUnst = !!(window.Main && Main.hideUnstable);
+        var nightOn = !!(window.Main && Main.nightMode);
         if (!this.isAdminUser()) {
-            var htmlFam = this.panelHead("Preferências de Reprodução", "Qualidade padrão, áudio, codec e estabilidade", this.ic("refresh") + "Atualizar", "cfgAct-refreshIptv");
+            var htmlFam = this.panelHead("Preferências de Reprodução", "Qualidade padrão, áudio, modo noturno e estabilidade", this.ic("refresh") + "Atualizar", "cfgAct-refreshIptv");
             htmlFam += '<div class="mc-cfg-grid">' +
                 this.tile("Qualidade preferida", "Filtro ao abrir IPTV", qualLabel, "blue") +
                 this.tile("Áudio / Legenda", "Preferência de idioma", audioLabel, "blue", true) +
-                this.tile("Codec HEVC (H.265)", "Compatibilidade TV", noHevc ? "Ocultar H.265" : "Permitir todos", noHevc ? "green" : "") +
-                this.tile("Canais lentos", "Evitar links instáveis", hideUnst ? "Ocultados" : "Mostrar todos", hideUnst ? "green" : "", true) +
-                this.tile("Catálogo ativo", "Canais, filmes e séries", total !== "—" ? this.fmtNum(total) : "—", "blue") +
-                this.tile("Favoritos", "Salvos no seu perfil", fav, "green", true) +
+                this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "") +
+                this.tile("Codec HEVC (H.265)", "Compatibilidade TV", noHevc ? "Ocultar H.265" : "Permitir todos", noHevc ? "green" : "", true) +
+                this.tile("Canais lentos", "Evitar links instáveis", hideUnst ? "Ocultados" : "Mostrar todos", hideUnst ? "green" : "") +
+                this.tile("Catálogo ativo", "Canais, filmes e séries", total !== "—" ? this.fmtNum(total) : "—", "blue", true) +
                 '</div>';
             htmlFam += '<div class="mc-cfg-btnrow">' +
                 '<span id="cfgAct-cycleQuality" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleQuality\');">Qualidade: ' + this.esc(qualLabel) + '</span>' +
                 '<span id="cfgAct-cycleAudio" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleAudio\');">Áudio: ' + this.esc(audioLabel) + '</span>' +
+                '<span id="cfgAct-toggleNight" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleNight\');">Noturno: ' + (nightOn ? "ON" : "OFF") + '</span>' +
                 '</div>' +
                 '<div class="mc-cfg-btnrow">' +
                 '<span id="cfgAct-toggleHevc" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleHevc\');">' + (noHevc ? "Permitir H.265" : "Ocultar H.265") + '</span>' +
@@ -3217,7 +3219,7 @@ var UI = {
                 '</div>';
             return htmlFam;
         }
-        var html = this.panelHead("IPTV & Qualidade", "Reprodução ao vivo, metadados, proxy e guia EPG", this.ic("refresh") + "Atualizar", "cfgAct-refreshIptv");
+        var html = this.panelHead("IPTV & Qualidade", "Reprodução ao vivo, metadados, modo noturno, proxy e guia EPG", this.ic("refresh") + "Atualizar", "cfgAct-refreshIptv");
         var stats = s.stats || {};
         var raw = stats.source_raw_total || 0;
         var chanSub = raw ? ("de " + this.fmtNum(raw) + " entradas brutas") : "Listas M3U ativas";
@@ -3225,18 +3227,19 @@ var UI = {
         var hostLabel = st.local_ip ? (st.local_ip + ":" + (st.port || 7833)) : "Proxy conectado";
         html += '<div class="mc-cfg-grid">' +
             this.tile("Canais disponíveis", chanSub, total, "blue") +
-            this.tile("Favoritos", "Por tempo assistido", fav, "green", true) +
+            this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "", true) +
             this.tile("Qualidade / Áudio", audioLabel + " • " + (noHevc ? "Sem H.265" : "H.265 OK"), qualLabel, "blue") +
             this.tile("Canais instáveis", "Filtro automático", hideUnst ? "Ocultados" : "Visíveis", hideUnst ? "green" : "", true) +
             this.tile("Proxy de mídia", hostLabel, this.proxyReady ? "ATIVADO" : "OFFLINE", this.proxyReady ? "green" : "red") +
-            this.tile("Guia EPG", "Now / Next por canal", (s.epg && s.epg.channels_cached) ? (s.epg.channels_cached + " canais") : "Automático", "green", true) +
+            this.tile("Favoritos / EPG", (s.epg && s.epg.channels_cached) ? (s.epg.channels_cached + " canais EPG") : "EPG automático", fav, "green", true) +
             '</div>';
         html += '<div class="mc-cfg-btnrow">' +
             '<span id="cfgAct-cycleQuality" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleQuality\');">Qualidade: ' + this.esc(qualLabel) + '</span>' +
             '<span id="cfgAct-cycleAudio" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleAudio\');">Áudio: ' + this.esc(audioLabel) + '</span>' +
-            '<span id="cfgAct-toggleHevc" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleHevc\');">' + (noHevc ? "Permitir H.265" : "Ocultar H.265") + '</span>' +
+            '<span id="cfgAct-toggleNight" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleNight\');">Modo Noturno: ' + (nightOn ? "ON" : "OFF") + '</span>' +
             '</div>' +
             '<div class="mc-cfg-btnrow">' +
+            '<span id="cfgAct-toggleHevc" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleHevc\');">' + (noHevc ? "Permitir H.265" : "Ocultar H.265") + '</span>' +
             '<span id="cfgAct-toggleUnstable" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleUnstable\');">' + (hideUnst ? "Mostrar instáveis" : "Ocultar instáveis") + '</span>' +
             '<span id="cfgAct-sync" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-sync\');">Sincronizar listas</span>' +
             '<span id="cfgAct-epg" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-epg\');">Atualizar EPG</span>' +
@@ -3469,6 +3472,11 @@ var UI = {
         }
         if (id === "cfgAct-toggleUnstable") {
             if (window.Main && Main.toggleHideUnstable) Main.toggleHideUnstable();
+            this.renderSettingsPanel();
+            return;
+        }
+        if (id === "cfgAct-toggleNight") {
+            if (window.Main && Main.toggleNightMode) Main.toggleNightMode();
             this.renderSettingsPanel();
             return;
         }
