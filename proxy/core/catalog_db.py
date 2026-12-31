@@ -4604,19 +4604,28 @@ def find_next_series_episode(
     show_title: str,
     current_ep_title: str = "",
     path: Optional[Path] = None,
+    preferred_group: str = "",
+    preferred_url: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Return the next healthy episode for *show_title* after *current_ep_title* using local SQLite."""
     cur_order = _episode_sort_tuple(current_ep_title)
     if cur_order[0] >= 9999:
         return None
-    clean_show = _strip_mirror_prefix(norm_text(series_show_key(show_title) or show_title))
+    clean_show = _mirror_core_key(show_title, is_episode=True, is_live=False)
     if not clean_show or not db_exists(path):
         return None
     ensure_schema(path)
     dead = set(get_dead_hosts(path))
     dead_vod = get_dead_vod_hosts_by_scope(path)
     dead |= set(dead_vod.get("series") or ()) | set(dead_vod.get("vod") or ())
-    like = f"%{_like_escape(clean_show)}%"
+    words = [w for w in clean_show.split() if w]
+    like = (
+        "%" + "%".join(_like_escape(w) for w in words[:4]) + "%"
+        if words
+        else f"%{_like_escape(clean_show)}%"
+    )
+    pref_prov = provider_label(preferred_url) if preferred_url else ""
+    pref_group = norm_text(preferred_group)
     with _connect(path) as conn:
         rows = list(
             conn.execute(
@@ -4625,16 +4634,16 @@ def find_next_series_episode(
                 WHERE c.active=1 AND c.media_type='series'
                   AND c.name_norm LIKE ? ESCAPE '\\'
                 ORDER BY c.priority ASC
-                LIMIT 400
+                LIMIT 500
                 """,
                 (like,),
             ).fetchall()
         )
     best_row: Optional[sqlite3.Row] = None
-    best_key: Optional[Tuple[int, Tuple[int, int], int]] = None
+    best_key: Optional[Tuple[int, Tuple[int, int], int, int, int]] = None
     for r in rows:
         r_name = str(r["name"] or "")
-        r_show = _strip_mirror_prefix(norm_text(series_show_key(r_name) or ""))
+        r_show = _mirror_core_key(r_name, is_episode=True, is_live=False)
         if r_show != clean_show:
             continue
         ep_ord = _episode_sort_tuple(r_name)
@@ -4644,7 +4653,11 @@ def find_next_series_episode(
         is_dead = 1 if (host and host in dead) else 0
         if is_dead:
             continue
-        cand_key = (is_dead, ep_ord, int(r["priority"] or 0))
+        r_prov = provider_label(str(r["url"] or ""))
+        r_group = norm_text(str(r["group_name"] or ""))
+        prov_rank = 0 if (pref_prov and r_prov == pref_prov) else 1
+        group_rank = 0 if (pref_group and r_group == pref_group) else 1
+        cand_key = (is_dead, ep_ord, prov_rank, group_rank, int(r["priority"] or 0))
         if best_key is None or cand_key < best_key:
             best_key = cand_key
             best_row = r

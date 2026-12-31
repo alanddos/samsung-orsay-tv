@@ -41,9 +41,18 @@ def _norm_basic(val: str) -> str:
     return "".join(c for c in txt if not unicodedata.combining(c)).lower().strip()
 
 
+def _norm_show_key(val: str) -> str:
+    txt = _norm_basic(val)
+    txt = re.sub(r"[^\w\s]+", " ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
 def _extract_show_title(title: str) -> str:
     """Return human-readable series/anime show title when *title* has an episode marker."""
     raw = clean_text(title, 120)
+    if not raw:
+        return ""
+    raw = re.sub(r"^[+\-•]+\s+", "", raw).strip()
     if not raw:
         return ""
     ep_stripped = _EP_SUFFIX_RE.sub("", raw).strip()
@@ -62,7 +71,18 @@ def _extract_show_title(title: str) -> str:
 def _series_show_norm(title: str) -> str:
     """Return normalized show name when title is an episode, else ''."""
     show = _extract_show_title(title)
-    return _norm_basic(show) if show else ""
+    return _norm_show_key(show) if show else ""
+
+
+def _series_ep_canon_key(title: str) -> str:
+    """Return punctuation-agnostic (show, season, ep) key for episode dedup/resume."""
+    show_norm = _series_show_norm(title)
+    if not show_norm:
+        return ""
+    ep_ord = _episode_order_tuple(title)
+    if ep_ord == (0, 0):
+        return ""
+    return f"{show_norm}|s{ep_ord[0]}e{ep_ord[1]}"
 
 
 def _classify_vod_entry(
@@ -89,8 +109,8 @@ def _classify_vod_entry(
             return ("", "", "")
 
     if mt == "series" or "/series/" in low_url or show_title:
-        resolved_show = show_title or clean_name
-        norm_show = _norm_basic(resolved_show)
+        resolved_show = show_title or re.sub(r"^[+\-•]+\s+", "", clean_name).strip()
+        norm_show = _norm_show_key(resolved_show)
         if not norm_show:
             return ("", "", "")
         return ("series", f"series:{norm_show}", resolved_show)
@@ -253,11 +273,40 @@ def _upsert_continue_locked(
     now_ts = int(updated_at or time.time())
     cur = cw.get(cw_key)
     cur_dict: Dict[str, Any] = dict(cur) if isinstance(cur, dict) else {}
+    # Migrate any legacy punctuation-split series key (e.g. "series:- show: sub") into cw_key.
+    if mt == "series":
+        for old_k in list(cw.keys()):
+            if old_k == cw_key or not str(old_k).startswith("series:"):
+                continue
+            old_v = cw.get(old_k)
+            if not isinstance(old_v, dict):
+                continue
+            old_norm = _norm_show_key(
+                old_v.get("show_title") or _extract_show_title(old_v.get("ep_title") or "") or str(old_k)[7:]
+            )
+            if f"series:{old_norm}" != cw_key:
+                continue
+            cw.pop(old_k, None)
+            if isinstance(dismissed, dict):
+                dismissed.pop(old_k, None)
+            if not cur_dict or int(old_v.get("updated_at") or 0) > int(cur_dict.get("updated_at") or 0):
+                prev_ws = float(cur_dict.get("watch_sec") or 0.0) if cur_dict else 0.0
+                cur_dict = dict(old_v)
+                cur_dict["watch_sec"] = round(max(float(cur_dict.get("watch_sec") or 0.0), prev_ws), 1)
+            else:
+                cur_dict["watch_sec"] = round(
+                    max(float(cur_dict.get("watch_sec") or 0.0), float(old_v.get("watch_sec") or 0.0)), 1
+                )
 
     ep_ord = _episode_order_tuple(clean_name) if mt == "series" else (0, 0)
     cur_ep_name = clean_text(cur_dict.get("ep_title"), 120)
     cur_ord = _episode_order_tuple(cur_ep_name) if (mt == "series" and cur_ep_name) else (0, 0)
-    same_ep = bool(cur_ep_name and _norm_basic(cur_ep_name) == _norm_basic(clean_name))
+    same_ep = bool(
+        cur_ep_name and (
+            _norm_basic(cur_ep_name) == _norm_basic(clean_name)
+            or (mt == "series" and ep_ord != (0, 0) and ep_ord == cur_ord)
+        )
+    )
 
     should_update_ep = (
         not cur_dict
@@ -764,8 +813,9 @@ def _delete_matching_resumes_locked(
     cid: str = "",
     ep_norm: str = "",
     show_norm: str = "",
+    ep_canon: str = "",
 ) -> bool:
-    """Remove second-level resume entries matching *cid*, episode title, or show title."""
+    """Remove second-level resume entries matching *cid*, episode title, canonical episode, or show title."""
     resumes = data.get("resumes") or {}
     removed = False
     for rk in list(resumes.keys()):
@@ -774,8 +824,9 @@ def _delete_matching_resumes_locked(
         rtn = _norm_basic(rt) if rt else ""
         match_cid = bool(cid and (rk == f"id:{cid}"))
         match_ep = bool(ep_norm and rtn == ep_norm)
+        match_canon = bool(ep_canon and (rk == f"ep:{ep_canon}" or _series_ep_canon_key(rt) == ep_canon))
         match_show = bool(show_norm and (_series_show_norm(rt) == show_norm or rtn == show_norm))
-        if match_cid or match_ep or match_show:
+        if match_cid or match_ep or match_canon or match_show:
             del resumes[rk]
             removed = True
     return removed
@@ -818,6 +869,7 @@ def mark_continue_watching(
                     data,
                     cid=str(res.get("cid") or ""),
                     ep_norm=_norm_basic(res.get("ep_title") or title),
+                    ep_canon=_series_ep_canon_key(res.get("ep_title") or title),
                     show_norm=_norm_basic(res.get("show_title") or "") if res.get("media_type") == "movie" else "",
                 )
             _save_profile_locked(data, device_id)
@@ -836,11 +888,48 @@ def get_continue_watching(limit: int = 20, device_id: str = DEFAULT_DEVICE_ID) -
             if not isinstance(v, dict):
                 continue
             item = dict(v)
-            item["key"] = str(item.get("key") or k)
-            by_key[item["key"]] = item
+            orig_key = str(item.get("key") or k)
+            canon_key = orig_key
+            if str(item.get("media_type") or "") == "series" or orig_key.startswith("series:"):
+                raw_show = item.get("show_title") or _extract_show_title(item.get("ep_title") or "") or (
+                    orig_key[7:] if orig_key.startswith("series:") else ""
+                )
+                norm_cw = _norm_show_key(re.sub(r"^[+\-•]+\s+", "", str(raw_show or "")))
+                if norm_cw:
+                    canon_key = f"series:{norm_cw}"
+                    if item.get("show_title"):
+                        item["show_title"] = re.sub(r"^[+\-•]+\s+", "", str(item["show_title"])).strip()
+            item["key"] = canon_key
+            if int(dismissed.get(orig_key) or 0) >= int(item.get("updated_at") or 0):
+                continue
+            if int(dismissed.get(canon_key) or 0) >= int(item.get("updated_at") or 0):
+                continue
+            prev_it = by_key.get(canon_key)
+            if not prev_it:
+                by_key[canon_key] = item
+                continue
+            it_upd = int(item.get("updated_at") or 0)
+            pr_upd = int(prev_it.get("updated_at") or 0)
+            it_ord = (int(item.get("ep_season") or 0), int(item.get("ep_num") or 0))
+            pr_ord = (int(prev_it.get("ep_season") or 0), int(prev_it.get("ep_num") or 0))
+            it_pos = int(item.get("pos") or 0)
+            pr_pos = int(prev_it.get("pos") or 0)
+            if it_upd > pr_upd or (it_upd == pr_upd and (it_ord, it_pos) > (pr_ord, pr_pos)):
+                merged = dict(item)
+                if merged.get("pos", 0) <= 3 and pr_pos > 3 and it_ord == pr_ord and not merged.get("finished"):
+                    merged["pos"] = pr_pos
+            else:
+                merged = dict(prev_it)
+                if merged.get("pos", 0) <= 3 and it_pos > 3 and it_ord == pr_ord and not merged.get("finished"):
+                    merged["pos"] = it_pos
+            merged["watch_sec"] = round(
+                max(float(item.get("watch_sec") or 0.0), float(prev_it.get("watch_sec") or 0.0)), 1
+            )
+            by_key[canon_key] = merged
 
         # Backfill seamlessly from existing watch history and resumes without mutating disk.
         resumes_by_norm: Dict[str, Tuple[int, int, float]] = {}
+        resumes_by_ep: Dict[str, Tuple[int, int, float]] = {}
         for rkey, rval in (data.get("resumes") or {}).items():
             if not isinstance(rval, dict):
                 continue
@@ -860,6 +949,11 @@ def get_continue_watching(limit: int = 20, device_id: str = DEFAULT_DEVICE_ID) -
                 prev_r = resumes_by_norm.get(rn)
                 if not prev_r or rts_sec >= prev_r[0]:
                     resumes_by_norm[rn] = (rts_sec, rp, rd)
+                epk = str(rkey)[3:] if str(rkey).startswith("ep:") else _series_ep_canon_key(rt)
+                if epk:
+                    prev_e = resumes_by_ep.get(epk)
+                    if not prev_e or rts_sec >= prev_e[0]:
+                        resumes_by_ep[epk] = (rts_sec, rp, rd)
 
         for ch_cid, ch in (data.get("channels") or {}).items():
             if not isinstance(ch, dict) or float(ch.get("watch_sec") or 0.0) <= 0:
@@ -871,10 +965,13 @@ def get_continue_watching(limit: int = 20, device_id: str = DEFAULT_DEVICE_ID) -
             if not cw_key:
                 continue
             last_w = int(ch.get("last_watched") or 0)
-            r_info = resumes_by_norm.get(_norm_basic(cname))
+            r_norm = resumes_by_norm.get(_norm_basic(cname))
+            r_ep = resumes_by_ep.get(_series_ep_canon_key(cname)) if mt == "series" else None
+            r_info = r_ep if (r_ep and (not r_norm or r_ep[0] >= r_norm[0])) else r_norm
             pos_v = r_info[1] if r_info else 0
             dur_v = r_info[2] if r_info else 0.0
-            upd_v = max(last_w, r_info[0] if r_info else 0)
+            r_ts_v = r_info[0] if r_info else 0
+            upd_v = max(last_w, r_ts_v)
             if int(dismissed.get(cw_key) or 0) >= upd_v:
                 continue
             cand_ord = _episode_order_tuple(cname) if mt == "series" else (0, 0)
@@ -899,14 +996,15 @@ def get_continue_watching(limit: int = 20, device_id: str = DEFAULT_DEVICE_ID) -
                 }
             else:
                 ex_ord = _episode_order_tuple(existing.get("ep_title") or "") if mt == "series" else (0, 0)
-                if upd_v > int(existing.get("updated_at") or 0) and cand_ord >= ex_ord:
+                ex_upd = int(existing.get("updated_at") or 0)
+                if upd_v > ex_upd and cand_ord >= ex_ord:
                     existing["ep_title"] = cname
                     existing["ep_season"] = cand_ord[0]
                     existing["ep_num"] = cand_ord[1]
                     if curl:
                         existing["url"] = curl
                     existing["cid"] = str(ch.get("cid") or ch_cid)
-                    if pos_v > 3:
+                    if pos_v > 3 and (r_ts_v >= ex_upd or cand_ord > ex_ord or int(existing.get("pos") or 0) <= 3):
                         existing["pos"] = pos_v
                         existing["finished"] = False
                     if dur_v > 0:
@@ -1126,7 +1224,7 @@ def _resume_display_title(raw_key: str, val: Dict[str, Any]) -> str:
     if raw_key.startswith("vod:"):
         return clean_text(raw_key[4:], 120)
     if raw_key.startswith("ep:"):
-        return clean_text(raw_key[3:], 120)
+        return clean_text(raw_key[3:].replace("|", " "), 120)
     return clean_text(raw_key, 120) or "Vídeo"
 
 

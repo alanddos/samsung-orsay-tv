@@ -1633,7 +1633,12 @@ def iptv_continue():
         rm = rich_map.get(rk) or {}
         next_ep = None
         if use_cat and it.get("media_type") == "series" and it.get("finished"):
-            next_ep = catalog_db.find_next_series_episode(show_t, it.get("ep_title") or "")
+            next_ep = catalog_db.find_next_series_episode(
+                show_t,
+                it.get("ep_title") or "",
+                preferred_group=(ch.get("group") if ch else "") or (it.get("group") or ""),
+                preferred_url=(ch.get("url") if ch else "") or (it.get("url") or ""),
+            )
 
         row: Dict[str, Any] = {
             "key": it.get("key") or "",

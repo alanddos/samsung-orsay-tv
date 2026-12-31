@@ -1849,22 +1849,30 @@ var Main = {
         return primary;
     },
 
-    dedupeAndSortEpisodes: function(list) {
+    dedupeAndSortEpisodes: function(list, preferredProv) {
         var out = [];
-        var byTitle = {};
+        var byKey = {};
+        var pref = String(preferredProv || "");
         for (var i = 0; i < (list || []).length; i++) {
             var ep = list[i];
             if (!ep) continue;
-            var tk = this.normTitle(ep.title || "") || ep.url || ep.id || ("#" + i);
-            var existingIdx = byTitle[tk];
+            var ek = this.episodeSortKey(ep.title || "");
+            var epShowNorm = this.normTitle(this.seriesShowKey(ep.title || "") || "");
+            var tk = (ek[0] < 99 && epShowNorm)
+                ? (epShowNorm + "|s" + ek[0] + "e" + ek[1])
+                : (this.normTitle(ep.title || "") || ep.url || ep.id || ("#" + i));
+            var existingIdx = byKey[tk];
             if (typeof existingIdx !== "number") {
-                byTitle[tk] = out.length;
+                byKey[tk] = out.length;
                 out.push(ep);
             } else {
                 var prev = out[existingIdx];
+                var prevPref = !!(pref && this.providerLabel(prev, prev.streamUrl) === pref);
+                var curPref = !!(pref && this.providerLabel(ep, ep.streamUrl) === pref);
                 var prevBad = (prev.health === "bad");
                 var curGood = (ep.health !== "bad");
-                if (prevBad && curGood) {
+                var curWins = (curPref && !prevPref) || ((curPref === prevPref) && prevBad && curGood);
+                if (curWins) {
                     out[existingIdx] = this.cloneChannelWithPrimary(ep, prev);
                 } else {
                     this.cloneChannelWithPrimary(prev, ep);
@@ -1976,7 +1984,7 @@ var Main = {
         }
         if (it && it._isMirror) {
             var mProv = it.provider || this.providerLabel(it, it.streamUrl);
-            var mRes = this.getResumePosition(it, it.streamUrl);
+            var mRes = this.getResumePosition(it, it.streamUrl, true);
             var mSubParts = [];
             if (mRes > 3) mSubParts.push("Retomar de " + this.fmtTime(mRes));
             else if (it.isCurrent) mSubParts.push("Reproduzindo agora");
@@ -2047,7 +2055,7 @@ var Main = {
         return !!(na && nb && na === nb);
     },
 
-    findSeriesEpisodeIndex: function(list, meta) {
+    findSeriesEpisodeIndex: function(list, meta, allowEpOrderFallback) {
         if (!list || !list.length || !meta) return -1;
         var i;
         for (i = 0; i < list.length; i++) {
@@ -2055,6 +2063,21 @@ var Main = {
         }
         for (i = 0; i < list.length; i++) {
             if (this.matchesChannelMeta(list[i], meta)) return i;
+        }
+        if (allowEpOrderFallback !== false && this.isSeriesEpisode(meta)) {
+            var mKey = this.episodeSortKey(meta.title || "");
+            var mShow = this.normTitle(this.seriesShowKey(meta.title || ""));
+            var mProv = this.providerLabel(meta, meta.streamUrl || "");
+            if (mKey[0] < 99 && mShow) {
+                for (i = 0; i < list.length; i++) {
+                    var lShow = this.normTitle(this.seriesShowKey(list[i].title || ""));
+                    if (lShow !== mShow) continue;
+                    var lKey = this.episodeSortKey(list[i].title || "");
+                    if (lKey[0] !== mKey[0] || lKey[1] !== mKey[1]) continue;
+                    var lProv = this.providerLabel(list[i], list[i].streamUrl || "");
+                    if (!mProv || !lProv || lProv === mProv || list === this.seriesEpisodes) return i;
+                }
+            }
         }
         return -1;
     },
@@ -2064,6 +2087,7 @@ var Main = {
             this.seriesEpisodes = [];
             this.seriesShowTitle = "";
             this.seriesGroup = "";
+            this.seriesProvider = "";
             if (cb) cb([]);
             return;
         }
@@ -2074,41 +2098,71 @@ var Main = {
         }
         var showNorm = this.normTitle(showKey);
         var group = String(meta.group || "").replace(/\s*-\s*$/, "").trim();
-        if (this.seriesEpisodes && this.seriesEpisodes.length > 0 && this.normTitle(this.seriesShowTitle) === showNorm) {
+        var groupNorm = this.normTitle(group);
+        var targetProv = this.providerLabel(meta, meta.streamUrl || this.currentStreamUrl);
+        if (
+            this.seriesEpisodes && this.seriesEpisodes.length > 0 &&
+            this.normTitle(this.seriesShowTitle) === showNorm &&
+            (!groupNorm || this.normTitle(this.seriesGroup || "") === groupNorm) &&
+            (!targetProv || !this.seriesProvider || this.seriesProvider === targetProv)
+        ) {
             if (this.findSeriesEpisodeIndex(this.seriesEpisodes, meta) !== -1) {
                 if (cb) cb(this.seriesEpisodes);
                 return;
             }
         }
-        // Seed immediately if Main.items already holds the current show's episodes.
-        if (this.items && this.items.length > 0) {
-            var seeded = [];
-            for (var si = 0; si < this.items.length; si++) {
-                if (this.normTitle(this.seriesShowKey(this.items[si].title || "")) === showNorm) {
-                    seeded.push(this.items[si]);
+        var filterBatch = function(self, arr, strictCurMatch) {
+            var allShow = [];
+            var groupMatched = [];
+            for (var i = 0; i < (arr || []).length; i++) {
+                var ep = arr[i];
+                if (!ep || self.normTitle(self.seriesShowKey(ep.title || "")) !== showNorm) continue;
+                allShow.push(ep);
+                if (!groupNorm || !ep.group || self.normTitle(ep.group) === groupNorm) {
+                    groupMatched.push(ep);
                 }
             }
-            if (seeded.length > 1 || (seeded.length === 1 && this.findSeriesEpisodeIndex(seeded, meta) !== -1)) {
-                seeded = this.dedupeAndSortEpisodes(seeded);
-                if (seeded.length > 1) {
-                    this.seriesShowTitle = showKey;
-                    this.seriesGroup = group;
-                    this.seriesEpisodes = seeded;
-                    this.updateOsdFocusUI();
-                    if (cb) cb(seeded);
-                    return;
+            var pool = groupMatched.length ? groupMatched : (strictCurMatch ? [] : allShow);
+            if (!pool.length) return [];
+            if (targetProv) {
+                var provPool = [];
+                for (var pi = 0; pi < pool.length; pi++) {
+                    if (self.providerLabel(pool[pi], pool[pi].streamUrl) === targetProv) {
+                        provPool.push(pool[pi]);
+                    }
                 }
+                if (provPool.length) pool = provPool;
+                else if (strictCurMatch) return [];
+            }
+            if (strictCurMatch && self.findSeriesEpisodeIndex(pool, meta) === -1) {
+                return [];
+            }
+            return self.dedupeAndSortEpisodes(pool, targetProv);
+        };
+        // Seed immediately only if Main.items holds THIS server/group's episodes.
+        if (this.items && this.items.length > 0) {
+            var seeded = filterBatch(this, this.items, true);
+            if (seeded.length > 1) {
+                this.seriesShowTitle = showKey;
+                this.seriesGroup = group;
+                this.seriesProvider = targetProv;
+                this.seriesEpisodes = seeded;
+                this.updateOsdFocusUI();
+                if (cb) cb(seeded);
+                return;
             }
         }
         var self = this;
         var seq = ++this.seriesFetchSeq;
         this.seriesShowTitle = showKey;
         this.seriesGroup = group;
+        this.seriesProvider = targetProv;
         this.seriesLoading = true;
+        var searchQ = this.cleanDisplayTitle(showKey) || showKey;
         function fetchPass(useGroup) {
             var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=500&offset=0&_t=" + new Date().getTime();
             if (useGroup && group) url += "&cat=" + encodeURIComponent(group);
-            url += "&q=" + encodeURIComponent(showKey);
+            url += "&q=" + encodeURIComponent(searchQ);
             self.xhrGet(url, function(st, txt) {
                 if (seq !== self.seriesFetchSeq) return;
                 var eps = [];
@@ -2116,11 +2170,7 @@ var Main = {
                     try {
                         var d = JSON.parse(txt) || {};
                         var batch = self.mapIptvArray(d.channels || []);
-                        for (var i = 0; i < batch.length; i++) {
-                            if (self.normTitle(self.seriesShowKey(batch[i].title || "")) === showNorm) {
-                                eps.push(batch[i]);
-                            }
-                        }
+                        eps = filterBatch(self, batch, false);
                     } catch (e) {}
                 }
                 if (!eps.length && useGroup && group) {
@@ -2129,7 +2179,7 @@ var Main = {
                 }
                 self.seriesLoading = false;
                 if (eps.length) {
-                    self.seriesEpisodes = self.dedupeAndSortEpisodes(eps);
+                    self.seriesEpisodes = eps;
                     self.updateOsdFocusUI();
                     if (self.sideMenuOpen) self.renderSideMenu();
                 } else {
@@ -3068,10 +3118,21 @@ var Main = {
                 clearTimeout(this._autoNextTimer);
                 this._autoNextTimer = null;
             }
+            var switchOff = (it && typeof it._switchStartOffset === "number" && isFinite(it._switchStartOffset) && it._switchStartOffset > 0)
+                ? Math.round(it._switchStartOffset)
+                : 0;
+            if (it && it._switchStartOffset !== undefined) {
+                try { delete it._switchStartOffset; } catch (esw) { it._switchStartOffset = 0; }
+            }
             var resumeAt = 0;
             if (this.isResumableItem(it)) {
-                resumeAt = this.getResumePosition(it, it.streamUrl);
-                if (resumeAt > 0) this.showVolToast("Retomando de " + this.fmtTime(resumeAt));
+                resumeAt = Math.max(this.getResumePosition(it, it.streamUrl), switchOff);
+                if (switchOff > 0) {
+                    var swProv = it.provider || this.providerLabel(it, it.streamUrl);
+                    this.showVolToast((swProv ? (swProv.toUpperCase() + " · ") : "") + "Retomando de " + this.fmtTime(resumeAt));
+                } else if (resumeAt > 0) {
+                    this.showVolToast("Retomando de " + this.fmtTime(resumeAt));
+                }
             }
             var badgeLbl = (it.source === "files" || String(it.streamUrl || "").indexOf("/local_stream") !== -1) ? "ARQUIVO" : (this.isSeriesEpisode(it) ? "SÉRIE" : (it.isVod ? "SOB DEMANDA" : "AO VIVO"));
             this.openPlayer(badgeLbl, it.title || "Canal", it.streamUrl, it, false, resumeAt);
@@ -4475,7 +4536,17 @@ var Main = {
         return m ? parseInt(m[1], 10) : 0;
     },
 
-    resumeKeysFor: function(meta, streamUrl) {
+    canonicalEpisodeKey: function(meta) {
+        if (!meta || !meta.title || !this.isSeriesEpisode(meta)) return "";
+        var ep = this.parseEpisodeTitle(meta.title || "");
+        if (!ep || !ep.episode) return "";
+        var showBase = String(ep.showName || "").replace(/\s*\(\s*\d{4}\s*\)\s*$/, "");
+        var showNorm = this.normTitle(showBase);
+        if (!showNorm) return "";
+        return "ep:" + showNorm + "|s" + (ep.season || 0) + "e" + ep.episode;
+    },
+
+    resumeKeysFor: function(meta, streamUrl, exactOnly) {
         var keys = [];
         var seen = {};
         function add(k) {
@@ -4494,6 +4565,10 @@ var Main = {
         if (meta && this.isResumableItem(meta) && meta.title) {
             var nt = this.normTitle(meta.title);
             if (nt) add("vod:" + nt);
+        }
+        if (!exactOnly) {
+            var epKey = this.canonicalEpisodeKey(meta);
+            if (epKey) add(epKey);
         }
         if (!keys.length) {
             add("src:" + this.streamUrlWithStart(streamUrl || "", 0));
@@ -4516,21 +4591,28 @@ var Main = {
         return {};
     },
 
-    getResumePosition: function(meta, streamUrl) {
-        var keys = this.resumeKeysFor(meta, streamUrl);
+    getResumePosition: function(meta, streamUrl, exactOnly) {
+        var keys = this.resumeKeysFor(meta, streamUrl, exactOnly);
         var map = this.loadResumeMap();
         var now = new Date().getTime();
+        var bestPos = 0;
+        var bestTs = -1;
+        var bestIdx = 9999;
         for (var i = 0; i < keys.length; i++) {
             var e = map[keys[i]];
             if (!e || typeof e !== "object") continue;
             var pos = parseFloat(e.p || 0);
-            var ts = parseInt(e.u || 0, 10);
+            var ts = parseInt(e.u || 0, 10) || 0;
             var age = now - ts;
             if (!(pos > 5) || !isFinite(pos)) continue;
             if (ts > 0 && age > 30 * 24 * 3600 * 1000) continue;
-            return pos;
+            if (bestPos <= 0 || ts > bestTs + 2000 || (Math.abs(ts - bestTs) <= 2000 && i < bestIdx)) {
+                bestPos = pos;
+                bestTs = ts;
+                bestIdx = i;
+            }
         }
-        return 0;
+        return bestPos;
     },
 
     saveResumePosition: function(force) {
@@ -4558,7 +4640,7 @@ var Main = {
         var entry = { p: Math.round(pos), u: now };
         map[primary] = entry;
         for (var i = 1; i < keys.length; i++) {
-            if (keys[i].indexOf("vod:") === 0 || keys[i].indexOf("id:") === 0) {
+            if (keys[i].indexOf("vod:") === 0 || keys[i].indexOf("id:") === 0 || keys[i].indexOf("ep:") === 0) {
                 map[keys[i]] = entry;
             }
         }
@@ -4611,7 +4693,7 @@ var Main = {
         var syncKeys = [];
         syncKeys.push(keys[0]);
         for (var i = 1; i < keys.length; i++) {
-            if (keys[i].indexOf("vod:") === 0 || keys[i].indexOf("id:") === 0) syncKeys.push(keys[i]);
+            if (keys[i].indexOf("vod:") === 0 || keys[i].indexOf("id:") === 0 || keys[i].indexOf("ep:") === 0) syncKeys.push(keys[i]);
         }
         var payload = {
             keys: syncKeys,
@@ -4994,10 +5076,12 @@ var Main = {
         this.episodeMirrors = [];
         this._mirrorsLoaded = false;
         this._mirrorsFetchSeq = (this._mirrorsFetchSeq || 0) + 1;
-        if (this.seriesGroup && meta && meta.group && this.seriesGroup !== meta.group) {
+        var openProv = (!this.castMode && meta && meta.source !== "files") ? this.providerLabel(meta, streamUrl) : "";
+        if ((this.seriesGroup && meta && meta.group && this.seriesGroup !== meta.group) || (this.seriesProvider && openProv && this.seriesProvider !== openProv)) {
             this.seriesEpisodes = [];
             this.seriesShowTitle = "";
             this.seriesGroup = "";
+            this.seriesProvider = "";
         }
         this.updateOsdMeta(meta);
         if (!this.castMode && meta && this.isResumableItem(meta) && meta.source !== "files") {
@@ -5012,6 +5096,7 @@ var Main = {
             this.seriesEpisodes = [];
             this.seriesShowTitle = "";
             this.seriesGroup = "";
+            this.seriesProvider = "";
         }
         this.currentStreamBadge = badge || "VIDEO";
         this.currentStreamTitle = title || "Stream";
@@ -7905,9 +7990,14 @@ var Main = {
                 this.showVolToast("Já reproduzindo em " + ((chosen.provider || this.providerLabel(chosen) || "servidor").toUpperCase()));
                 return;
             }
+            if (this.view === "player" && !this.castMode && curM && this.isResumableItem(curM) && this.isResumableItem(chosen) && !this.isLiveChannel()) {
+                var swCur = Math.round(this.getVodDisplayPosition() || 0);
+                if (swCur > 3 && isFinite(swCur)) chosen._switchStartOffset = swCur;
+            }
             this.seriesEpisodes = [];
             this.seriesShowTitle = "";
             this.seriesGroup = "";
+            this.seriesProvider = "";
         }
         if (typeof UI !== "undefined" && UI.rememberIptv && chosen.kind === "direct_ts" && chosen.source !== "files") {
             UI.rememberIptv(chosen);

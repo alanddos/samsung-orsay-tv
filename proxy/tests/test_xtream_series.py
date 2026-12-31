@@ -846,6 +846,42 @@ class XtreamSeriesTests(unittest.TestCase):
         self.assertIsNotNone(nxt3)
         self.assertEqual(nxt3["name"], "Solo Leveling S01E03")
 
+    def test_find_next_series_episode_prefers_current_provider_and_matches_punctuation(self):
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- My Hero Academia: Vigilantes S01E07 - Verdade',
+            "http://dorencdn.online:80/series/u/p/5450185.mp4",
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- My Hero Academia: Vigilantes S01E08 - Major',
+            "http://dorencdn.online:80/series/u/p/5450186.mp4",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",My Hero Academia Vigilantes S01E08',
+            "http://dbonline.tech-cdn.top:80/series/u/p/39280.mp4",
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",My Hero Academia Vigilantes S01E08',
+            "http://feliznatalxp.live:80/series/u/p/3395264.mp4",
+        ])
+        catalog_db.import_text(m3u, label="MirrorsNext", source_key="test:mirrors_next", path=self.db_path)
+
+        # Staying on dorencdn returns dorencdn S01E08
+        nxt_d = catalog_db.find_next_series_episode(
+            "- My Hero Academia: Vigilantes",
+            "- My Hero Academia: Vigilantes S01E07 - Verdade",
+            path=self.db_path,
+            preferred_group="Séries | AnimesPLUS",
+            preferred_url="http://dorencdn.online:80/series/u/p/5450185.mp4",
+        )
+        self.assertIsNotNone(nxt_d)
+        self.assertIn("dorencdn.online", nxt_d["url"])
+
+        # Staying on feliznatalxp returns feliznatalxp S01E08 (not jumping back to dbonline/dorencdn!)
+        nxt_f = catalog_db.find_next_series_episode(
+            "My Hero Academia Vigilantes",
+            "My Hero Academia Vigilantes S01E07",
+            path=self.db_path,
+            preferred_group="SÉRIES / CRUNCHOROLL",
+            preferred_url="http://feliznatalxp.live:80/series/u/p/3395263.mp4",
+        )
+        self.assertIsNotNone(nxt_f)
+        self.assertIn("feliznatalxp.live", nxt_f["url"])
+
     def test_find_item_mirrors_and_api_endpoint(self):
         import base64
         from flask import Flask

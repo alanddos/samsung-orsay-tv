@@ -960,7 +960,7 @@ var UI = {
                 var rkeys = Main.resumeKeysFor(it, it.streamUrl);
                 var rent = { p: it.resumePosHint, u: new Date().getTime() };
                 for (var ri = 0; ri < rkeys.length; ri++) {
-                    if (ri === 0 || rkeys[ri].indexOf("vod:") === 0 || rkeys[ri].indexOf("id:") === 0) {
+                    if (ri === 0 || rkeys[ri].indexOf("vod:") === 0 || rkeys[ri].indexOf("id:") === 0 || rkeys[ri].indexOf("ep:") === 0) {
                         rmap[rkeys[ri]] = rent;
                     }
                 }
@@ -6379,7 +6379,7 @@ var UI = {
         this.detailsSourceItem = chosen;
         this.renderDetailsModal();
         if (window.Main && Main.showVolToast) {
-            var r = (Main.getResumePosition && Main.fmtTime) ? Main.getResumePosition(chosen, chosen.streamUrl) : 0;
+            var r = (Main.getResumePosition && Main.fmtTime) ? Main.getResumePosition(chosen, chosen.streamUrl, true) : 0;
             var msg = "Servidor " + (nextIdx + 1) + "/" + d.mirrors.length + ": " + (d.provider || "") + (chosen.group ? (" • " + chosen.group) : "");
             if (r > 3) msg += " (Retomar de " + Main.fmtTime(r) + ")";
             Main.showVolToast(msg);
@@ -6406,7 +6406,22 @@ var UI = {
             if (window.Main && Main.view === "player" && Main.currentChannelMeta && src && Main.currentChannelMeta.id === src.id) {
                 return;
             }
-            if (src) this.playItem(src, this.screen || "home");
+            var playOriginArg = (window.Main && Main.view === "player") ? (Main.playOrigin || this.screen || "home") : (this.screen || "home");
+            if (src) {
+                if (window.Main && Main.view === "player" && !Main.castMode && Main.currentChannelMeta && Main.isResumableItem && Main.isResumableItem(src) && Main.getVodDisplayPosition) {
+                    var curDetPos = Math.round(Main.getVodDisplayPosition() || 0);
+                    if (curDetPos > 3 && isFinite(curDetPos)) {
+                        var sameShowEp = false;
+                        if (Main.canonicalEpisodeKey && Main.isSeriesEpisode && Main.isSeriesEpisode(src) && Main.isSeriesEpisode(Main.currentChannelMeta)) {
+                            sameShowEp = (Main.canonicalEpisodeKey(src) === Main.canonicalEpisodeKey(Main.currentChannelMeta));
+                        } else if (d && d.mirrors && d.mirrors.indexOf(src) !== -1) {
+                            sameShowEp = true;
+                        }
+                        if (sameShowEp) src._switchStartOffset = curDetPos;
+                    }
+                }
+                this.playItem(src, playOriginArg);
+            }
             return;
         }
         if (act.id === "switch_provider") {

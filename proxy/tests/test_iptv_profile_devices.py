@@ -422,6 +422,59 @@ class IptvProfileDeviceTests(unittest.TestCase):
         self.assertTrue(r_del.get_json()["removed"])
         self.assertEqual(client.get("/api/iptv/continue", headers=hdr).get_json()["items"], [])
 
+    def test_continue_watching_merges_mirrors_and_preserves_pos(self):
+        dev = "web-mirror-cw"
+        url_feliz = "http://feliznatalxp.live:80/series/u/p/3395263.mp4"
+        url_doren = "http://dorencdn.online:80/series/u/p/5450185.mp4"
+
+        # Earlier watch on feliznatalxp stopped at 253s
+        iptv_profile.save_resume(
+            [f"id:{iptv_profile.channel_id_for_url(url_feliz)}", "vod:my hero academia vigilantes s01e07", "ep:my hero academia vigilantes|s1e7"],
+            pos=253,
+            duration=1420,
+            title="My Hero Academia Vigilantes S01E07",
+            url=url_feliz,
+            group="SÉRIES / CRUNCHOROLL",
+            media_type="series",
+            device_id=dev,
+        )
+        # Later watch on dorencdn (different punctuation + episode subtitle) advanced to 573s
+        iptv_profile.save_resume(
+            [f"id:{iptv_profile.channel_id_for_url(url_doren)}", "vod:my hero academia vigilantes s01e07 verdade", "ep:my hero academia vigilantes|s1e7"],
+            pos=573,
+            duration=1440,
+            title="- My Hero Academia: Vigilantes S01E07 - Verdade",
+            url=url_doren,
+            group="Séries | AnimesPLUS",
+            media_type="series",
+            device_id=dev,
+        )
+        # Switching back to feliznatalxp sends record_iptv_watch heartbeats (without pos) -> must NOT wipe 573s or split show!
+        iptv_profile.record_iptv_watch(
+            url_feliz,
+            20.0,
+            name="My Hero Academia Vigilantes S01E07",
+            group="SÉRIES / CRUNCHOROLL",
+            device_id=dev,
+        )
+        cw = iptv_profile.get_continue_watching(device_id=dev)
+        self.assertEqual(len(cw), 1)
+        self.assertEqual(cw[0]["key"], "series:my hero academia vigilantes")
+        self.assertEqual(cw[0]["pos"], 573)
+        self.assertEqual(cw[0]["ep_num"], 7)
+
+        # Completing S01E07 clears per-mirror resumes for S01E07 across all providers
+        iptv_profile.mark_continue_watching(
+            title="My Hero Academia Vigilantes S01E07",
+            url=url_feliz,
+            group="SÉRIES / CRUNCHOROLL",
+            duration=1420,
+            finished=True,
+            media_type="series",
+            device_id=dev,
+        )
+        self.assertEqual(iptv_profile.get_resumes(dev), {})
+
 
 if __name__ == "__main__":
     unittest.main()
