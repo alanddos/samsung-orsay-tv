@@ -1325,7 +1325,13 @@ class StreamDeviceTests(unittest.TestCase):
         cmd_live = relay._build_ffmpeg_cmd("https://cdn.example.com/live/ch.ts")
         self.assertEqual(cmd_live[cmd_live.index("-c:v") + 1], "copy")
         self.assertEqual(cmd_live[cmd_live.index("-c:a") + 1], "aac")
-        self.assertIn("acompressor=", cmd_live[cmd_live.index("-af") + 1])
+        af_live = cmd_live[cmd_live.index("-af") + 1]
+        self.assertIn("acompressor=", af_live)
+        self.assertIn("aresample=async=1000", af_live)
+
+        relay.night_mode = False
+        cmd_normal = relay._build_ffmpeg_cmd("https://cdn.example.com/live/ch.ts")
+        self.assertEqual(cmd_normal[cmd_normal.index("-af") + 1], "aresample=async=1000")
 
     def test_stream_vod_mp4_night_mode_routes_to_fmp4_compressor(self):
         import base64

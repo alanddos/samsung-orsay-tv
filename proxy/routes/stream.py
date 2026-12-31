@@ -860,9 +860,8 @@ class StreamRelay:
             '-b:a', '192k',
             '-ar', '44100',
             '-ac', '2',
+            '-af', f"{_NIGHT_AUDIO_AF},aresample=async=1000" if getattr(self, "night_mode", False) else "aresample=async=1000",
         ])
-        if getattr(self, "night_mode", False):
-            ffmpeg_cmd.extend(['-af', _NIGHT_AUDIO_AF])
         ffmpeg_cmd.extend([
             '-avoid_negative_ts', 'make_zero',
             '-max_muxing_queue_size', '1024',

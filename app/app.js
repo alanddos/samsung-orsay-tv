@@ -247,8 +247,6 @@ var Main = {
     iptvFavoritesCount: 0,
     hideUnstable: false,
     nightMode: false,
-    _nightAudio: null,
-    _nightWebAudioFailed: false,
     _serverNightActive: false,
     knownIptvVersion: 0,
     _remoteAckSeq: 0,
@@ -545,26 +543,6 @@ var Main = {
         this.syncNightModeUI();
     },
 
-    _canUseWebAudio: function() {
-        if (!IS_WEB_PREVIEW || this._nightWebAudioFailed) return false;
-        var AC = (typeof window !== "undefined") ? (window.AudioContext || window.webkitAudioContext) : null;
-        if (typeof AC !== "function") return false;
-        var proto = AC.prototype || {};
-        return !!(proto.createMediaElementSource && proto.createDynamicsCompressor && proto.createBiquadFilter && proto.createGain);
-    },
-
-    _isVideoWebAudioSafe: function() {
-        if (!this.videoEl) return false;
-        if (this._offloadActive) {
-            var srcs = this._offloadSources || [];
-            var cur = srcs[this._offloadSourceIndex || 0] || {};
-            var mode = String(cur.mode || "").toLowerCase();
-            // hls.js and mpegts.js drive a same-origin blob: MediaSource URL; direct external native video may lack CORS.
-            return (mode === "hls" || mode === "mpegts");
-        }
-        return true;
-    },
-
     syncNightModeUI: function() {
         var btn = document.getElementById("osdNightBtn");
         if (btn) {
@@ -572,7 +550,7 @@ var Main = {
             if (String(btn.className || "").indexOf("focused") !== -1) cls += " focused";
             if (btn.className !== cls) btn.className = cls;
             btn.title = this.nightMode
-                ? "Modo Noturno ativado: falas equilibradas e explosões reduzidas (N)"
+                ? "Modo Noturno ativado: falas equilibradas e explosões reduzidas no proxy (N)"
                 : "Modo Noturno desativado (N)";
         }
         var lbl = document.getElementById("osdNightLabel");
@@ -581,97 +559,19 @@ var Main = {
         }
     },
 
-    _ensureNightAudioGraph: function() {
-        if (!this.videoEl || !this._canUseWebAudio()) return null;
-        if (this._nightAudio && this._nightAudio.vid === this.videoEl) return this._nightAudio;
-        var AC = window.AudioContext || window.webkitAudioContext;
-        try {
-            var ctx = new AC();
-            var src = ctx.createMediaElementSource(this.videoEl);
-            var bypass = ctx.createGain();
-            bypass.gain.value = 1.0;
-            var hp = ctx.createBiquadFilter();
-            hp.type = "highpass";
-            hp.frequency.value = 90;
-            hp.Q.value = 0.7;
-            var presence = ctx.createBiquadFilter();
-            presence.type = "peaking";
-            presence.frequency.value = 2200;
-            presence.Q.value = 0.9;
-            presence.gain.value = 3.5;
-            var comp = ctx.createDynamicsCompressor();
-            comp.threshold.value = -26;
-            comp.knee.value = 18;
-            comp.ratio.value = 7;
-            comp.attack.value = 0.003;
-            comp.release.value = 0.28;
-            var makeup = ctx.createGain();
-            makeup.gain.value = 1.65;
-            src.connect(bypass);
-            bypass.connect(ctx.destination);
-            this._nightAudio = {
-                vid: this.videoEl,
-                ctx: ctx,
-                src: src,
-                bypass: bypass,
-                hp: hp,
-                presence: presence,
-                comp: comp,
-                makeup: makeup,
-                routed: "bypass"
-            };
-            return this._nightAudio;
-        } catch (e) {
-            this._nightWebAudioFailed = true;
-            this._nightAudio = null;
-            logToPC("night_webaudio_err=" + (e && e.message ? e.message : "fail"));
-            return null;
-        }
-    },
-
-    _applyNightAudioMode: function(silent) {
+    toggleNightMode: function() {
+        this.nightMode = !this.nightMode;
+        try { writePrefKey("meutv_night_mode", this.nightMode ? "1" : "0"); } catch (e) {}
         this.syncNightModeUI();
-        if (!this.videoEl) return;
-        if (this._canUseWebAudio() && this._isVideoWebAudioSafe()) {
-            var g = this.nightMode ? this._ensureNightAudioGraph() : this._nightAudio;
-            if (g) {
-                try {
-                    if (g.ctx && g.ctx.state === "suspended" && typeof g.ctx.resume === "function") {
-                        var rp = g.ctx.resume();
-                        if (rp && rp.catch) rp.catch(function() {});
-                    }
-                    if (this.nightMode && g.routed !== "fx") {
-                        try { g.src.disconnect(); } catch (ed1) {}
-                        g.src.connect(g.hp);
-                        g.hp.connect(g.presence);
-                        g.presence.connect(g.comp);
-                        g.comp.connect(g.makeup);
-                        g.makeup.connect(g.ctx.destination);
-                        g.routed = "fx";
-                    } else if (!this.nightMode && g.routed !== "bypass") {
-                        try { g.src.disconnect(); } catch (ed2) {}
-                        g.src.connect(g.bypass);
-                        g.bypass.connect(g.ctx.destination);
-                        g.routed = "bypass";
-                    }
-                } catch (ea) {
-                    logToPC("night_route_err=" + (ea && ea.message ? ea.message : "fail"));
-                }
-            }
-            if (!silent && !this._nightWebAudioFailed) {
-                this.showVolToast(this.nightMode ? "Modo Noturno: ATIVADO" : "Modo Noturno: DESATIVADO");
-                return;
-            }
-        }
-        if (!silent) {
-            this.showVolToast(this.nightMode ? "Modo Noturno: ATIVADO" : "Modo Noturno: DESATIVADO");
-        }
-        if (this.view !== "player" || !this.isPlaying || silent) return;
-        if (this.nightMode && this._offloadActive && !this._isVideoWebAudioSafe()) {
-            this._fallbackOffloadToProxy("night_mode");
+        this.updateOsdFocusUI();
+        this.showVolToast(this.nightMode ? "Modo Noturno: ATIVADO" : "Modo Noturno: DESATIVADO");
+        logToPC("night_mode=" + (this.nightMode ? "1" : "0"));
+        if (this.view !== "player" || !this.isPlaying || this.castMode) return;
+        if (this._offloadActive) {
+            if (this.nightMode) this._fallbackOffloadToProxy("night_mode");
             return;
         }
-        if (!this._canUseWebAudio() && !this._offloadActive && (!!this.nightMode !== !!this._serverNightActive)) {
+        if (!!this.nightMode !== !!this._serverNightActive) {
             var pos = this.isLiveChannel() ? 0 : this.getVodResumePosition();
             this.openPlayer(
                 this.currentStreamBadge,
@@ -682,14 +582,6 @@ var Main = {
                 pos
             );
         }
-    },
-
-    toggleNightMode: function() {
-        this.nightMode = !this.nightMode;
-        try { writePrefKey("meutv_night_mode", this.nightMode ? "1" : "0"); } catch (e) {}
-        this._applyNightAudioMode(false);
-        this.updateOsdFocusUI();
-        logToPC("night_mode=" + (this.nightMode ? "1" : "0"));
     },
 
     initAudio: function() {
@@ -4432,6 +4324,7 @@ var Main = {
 
     isDirectBrowserVodStream: function(streamUrl, meta) {
         if (!IS_WEB_PREVIEW || this.castMode || !meta) return false;
+        if (this.nightMode) return false;
         if (meta.source === "files") return false;
         var su = String(streamUrl || "");
         if (su.indexOf("/stream.ts") === -1 && su.indexOf("/stream.mp4") === -1) return false;
@@ -5090,7 +4983,6 @@ var Main = {
             self._teardownMseSession();
             if (typeof onFallback === "function") onFallback();
         }
-        v.removeAttribute("crossorigin");
         v.src = objUrl;
         try { v.load(); } catch (el) {}
 
@@ -5376,6 +5268,7 @@ var Main = {
 
     shouldResolveOffload: function(meta, streamUrl) {
         if (!IS_WEB_PREVIEW || this.castMode || !meta) return false;
+        if (this.nightMode) return false;
         if (this._disableOffloadForCurrent) return false;
         if (meta.source === "files") return false;
         var su = String(streamUrl || "");
@@ -5529,12 +5422,7 @@ var Main = {
             }, ms || 12000);
         };
         if (mode === "native") {
-            if (this.nightMode && this._canUseWebAudio()) {
-                fail("night_mode_cors");
-                return;
-            }
             try {
-                try { this.videoEl.removeAttribute("crossorigin"); } catch (ec0) {}
                 this.videoEl.src = url;
                 this.videoEl.load();
                 try { var pr = this.videoEl.play(); if (pr && pr.catch) pr.catch(function() {}); } catch (ep) {}
@@ -5547,7 +5435,6 @@ var Main = {
                 if (attempt !== self._offloadAttemptSeq) return;
                 var HlsCtor = window.Hls;
                 var v = self.videoEl;
-                try { if (v) v.removeAttribute("crossorigin"); } catch (ec1) {}
                 if (HlsCtor && HlsCtor.isSupported && HlsCtor.isSupported()) {
                     try {
                         var hls = new HlsCtor({
@@ -5608,7 +5495,6 @@ var Main = {
                 if (attempt !== self._offloadAttemptSeq) return;
                 var M = window.mpegts;
                 var v = self.videoEl;
-                try { if (v) v.removeAttribute("crossorigin"); } catch (ec2) {}
                 if (!M || !M.isSupported || !M.isSupported()) { fail("mpegts_unsupported"); return; }
                 try {
                     var player = M.createPlayer({
@@ -5749,7 +5635,7 @@ var Main = {
         if (IS_WEB_PREVIEW && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=mp4";
         }
-        var useServerNight = !!(this.nightMode && !this._canUseWebAudio());
+        var useServerNight = !!this.nightMode;
         if (useServerNight && playUrl.indexOf("night=1") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/stream.mp4") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "night=1";
         }
@@ -5775,14 +5661,8 @@ var Main = {
             );
             var startDirectSrc = function() {
                 if (self.view !== "player" || self.videoEl !== vid) return;
-                if (self._canUseWebAudio()) {
-                    try { vid.crossOrigin = "anonymous"; } catch (ec3) {}
-                } else {
-                    try { vid.removeAttribute("crossorigin"); } catch (ec4) {}
-                }
                 vid.src = fullUrl;
                 try { vid.load(); } catch (e1) {}
-                if (self.nightMode) self._applyNightAudioMode(true);
                 if (IS_WEB_PREVIEW && !self.castMode && self.isResumableItem(meta)) {
                     self.startVodPrebuffer(pbToken, badge, title, (meta && meta.quality) ? meta.quality : "AUTO");
                 } else {
@@ -5792,7 +5672,6 @@ var Main = {
             if (useMseFmp4) {
                 this._loadFmp4MseStream(vid, fullUrl, startDirectSrc, function() {
                     if (self.view !== "player" || self.videoEl !== vid) return;
-                    if (self.nightMode) self._applyNightAudioMode(true);
                     if (!self.isPaused) {
                         self._playVideoSafe(vid, pbToken);
                     }
@@ -7784,7 +7663,6 @@ var Main = {
             self.isPaused = false;
             self.vodRetryCount = 0;
             self._vodNaturallyEnded = false;
-            if (self.nightMode) self._applyNightAudioMode(true);
             self.hideLoadingPanel();
             document.getElementById("osdState").innerHTML = "REPRODUZINDO";
         });
