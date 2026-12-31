@@ -121,7 +121,7 @@ def stream_local_file():
         start_sec = max(0.0, float(request.args.get("start") or 0))
     except Exception:
         start_sec = 0.0
-    seek_args = ["-ss", f"{start_sec:.3f}"] if start_sec > 0 else []
+    seek_args = ["-noaccurate_seek", "-ss", f"{start_sec:.3f}"] if (start_sec > 0 and vcodec) else (["-ss", f"{start_sec:.3f}"] if start_sec > 0 else [])
 
     vcodec = _probe_video_codec(file_path)
     video_args = ["-c:v", "copy"] if vcodec == "h264" else [

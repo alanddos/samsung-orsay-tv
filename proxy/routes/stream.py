@@ -1793,7 +1793,7 @@ def _build_direct_vod_fmp4_cmd(
         '-rw_timeout', '8000000',
     ]
     if start_offset > 0:
-        cmd.extend(['-ss', str(int(start_offset))])
+        cmd.extend(['-noaccurate_seek', '-ss', str(int(start_offset))])
     cmd.extend([
         '-probesize', '800000',
         '-analyzeduration', '1200000',
@@ -1807,7 +1807,9 @@ def _build_direct_vod_fmp4_cmd(
     else:
         cmd.extend(['-c:v', 'copy'])
     if (a_codec and a_codec not in ('aac', 'mp3', 'opus')) or night_mode:
-        af_str = f"{_NIGHT_AUDIO_AF},aresample=async=1:first_pts=0" if night_mode else "aresample=async=1:first_pts=0"
+        # Omit first_pts=0 and keep -noaccurate_seek: otherwise audio decoded after a keyframe
+        # seek gets stretched/shifted ahead of copied video by up to a full GOP (~2-7s).
+        af_str = f"{_NIGHT_AUDIO_AF},aresample=async=1" if night_mode else "aresample=async=1"
         cmd.extend(['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-af', af_str])
     else:
         cmd.extend(['-c:a', 'copy'])

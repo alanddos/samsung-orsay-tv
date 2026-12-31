@@ -404,7 +404,9 @@ class StreamDeviceTests(unittest.TestCase):
             v_codec="h264",
             a_codec="aac",
         )
+        self.assertIn("-noaccurate_seek", cmd)
         self.assertIn("-ss", cmd)
+        self.assertLess(cmd.index("-noaccurate_seek"), cmd.index("-ss"))
         self.assertEqual(cmd[cmd.index("-ss") + 1], "600")
         self.assertNotIn("mpegts", cmd)
         self.assertNotIn("+genpts", " ".join(cmd))
@@ -1308,18 +1310,21 @@ class StreamDeviceTests(unittest.TestCase):
     def test_night_mode_adds_dynamic_compression_filters_with_video_copy(self):
         cmd_vod = stream_mod._build_direct_vod_fmp4_cmd(
             "https://cdn.example.com/movie/film.mp4",
-            start_offset=0,
+            start_offset=485,
             v_codec="h264",
             a_codec="aac",
             night_mode=True,
         )
+        self.assertIn("-noaccurate_seek", cmd_vod)
+        self.assertLess(cmd_vod.index("-noaccurate_seek"), cmd_vod.index("-ss"))
         self.assertEqual(cmd_vod[cmd_vod.index("-c:v") + 1], "copy")
         self.assertEqual(cmd_vod[cmd_vod.index("-c:a") + 1], "aac")
         af_vod = cmd_vod[cmd_vod.index("-af") + 1]
         self.assertIn("acompressor=", af_vod)
         self.assertIn("dynaudnorm=", af_vod)
         self.assertIn("alimiter=", af_vod)
-        self.assertIn("aresample=async=1:first_pts=0", af_vod)
+        self.assertIn("aresample=async=1", af_vod)
+        self.assertNotIn("first_pts=0", af_vod)
 
         relay = object.__new__(stream_mod.StreamRelay)
         relay.start_offset = 0.0
