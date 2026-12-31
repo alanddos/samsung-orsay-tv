@@ -3931,7 +3931,7 @@ var UI = {
     },
 
     focusSearchInput: function() {
-        if (tvKey) return;
+        if (tvKey || (window.Main && Main.isTizenTv && Main.isTizenTv())) return;
         var inp = document.getElementById("searchInput");
         if (!inp || !inp.focus) return;
         try { inp.focus({ preventScroll: true }); }
@@ -3945,7 +3945,7 @@ var UI = {
     focusSearchBar: function() {
         this.focusArea = "searchInput";
         this.refreshFocus();
-        if (!tvKey) this.focusSearchInput();
+        if (!tvKey && !(window.Main && Main.isTizenTv && Main.isTizenTv())) this.focusSearchInput();
         else this.openKeyboardForSearch();
     },
 
@@ -3973,7 +3973,7 @@ var UI = {
         var inp = document.getElementById("searchInput");
         if (inp) inp.value = this.search.query || "";
         var self = this;
-        if (!tvKey) setTimeout(function() { if (self.screen === "search") self.focusSearchInput(); }, 30);
+        if (!tvKey && !(window.Main && Main.isTizenTv && Main.isTizenTv())) setTimeout(function() { if (self.screen === "search") self.focusSearchInput(); }, 30);
     },
 
     closeSearch: function() {
@@ -4835,6 +4835,7 @@ var UI = {
         if (ret || exit) {
             if (exit && widgetAPI && widgetAPI.sendExitEvent) widgetAPI.sendExitEvent();
             else if (widgetAPI && widgetAPI.sendReturnEvent) widgetAPI.sendReturnEvent();
+            else if (window.Main && Main.exitTvApp && Main.isTizenTv && Main.isTizenTv()) Main.exitTvApp();
             return false;
         }
         if (red && this.proxyReady) { this.loadHome(true); return false; }
@@ -5525,7 +5526,7 @@ var UI = {
     focusAccessInput: function() {
         this.focusArea = "accessCode";
         this.refreshFocus();
-        if (tvKey) return;
+        if (tvKey || (window.Main && Main.isTizenTv && Main.isTizenTv())) return;
         var inp = document.getElementById("accessInput");
         if (inp && inp.focus) {
             try { inp.focus({ preventScroll: true }); }
@@ -5684,7 +5685,8 @@ var UI = {
         var keyStr = (e && typeof e.key === "string") ? e.key : "";
 
         if (exit) {
-            if (typeof widgetAPI !== "undefined" && widgetAPI && widgetAPI.sendExitEvent) {
+            if (window.Main && Main.exitTvApp) Main.exitTvApp();
+            else if (typeof widgetAPI !== "undefined" && widgetAPI && widgetAPI.sendExitEvent) {
                 widgetAPI.sendExitEvent();
             }
             return false;

@@ -96,7 +96,10 @@ function generateDeviceId() {
 }
 
 function detectDeviceLabel() {
-    if (!IS_WEB_PREVIEW) return "Smart TV Samsung";
+    if (!IS_WEB_PREVIEW) {
+        if (typeof tizen !== "undefined" && tizen) return "Smart TV Samsung (Tizen)";
+        return "Smart TV Samsung";
+    }
     try {
         var ua = String((typeof navigator !== "undefined" && navigator && navigator.userAgent) || "");
         var browser = "Navegador";
@@ -424,6 +427,7 @@ var Main = {
         this.bindPlayerMouseEvents();
         this.registerKeys();
         if (typeof window !== "undefined" && window.addEventListener) {
+            window.addEventListener("resize", function() { Main.fitTizenViewport(); });
             window.addEventListener("pagehide", function() {
                 Main.saveResumePosition(true);
                 if (!Main._offloadNavAway) Main._releaseOffloadLease(true);
@@ -454,6 +458,7 @@ var Main = {
             }
         } catch (e2) {}
 
+        this.fitTizenViewport();
         this.focusAnchor();
         this.loadSessionToken();
         this.loadNightMode();
@@ -788,32 +793,100 @@ var Main = {
         }
     },
 
+    isTizenTv: function() {
+        return (typeof tizen !== "undefined" && !!tizen);
+    },
+
+    fitTizenViewport: function() {
+        try {
+            if (!this.isTizenTv()) return;
+            var w = window.innerWidth || 0;
+            var h = window.innerHeight || 0;
+            if (!(w > 980 || h > 560)) return;
+            var sc = Math.min(w / 960, h / 540);
+            if (!(sc > 0.1) || !isFinite(sc)) return;
+            var left = Math.max(0, Math.round((w - 960 * sc) / 2));
+            var top = Math.max(0, Math.round((h - 540 * sc) / 2));
+            var de = document.documentElement;
+            var b = document.body;
+            if (de) {
+                de.style.width = "100%";
+                de.style.height = "100%";
+                de.style.backgroundColor = "#000000";
+            }
+            if (b) {
+                b.style.position = "absolute";
+                b.style.left = left + "px";
+                b.style.top = top + "px";
+                b.style.webkitTransformOrigin = "0 0";
+                b.style.transformOrigin = "0 0";
+                b.style.webkitTransform = "scale(" + sc + ")";
+                b.style.transform = "scale(" + sc + ")";
+            }
+        } catch (ef) {}
+    },
+
+    exitTvApp: function() {
+        try {
+            if (widgetAPI && widgetAPI.sendExitEvent) {
+                widgetAPI.sendExitEvent();
+                return;
+            }
+        } catch (e1) {}
+        try {
+            if (typeof tizen !== "undefined" && tizen && tizen.application && tizen.application.getCurrentApplication) {
+                tizen.application.getCurrentApplication().exit();
+                return;
+            }
+        } catch (e2) {}
+    },
+
     registerKeys: function() {
-        if (!pluginAPI || !pluginAPI.registKey) return;
-        var keys = [
-            4, 5, 7, 8, 11, 13, 27, 32, 37, 38, 39, 40, 45, 46,
-            48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
-            65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77,
-            78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90,
-            96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
-            173, 174, 175, 259, 403, 404, 405, 406,
-            412, 413, 415, 417, 427, 428, 447, 448, 449,
-            10009, 10182, 10252, 29443
-        ];
-        if (tvKey) {
-            for (var k in tvKey) {
-                if (tvKey.hasOwnProperty(k) && typeof tvKey[k] === "number") {
-                    keys.push(tvKey[k]);
+        if (pluginAPI && pluginAPI.registKey) {
+            var keys = [
+                4, 5, 7, 8, 11, 13, 27, 32, 37, 38, 39, 40, 45, 46,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+                65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77,
+                78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90,
+                96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
+                173, 174, 175, 259, 403, 404, 405, 406,
+                412, 413, 415, 417, 427, 428, 447, 448, 449,
+                10009, 10182, 10252, 29443
+            ];
+            if (tvKey) {
+                for (var k in tvKey) {
+                    if (tvKey.hasOwnProperty(k) && typeof tvKey[k] === "number") {
+                        keys.push(tvKey[k]);
+                    }
                 }
             }
+            var seen = {};
+            for (var j = 0; j < keys.length; j++) {
+                var code = keys[j];
+                if (seen[code]) continue;
+                seen[code] = true;
+                try { pluginAPI.registKey(code); } catch (err) {}
+            }
         }
-        var seen = {};
-        for (var j = 0; j < keys.length; j++) {
-            var code = keys[j];
-            if (seen[code]) continue;
-            seen[code] = true;
-            try { pluginAPI.registKey(code); } catch (err) {}
-        }
+        try {
+            if (typeof tizen !== "undefined" && tizen && tizen.tvinputdevice) {
+                var tizenKeys = [
+                    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+                    "ColorF0Red", "ColorF1Green", "ColorF2Yellow", "ColorF3Blue",
+                    "ChannelUp", "ChannelDown",
+                    "MediaPlay", "MediaPause", "MediaPlayPause", "MediaStop",
+                    "MediaRewind", "MediaFastForward", "MediaTrackPrevious", "MediaTrackNext",
+                    "Info", "Exit", "VolumeUp", "VolumeDown", "VolumeMute"
+                ];
+                if (typeof tizen.tvinputdevice.registerKeyBatch === "function") {
+                    try { tizen.tvinputdevice.registerKeyBatch(tizenKeys); } catch (eb) {}
+                } else if (typeof tizen.tvinputdevice.registerKey === "function") {
+                    for (var ti = 0; ti < tizenKeys.length; ti++) {
+                        try { tizen.tvinputdevice.registerKey(tizenKeys[ti]); } catch (et) {}
+                    }
+                }
+            }
+        } catch (etAll) {}
     },
 
     esc: function(s) {
@@ -1197,7 +1270,7 @@ var Main = {
                 return;
             }
 
-            if (PREVIEW_PROXY) {
+            if (PREVIEW_PROXY || !extractSubnetPrefix(DEFAULT_PROXY_URL)) {
                 self.isDiscovering = false;
                 self.proxyOnline = false;
                 self.setProxyBadge(false, "Proxy Offline");
@@ -1490,6 +1563,7 @@ var Main = {
 
     submitSearch: function() {
         this.usbTypedInSearch = false;
+        this.fitTizenViewport();
         this.focusAnchor();
         this.focusZone = "grid";
         if (this.activeTab === 0) {
@@ -6479,6 +6553,7 @@ var Main = {
                 this.loadTab(0, "");
             }
         }
+        this.fitTizenViewport();
         this.focusAnchor();
         this.updateFocusUI();
         this.pushRemoteHeartbeat(true);
@@ -7299,6 +7374,7 @@ var Main = {
         this.kbOpen = true;
         this.kbRow = 3;
         this.kbCol = 0;
+        this.fitTizenViewport();
         this.focusAnchor();
         modal.style.display = "block";
         this.renderKeyboard();
@@ -7321,6 +7397,7 @@ var Main = {
             this.kbTarget = "global";
             if (this.sideMenuOpen) this.resetSideMenuTimer();
         }
+        this.fitTizenViewport();
         this.focusAnchor();
         if (!wasTray) {
             this.updateFocusUI();
@@ -9335,9 +9412,9 @@ var Main = {
                     this.stopPlayback(true);
                     return false;
                 }
-                if (isExit && widgetAPI && widgetAPI.sendExitEvent) {
+                if (isExit) {
                     this.stopPlayback(true);
-                    widgetAPI.sendExitEvent();
+                    this.exitTvApp();
                     return false;
                 }
                 return false;
@@ -9422,9 +9499,9 @@ var Main = {
                 }
                 return false;
             }
-            if (isExit && widgetAPI && widgetAPI.sendExitEvent) {
+            if (isExit) {
                 this.stopPlayback(true);
-                widgetAPI.sendExitEvent();
+                this.exitTvApp();
                 return false;
             }
             return false;
@@ -9478,14 +9555,15 @@ var Main = {
             return false;
         }
 
-        if (isExit && widgetAPI && widgetAPI.sendExitEvent) {
-            widgetAPI.sendExitEvent();
+        if (isExit) {
+            this.exitTvApp();
             return false;
         }
 
         if (this.focusZone === "search" && this.searchFocusIdx === 0) {
             if (isDown) {
-                this.focusAnchor();
+                this.fitTizenViewport();
+        this.focusAnchor();
                 this.usbTypedInSearch = false;
                 if (this.activeTab === 1) {
                     this.focusZone = "filters";
@@ -9500,14 +9578,16 @@ var Main = {
                 return false;
             }
             if (isUp) {
-                this.focusAnchor();
+                this.fitTizenViewport();
+        this.focusAnchor();
                 this.usbTypedInSearch = false;
                 this.focusZone = "tabs";
                 this.updateFocusUI();
                 return false;
             }
             if (isRight) {
-                this.focusAnchor();
+                this.fitTizenViewport();
+        this.focusAnchor();
                 this.usbTypedInSearch = false;
                 this.searchFocusIdx = 1;
                 this.updateFocusUI();
@@ -9534,7 +9614,8 @@ var Main = {
                 return false;
             }
             if (isReturn) {
-                this.focusAnchor();
+                this.fitTizenViewport();
+        this.focusAnchor();
                 this.usbTypedInSearch = false;
                 this.focusZone = "tabs";
                 this.updateFocusUI();

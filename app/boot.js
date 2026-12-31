@@ -32,6 +32,35 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
         if (sp) sp.style.display = "none";
     }
 
+    function fitTizenStage() {
+        try {
+            if (typeof tizen === "undefined" || !tizen) return;
+            var w = window.innerWidth || 0;
+            var h = window.innerHeight || 0;
+            if (!(w > 980 || h > 560)) return;
+            var sc = Math.min(w / 960, h / 540);
+            if (!(sc > 0.1) || !isFinite(sc)) return;
+            var left = Math.max(0, Math.round((w - 960 * sc) / 2));
+            var top = Math.max(0, Math.round((h - 540 * sc) / 2));
+            var de = document.documentElement;
+            var b = document.body;
+            if (de) {
+                de.style.width = "100%";
+                de.style.height = "100%";
+                de.style.backgroundColor = "#000000";
+            }
+            if (b) {
+                b.style.position = "absolute";
+                b.style.left = left + "px";
+                b.style.top = top + "px";
+                b.style.webkitTransformOrigin = "0 0";
+                b.style.transformOrigin = "0 0";
+                b.style.webkitTransform = "scale(" + sc + ")";
+                b.style.transform = "scale(" + sc + ")";
+            }
+        } catch (ef) {}
+    }
+
     function xhrText(url, timeoutMs, cb) {
         var xhr = new XMLHttpRequest();
         var done = false;
@@ -299,6 +328,7 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
         start: function() {
             if (this._booted) return;
             this._booted = true;
+            fitTizenStage();
             if (isAssetHttp() && window.UI && typeof window.UI.onLoad === "function") {
                 // Web simulator (/tv-app/): app.js & ui.js already loaded from HTTP directly.
                 var originUrl = "";
