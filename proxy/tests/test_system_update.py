@@ -285,6 +285,25 @@ class SystemUpdateTests(unittest.TestCase):
                     self.assertIn("event: app_update", sse_body)
                     self.assertIn("next-v99", sse_body)
 
+    def test_slow_reviewer_authenticates_against_active_admin_proxy(self):
+        from core import access, slow_reviewer
+        from routes.access import access_bp, install_access_guard
+        from routes.cast import cast_bp
+
+        app = Flask(__name__)
+        install_access_guard(app)
+        app.register_blueprint(access_bp)
+        app.register_blueprint(cast_bp)
+
+        with mock.patch.dict(os.environ, {"CACHE_DIR": str(self.cache_dir), "MEUTV_DISABLE_BACKGROUND": "1"}):
+            access.create_token("Admin", role="admin", code="REV123")
+            slow_reviewer._CACHED_ADMIN_SESSION = ""
+            tok = slow_reviewer._internal_auth_token()
+            self.assertTrue(tok)
+            client = app.test_client()
+            res = client.get("/status", base_url="http://127.0.0.1:7833", headers={"X-Access-Token": tok})
+            self.assertEqual(res.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
