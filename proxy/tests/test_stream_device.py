@@ -1317,6 +1317,8 @@ class StreamDeviceTests(unittest.TestCase):
         self.assertEqual(cmd_vod[cmd_vod.index("-c:a") + 1], "aac")
         af_vod = cmd_vod[cmd_vod.index("-af") + 1]
         self.assertIn("acompressor=", af_vod)
+        self.assertIn("dynaudnorm=", af_vod)
+        self.assertIn("alimiter=", af_vod)
         self.assertIn("aresample=async=1:first_pts=0", af_vod)
 
         relay = object.__new__(stream_mod.StreamRelay)

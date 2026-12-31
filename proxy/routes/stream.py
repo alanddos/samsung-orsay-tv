@@ -1587,8 +1587,9 @@ def media_duration():
 
 _NIGHT_AUDIO_AF = (
     "highpass=f=85,"
-    "acompressor=threshold=-26dB:ratio=6:attack=4:release=250:makeup=5dB,"
-    "alimiter=limit=0.92"
+    "acompressor=threshold=-24dB:ratio=5:attack=3:release=220,"
+    "dynaudnorm=f=150:g=11:p=0.45:m=30:r=0.9,"
+    "alimiter=limit=0.45:level=0"
 )
 
 
