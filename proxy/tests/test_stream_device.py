@@ -1358,6 +1358,186 @@ class StreamDeviceTests(unittest.TestCase):
         mock_pass.assert_not_called()
         self.assertTrue(mock_fmp4.call_args.kwargs.get("night_mode"))
 
+    @staticmethod
+    def _encode_pes_ts_field(marker_hi: int, val: int) -> bytes:
+        val &= (1 << 33) - 1
+        return bytes([
+            ((marker_hi << 4) | (((val >> 30) & 0x07) << 1) | 1),
+            (val >> 22) & 0xFF,
+            (((val >> 15) & 0x7F) << 1) | 1,
+            (val >> 7) & 0xFF,
+            ((val & 0x7F) << 1) | 1,
+        ])
+
+    def _pes_pkt(self, pid: int, stream_id: int, pts: int, dts: int = None, tag: bytes = b"P") -> bytes:
+        if dts is None:
+            pes = b"\x00\x00\x01" + bytes([stream_id, 0x00, 0x20, 0x80, 0x80, 5]) + self._encode_pes_ts_field(0x2, pts)
+        else:
+            pes = (
+                b"\x00\x00\x01"
+                + bytes([stream_id, 0x00, 0x20, 0x80, 0xC0, 10])
+                + self._encode_pes_ts_field(0x3, pts)
+                + self._encode_pes_ts_field(0x1, dts)
+            )
+        return self._ts_pkt(pid, pes + tag * 8, pusi=True)
+
+    def _pat_pmt_pkts(self):
+        pat_sec = bytes([
+            0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+            0x00, 0x01, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        pmt_sec = bytes([
+            0x00, 0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00,
+            0xE1, 0x00, 0xF0, 0x00, 0x1B, 0xE1, 0x00, 0xF0, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ])
+        return self._ts_pkt(0x0000, pat_sec, pusi=True), self._ts_pkt(0x1000, pmt_sec, pusi=True)
+
+    def test_live_ffmpeg_cmd_preserves_av_sync_across_drops_and_splits_audio_pes(self):
+        relay = self._bare_relay()
+        relay.start_offset = 0.0
+        relay.night_mode = False
+        cmd = relay._build_ffmpeg_cmd("https://example.com/live/ch.ts")
+        self.assertEqual(cmd[cmd.index("-dts_delta_threshold") + 1], "3600")
+        self.assertEqual(cmd[cmd.index("-pes_payload_size") + 1], "0")
+        self.assertEqual(cmd[cmd.index("-max_delay") + 1], "100000")
+
+    def test_leading_audio_ts_aligner_trims_early_audio_and_handles_bframes_and_wrap(self):
+        pat_pkt, pmt_pkt = self._pat_pmt_pkts()
+        # Video IDR has dts=90000, pts=96000 (B-frame reorder): aligner keeps audio >= 90000 - 900 = 89100
+        v0 = self._pes_pkt(0x0100, 0xE0, pts=96000, dts=90000, tag=b"V0")
+        a_early = self._pes_pkt(0x0101, 0xC0, pts=81000, tag=b"AE")  # -100ms early audio -> dropped
+        a_early_cont = self._ts_pkt(0x0101, b"AC" * 20, pusi=False)   # continuation of dropped audio -> dropped
+        a_good = self._pes_pkt(0x0101, 0xC0, pts=90000, tag=b"AG")   # aligned with dts -> kept
+        a_later = self._pes_pkt(0x0101, 0xC0, pts=92160, tag=b"AL")  # later -> kept via passthrough
+
+        aligner = stream_mod._LeadingAudioTsAligner()
+        out1 = aligner.feed(pat_pkt + pmt_pkt + v0 + a_early + a_early_cont + a_good)
+        self.assertIn(b"V0", out1)
+        self.assertNotIn(b"AE", out1)
+        self.assertNotIn(b"AC", out1)
+        self.assertIn(b"AG", out1)
+        self.assertTrue(aligner._finished)
+        self.assertEqual(aligner.feed(a_later), a_later)
+
+        # 33-bit rollover test: V0 at 4500 ticks after wrap, audio 4500 ticks before wrap (-100ms) -> dropped
+        wrap_aligner = stream_mod._LeadingAudioTsAligner()
+        v_wrap = self._pes_pkt(0x0100, 0xE0, pts=4500, tag=b"VW")
+        a_pre_wrap = self._pes_pkt(0x0101, 0xC0, pts=(1 << 33) - 4500, tag=b"AW")
+        a_post_wrap = self._pes_pkt(0x0101, 0xC0, pts=4500, tag=b"AK")
+        out_w = wrap_aligner.feed(pat_pkt + pmt_pkt + v_wrap + a_pre_wrap + a_post_wrap)
+        self.assertNotIn(b"AW", out_w)
+        self.assertIn(b"AK", out_w)
+
+        # Audio-only fallback flushes without dropping audio when no video PES appears
+        audio_only = stream_mod._LeadingAudioTsAligner(max_probe_bytes=376)
+        pkt_a1 = self._pes_pkt(0x0101, 0xC0, pts=1000, tag=b"R1")
+        pkt_a2 = self._pes_pkt(0x0101, 0xC0, pts=3000, tag=b"R2")
+        self.assertEqual(audio_only.feed(pkt_a1 + pkt_a2), pkt_a1 + pkt_a2)
+        self.assertTrue(audio_only._finished)
+
+    def test_iter_chunks_skips_pre_keyframe_startup_and_stops_cleanly_on_mp4_ring_wrap(self):
+        from collections import deque
+
+        pat_pkt, pmt_pkt = self._pat_pmt_pkts()
+        hdr = pat_pkt + pmt_pkt
+        c_pre0 = self._ts_pkt(0x0101, b"PRE0" * 10, pusi=True)
+        c_pre1 = self._ts_pkt(0x0101, b"PRE1" * 10, pusi=True)
+        c_gop0 = self._pes_pkt(0x0100, 0xE0, pts=90000, tag=b"G0")
+        c_gop1 = self._pes_pkt(0x0100, 0xE0, pts=180000, tag=b"G1")
+
+        # 1) Start at start_seq=0 skips pre-keyframe audio-only chunks when GOP exists
+        relay = self._bare_relay()
+        relay.lock = threading.Lock()
+        relay.cond = threading.Condition(relay.lock)
+        relay.chunks = deque([(0, c_pre0), (1, c_pre1), (2, c_gop0), (3, c_gop1)], maxlen=16)
+        relay._gop_points = deque([(2, hdr)], maxlen=8)
+        relay._gop_headers = {2: hdr}
+        relay.seq = 4
+        relay.done = True
+        emitted = b"".join(relay.iter_chunks(0, on_close=lambda: None, stop_on_wrap=True))
+        self.assertTrue(emitted.startswith(hdr + c_gop0))
+        self.assertNotIn(b"PRE0", emitted)
+
+        # 2) Long-pause wrap simulation (stop_on_wrap=True): after yielding chunk 2, ring buffer
+        #    overwrites past next_seq -> iter_chunks stops cleanly so client reconnects in sync.
+        relay2 = self._bare_relay()
+        relay2.lock = threading.Lock()
+        relay2.cond = threading.Condition(relay2.lock)
+        relay2.chunks = deque([(2, c_gop0)], maxlen=4)
+        relay2._gop_points = deque([(2, hdr)], maxlen=8)
+        relay2._gop_headers = {2: hdr}
+        relay2.seq = 3
+        relay2.done = False
+
+        gen = relay2.iter_chunks(2, on_close=lambda: None, stop_on_wrap=True)
+        first = next(gen)
+        self.assertEqual(first, hdr)
+        second = next(gen)
+        self.assertEqual(second, c_gop0)
+
+        with relay2.cond:
+            relay2.chunks = deque([(50, c_gop1)], maxlen=4)
+            relay2._gop_points = deque([(50, hdr)], maxlen=8)
+            relay2._gop_headers = {50: hdr}
+            relay2.seq = 51
+            relay2.cond.notify_all()
+        self.assertEqual(list(gen), [])
+
+        # 3) TS mode (stop_on_wrap=False): jumps forward and re-sends PAT+PMT at new GOP
+        relay3 = self._bare_relay()
+        relay3.lock = threading.Lock()
+        relay3.cond = threading.Condition(relay3.lock)
+        relay3.chunks = deque([(2, c_gop0)], maxlen=4)
+        relay3._gop_points = deque([(2, hdr)], maxlen=8)
+        relay3._gop_headers = {2: hdr}
+        relay3.seq = 3
+        relay3.done = False
+
+        gen3 = relay3.iter_chunks(2, on_close=lambda: None, stop_on_wrap=False)
+        self.assertEqual(next(gen3), hdr)
+        self.assertEqual(next(gen3), c_gop0)
+        with relay3.cond:
+            relay3.chunks = deque([(50, c_gop1)], maxlen=4)
+            relay3._gop_points = deque([(50, hdr)], maxlen=8)
+            relay3._gop_headers = {50: hdr}
+            relay3.seq = 51
+            relay3.done = True
+            relay3.cond.notify_all()
+        tail3 = b"".join(gen3)
+        self.assertEqual(tail3, hdr + c_gop1)
+
+    def test_get_or_create_relay_preview_reuses_active_night_relay_without_killing_it(self):
+        with stream_mod._relays_lock:
+            orig_relays = dict(stream_mod._active_relays)
+            stream_mod._active_relays.clear()
+        try:
+            night_relay = self._bare_relay()
+            night_relay.url = "http://ch.test/live.ts"
+            night_relay.start_offset = 0.0
+            night_relay.done = False
+            night_relay.real_subscribers = 1
+            night_relay.device_id = "web-1"
+            night_relay._device_subs = {"web-1": 1}
+            night_relay.lock = threading.Lock()
+            night_relay.set_meta = mock.MagicMock()
+            night_relay.force_stop = mock.MagicMock()
+            with stream_mod._relays_lock:
+                stream_mod._active_relays["http://ch.test/live.ts|night:1"] = night_relay
+
+            got = stream_mod._get_or_create_relay(
+                "http://ch.test/live.ts",
+                device_id="web-1",
+                night_mode=False,
+                preview=True,
+            )
+            self.assertIs(got, night_relay)
+            night_relay.force_stop.assert_not_called()
+        finally:
+            with stream_mod._relays_lock:
+                stream_mod._active_relays.clear()
+                stream_mod._active_relays.update(orig_relays)
+
 
 if __name__ == "__main__":
     unittest.main()

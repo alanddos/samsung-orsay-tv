@@ -668,6 +668,144 @@ def _extract_video_pid(pkt: bytes) -> Optional[int]:
     return None
 
 
+def _ts_diff_33bit(pts_a: int, pts_b: int) -> int:
+    """Signed 33-bit MPEG-TS timestamp difference (pts_a - pts_b) in 90kHz ticks."""
+    return ((pts_a - pts_b + (1 << 32)) % (1 << 33)) - (1 << 32)
+
+
+def _parse_pes_pts_dts(pkt: bytes) -> Optional[Tuple[int, int]]:
+    """Return (pts, dts) in 90kHz ticks from a 188-byte TS PUSI packet, or None."""
+    if len(pkt) < _TS_PACKET_SIZE or pkt[0] != 0x47 or not (pkt[1] & 0x40):
+        return None
+    off = _ts_payload_offset(pkt)
+    if off + 14 > _TS_PACKET_SIZE or pkt[off:off + 3] != b'\x00\x00\x01':
+        return None
+    flags2 = pkt[off + 7]
+    pts_dts_flag = (flags2 >> 6) & 0x3
+    if pts_dts_flag not in (2, 3):
+        return None
+    b = pkt[off + 9:off + 14]
+    pts = (((b[0] >> 1) & 0x07) << 30) | (b[1] << 22) | (((b[2] >> 1) & 0x7F) << 15) | (b[3] << 7) | ((b[4] >> 1) & 0x7F)
+    if pts_dts_flag == 3 and off + 19 <= _TS_PACKET_SIZE:
+        d = pkt[off + 14:off + 19]
+        dts = (((d[0] >> 1) & 0x07) << 30) | (d[1] << 22) | (((d[2] >> 1) & 0x7F) << 15) | (d[3] << 7) | ((d[4] >> 1) & 0x7F)
+    else:
+        dts = pts
+    return pts, dts
+
+
+class _LeadingAudioTsAligner:
+    """Drop leading audio TS packets earlier than the initial video frame before fMP4 muxing.
+
+    FFmpeg MPEG-TS interleaving frequently places audio PES packets 80-500ms ahead
+    of the first video keyframe at byte offset. With `-avoid_negative_ts make_zero`
+    in the fMP4 remuxer, that shifts frame 0 video duration out by 80-500ms and leaves
+    audio permanently ahead of video. After aligning the first audio PES packet per
+    audio PID to >= initial video TS - 10ms, becomes a zero-cost passthrough.
+    """
+
+    def __init__(self, max_probe_bytes: int = 262144) -> None:
+        self._finished = False
+        self._tail = bytearray()
+        self._pre_buf = bytearray()
+        self._max_probe_bytes = max_probe_bytes
+        self.pmt_pid: Optional[int] = None
+        self.video_pid: Optional[int] = None
+        self.v0_ts: Optional[int] = None
+        self._skip_pids: Set[int] = set()
+        self._kept_pids: Set[int] = set()
+
+    def _inspect_pkt(self, pkt: bytes) -> None:
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        pusi = bool(pkt[1] & 0x40)
+        afc = (pkt[3] >> 4) & 0x3
+        if pid == 0 and pusi and (afc & 1):
+            pmt = _extract_pmt_pid(pkt)
+            if pmt is not None:
+                self.pmt_pid = pmt
+        elif self.pmt_pid is not None and pid == self.pmt_pid and pusi and (afc & 1):
+            vpid = _extract_video_pid(pkt)
+            if vpid is not None:
+                self.video_pid = vpid
+        elif self.video_pid is not None and pid == self.video_pid and self.v0_ts is None:
+            ts = _parse_pes_pts_dts(pkt)
+            if ts is not None:
+                pts, dts = ts
+                self.v0_ts = dts if _ts_diff_33bit(dts, pts) < 0 else pts
+
+    def _filter_aligned(self, raw: bytes) -> bytes:
+        out = bytearray()
+        for pos in range(0, len(raw), _TS_PACKET_SIZE):
+            pkt = raw[pos:pos + _TS_PACKET_SIZE]
+            if pkt[0] != 0x47:
+                continue
+            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+            if pid in (0, self.pmt_pid, self.video_pid, 0x1FFF):
+                out.extend(pkt)
+                continue
+            if pid in self._kept_pids:
+                out.extend(pkt)
+                continue
+            pusi = bool(pkt[1] & 0x40)
+            if pusi:
+                ts = _parse_pes_pts_dts(pkt)
+                if ts is not None:
+                    pts, _dts = ts
+                    # Allow up to 10ms (900 ticks @ 90kHz) pre-roll; discard earlier audio PES.
+                    if _ts_diff_33bit(pts, self.v0_ts) < -900:  # type: ignore[arg-type]
+                        self._skip_pids.add(pid)
+                        continue
+                    self._skip_pids.discard(pid)
+                    self._kept_pids.add(pid)
+                    out.extend(pkt)
+                    continue
+            if pid in self._skip_pids or pid not in self._kept_pids:
+                continue
+            out.extend(pkt)
+        return bytes(out)
+
+    def feed(self, data: bytes) -> bytes:
+        if not data or self._finished:
+            return data
+        self._tail.extend(data)
+        sync = _sync_ts_offset(self._tail)
+        if sync > 0:
+            del self._tail[:sync]
+        avail = (len(self._tail) // _TS_PACKET_SIZE) * _TS_PACKET_SIZE
+        if avail <= 0:
+            return b''
+        raw = bytes(self._tail[:avail])
+        del self._tail[:avail]
+
+        if self.v0_ts is None:
+            for pos in range(0, len(raw), _TS_PACKET_SIZE):
+                pkt = raw[pos:pos + _TS_PACKET_SIZE]
+                self._inspect_pkt(pkt)
+                if self.v0_ts is not None:
+                    break
+            if self.v0_ts is None:
+                self._pre_buf.extend(raw)
+                if len(self._pre_buf) >= self._max_probe_bytes:
+                    # Audio-only / no-video fallback: flush intact.
+                    flushed = bytes(self._pre_buf) + bytes(self._tail)
+                    self._pre_buf.clear()
+                    self._tail.clear()
+                    self._finished = True
+                    return flushed
+                return b''
+            raw = bytes(self._pre_buf) + raw
+            self._pre_buf.clear()
+
+        filtered = self._filter_aligned(raw)
+        if self._kept_pids:
+            # Audio stream reached >= initial video PTS; switch to zero-overhead passthrough.
+            tail_rest = bytes(self._tail)
+            self._tail.clear()
+            self._finished = True
+            return filtered + tail_rest
+        return filtered
+
+
 class _TsKeyframeChunker:
     """Align MPEG-TS output to 188-byte boundaries and split cleanly at video keyframes."""
 
@@ -804,6 +942,7 @@ class StreamRelay:
             get_ffmpeg_binary(),
             '-hide_banner',
             '-loglevel', 'warning',
+            '-dts_delta_threshold', '3600',
         ]
         if self.start_offset > 0:
             ffmpeg_cmd.extend(['-noaccurate_seek', '-ss', str(int(self.start_offset))])
@@ -866,8 +1005,9 @@ class StreamRelay:
             '-avoid_negative_ts', 'make_zero',
             '-max_muxing_queue_size', '1024',
             '-f', 'mpegts',
+            '-pes_payload_size', '0',
             '-flush_packets', '1',
-            '-max_delay', '500000',
+            '-max_delay', '100000',
             '-mpegts_flags', '+resend_headers+initial_discontinuity',
             'pipe:1'
         ])
@@ -1409,18 +1549,45 @@ class StreamRelay:
             unregister_stream(proc)
             kill_process(proc)
 
-    def iter_chunks(self, start_seq: int, on_close=None, preview: bool = False, device_id: str = DEFAULT_DEVICE_ID):
+    def iter_chunks(
+        self,
+        start_seq: int,
+        on_close=None,
+        preview: bool = False,
+        device_id: str = DEFAULT_DEVICE_ID,
+        stop_on_wrap: bool = False,
+    ):
         next_seq = start_seq
         sent_gop_hdr = False
+        sent_any = False
         try:
             while True:
                 batch = []
                 init_hdr = None
+                should_stop = False
                 with self.cond:
                     while True:
+                        if not sent_any and next_seq == 0 and not getattr(self, "_gop_points", None):
+                            # Avoid emitting pre-keyframe audio-only startup chunks before the
+                            # first H.264 IDR keyframe arrives (keeps audio from leading video).
+                            if self.seq < 16 and not self.done:
+                                self.cond.wait(timeout=0.5)
+                                continue
+                        if not sent_any and next_seq == 0:
+                            gops0 = getattr(self, "_gop_points", None)
+                            if gops0:
+                                oldest0 = self.chunks[0][0] if self.chunks else 0
+                                valid0 = [gseq for gseq, _ in gops0 if gseq >= oldest0]
+                                if valid0:
+                                    next_seq = valid0[0]
                         if self.chunks:
                             oldest_seq = self.chunks[0][0]
+                            jumped = False
                             if next_seq < oldest_seq:
+                                if stop_on_wrap and sent_any:
+                                    should_stop = True
+                                    break
+                                jumped = True
                                 next_seq = oldest_seq
                                 gops = getattr(self, "_gop_points", None)
                                 if gops:
@@ -1428,7 +1595,7 @@ class StreamRelay:
                                         if gseq >= oldest_seq:
                                             next_seq = gseq
                                             break
-                            if not sent_gop_hdr:
+                            if not sent_gop_hdr or jumped:
                                 sent_gop_hdr = True
                                 hdrs = getattr(self, "_gop_headers", None)
                                 if hdrs:
@@ -1436,15 +1603,17 @@ class StreamRelay:
                             for cseq, cdata in self.chunks:
                                 if cseq >= next_seq:
                                     batch.append((cseq, cdata))
-                        if batch or self.done:
+                        if batch or self.done or should_stop:
                             break
                         self.cond.wait(timeout=1.0)
-                    if not batch and self.done:
+                    if should_stop or (not batch and self.done):
                         break
                 if init_hdr:
+                    sent_any = True
                     yield init_hdr
                 for cseq, cdata in batch:
                     next_seq = cseq + 1
+                    sent_any = True
                     yield cdata
         except GeneratorExit:
             pass
@@ -1497,6 +1666,7 @@ def _get_or_create_relay(
     start_offset: float = 0.0,
     device_id: str = DEFAULT_DEVICE_ID,
     night_mode: bool = False,
+    preview: bool = False,
 ) -> StreamRelay:
     norm_dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
     stale_relays: List[StreamRelay] = []
@@ -1508,10 +1678,15 @@ def _get_or_create_relay(
         if relay is not None and not relay.done:
             relay.set_meta(name, group, logo)
             return relay
-        # When the same device jumps to a new seek offset on the same VOD URL,
-        # retire any previous seek relays for that URL that no other device uses
-        # so rapid scrubbing does not exhaust the IPTV provider's connection limit.
-        if start_offset > 0:
+        if preview and start_offset <= 0:
+            for r_obj in _active_relays.values():
+                if getattr(r_obj, "url", None) == url and not r_obj.done and getattr(r_obj, "start_offset", 0.0) <= 0:
+                    r_obj.set_meta(name, group, logo)
+                    return r_obj
+        # Retire stale relays for the same URL owned exclusively by this device
+        # when seeking VOD or switching night_mode (e.g., preview -> night playback)
+        # so we do not open duplicate upstream provider connections.
+        if not preview:
             for r_key, r_obj in list(_active_relays.items()):
                 if r_key == key or getattr(r_obj, "url", None) != url:
                     continue
@@ -1519,7 +1694,12 @@ def _get_or_create_relay(
                     dev_subs = getattr(r_obj, "_device_subs", {}) or {}
                     other_active = any(c > 0 and d != norm_dev for d, c in dev_subs.items())
                     only_this_dev = (getattr(r_obj, "device_id", norm_dev) == norm_dev) or not dev_subs
-                if not other_active and (only_this_dev or int(dev_subs.get(norm_dev, 0)) > 0):
+                    preview_only = int(getattr(r_obj, "real_subscribers", 0) or 0) == 0
+                if not other_active and (
+                    (start_offset > 0 and (only_this_dev or int(dev_subs.get(norm_dev, 0)) > 0))
+                    or preview_only
+                    or only_this_dev
+                ):
                     _active_relays.pop(r_key, None)
                     stale_relays.append(r_obj)
         print(f"Splicing and proxying (shared relay): {url} seek={int(start_offset)}")
@@ -2593,6 +2773,7 @@ def stream():
         start_offset=start_sec,
         device_id=device_id,
         night_mode=night,
+        preview=preview,
     )
     start_seq = relay.subscribe(preview, device_id=device_id, viewer_meta=viewer_meta)
     unsub_done = [False]
@@ -2611,6 +2792,7 @@ def stream():
             get_ffmpeg_binary(),
             '-hide_banner',
             '-loglevel', 'error',
+            '-dts_delta_threshold', '3600',
             '-fflags', '+discardcorrupt',
             '-f', 'mpegts',
             '-i', 'pipe:0',
@@ -2627,6 +2809,7 @@ def stream():
         mp4_proc = subprocess.Popen(cmd, **popen_kwargs)
         register_stream(mp4_proc)
         stop_feed = [False]
+        av_aligner = _LeadingAudioTsAligner()
 
         def cleanup_mp4():
             stop_feed[0] = True
@@ -2636,11 +2819,19 @@ def stream():
 
         def feed_ts():
             try:
-                for chunk in relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview, device_id=device_id):
+                for chunk in relay.iter_chunks(
+                    start_seq,
+                    on_close=unsub_once,
+                    preview=preview,
+                    device_id=device_id,
+                    stop_on_wrap=True,
+                ):
                     if stop_feed[0] or not mp4_proc.stdin:
                         break
-                    mp4_proc.stdin.write(chunk)
-                    mp4_proc.stdin.flush()
+                    aligned = av_aligner.feed(chunk)
+                    if aligned:
+                        mp4_proc.stdin.write(aligned)
+                        mp4_proc.stdin.flush()
             except Exception:
                 pass
             finally:

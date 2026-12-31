@@ -5820,6 +5820,25 @@ var Main = {
         return true;
     },
 
+    _maybeReconnectAfterLongLivePause: function() {
+        if (!this.isLiveChannel() || !this._liveResumedLongPauseTs) return false;
+        if (((new Date()).getTime() - this._liveResumedLongPauseTs) >= 600000) {
+            this._liveResumedLongPauseTs = 0;
+            return false;
+        }
+        this._liveResumedLongPauseTs = 0;
+        var st = document.getElementById("osdState");
+        if (st) st.innerHTML = "VOLTANDO AO VIVO...";
+        this.showLoadingPanel(
+            this.currentStreamBadge,
+            this.currentStreamTitle,
+            (this.currentChannelMeta && this.currentChannelMeta.quality) ? this.currentChannelMeta.quality : "AUTO",
+            "PAUSA CONCLUIDA - SINCRONIZANDO AO VIVO..."
+        );
+        this.reconnectLiveStream(true);
+        return true;
+    },
+
     reconnectLiveStream: function(fromUser) {
         if (!this.currentStreamUrl || this.view !== "player") return;
         if (this.liveRetryTimer) {
@@ -5907,6 +5926,8 @@ var Main = {
         this.streamEnded = false;
         this._vodNaturallyEnded = false;
         this._liveSessionStarted = false;
+        this._livePauseStartedAt = 0;
+        this._liveResumedLongPauseTs = 0;
         this.serverReconnecting = false;
         this.lastPlaybackTime = -1;
         this.lastPlaybackProgressTs = 0;
@@ -6280,6 +6301,13 @@ var Main = {
         }
         if (this.isPaused) {
             this.isPaused = false;
+            var livePauseDur = (this.isLiveChannel() && !this.castMode && this._livePauseStartedAt)
+                ? ((new Date()).getTime() - this._livePauseStartedAt)
+                : 0;
+            this._livePauseStartedAt = 0;
+            if (livePauseDur >= 20000) {
+                this._liveResumedLongPauseTs = (new Date()).getTime();
+            }
             this.setOsdPlayState(false);
             var self = this;
             this.stopPausedBufferFill(true, function() {
@@ -6290,6 +6318,10 @@ var Main = {
         } else {
             try { this.videoEl.pause(); } catch (e2) {}
             this.isPaused = true;
+            if (this.isLiveChannel() && !this.castMode) {
+                this._livePauseStartedAt = (new Date()).getTime();
+                this._liveResumedLongPauseTs = 0;
+            }
             this.setOsdPlayState(true);
             this.startPausedBufferFill();
         }
@@ -7730,6 +7762,7 @@ var Main = {
                 return;
             }
             if (!self.castMode && self.isPlaying && self.currentStreamUrl && (self.hasStartedPlaying || self.liveRetryCount > 0)) {
+                if (self._maybeReconnectAfterLongLivePause()) return;
                 if (!self.proxyOnline || self.pollFailCount >= 2) {
                     self.enterServerReconnect();
                     return;
@@ -7921,6 +7954,7 @@ var Main = {
                     }
                     return;
                 }
+                if (self._maybeReconnectAfterLongLivePause()) return;
                 if (!self.proxyOnline || self.pollFailCount >= 2) {
                     self.enterServerReconnect();
                     return;
