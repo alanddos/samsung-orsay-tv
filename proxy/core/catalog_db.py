@@ -416,6 +416,21 @@ def catalog_ready(path: Optional[Path] = None) -> bool:
         return False
 
 
+def source_has_active_channels(source_key: str, path: Optional[Path] = None) -> bool:
+    """True when a given source_key already owns at least one active channel in catalog.db."""
+    if not source_key or not db_exists(path):
+        return False
+    try:
+        with _connect(path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM channels WHERE source_key=? AND active=1 LIMIT 1",
+                (source_key,),
+            ).fetchone()
+            return row is not None
+    except sqlite3.Error:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Parsing / import
 # ---------------------------------------------------------------------------

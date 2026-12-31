@@ -956,6 +956,139 @@ class XtreamSeriesTests(unittest.TestCase):
         r3 = catalog_db.list_channels(query="dunfeon", limit=20, path=fuzzy_db)
         self.assertEqual([c["name"] for c in r3["channels"]], ["Dungeon Meshi S01E01"])
 
+    def test_fresh_install_creates_catalog_from_zero_via_playlist_and_sync(self):
+        from flask import Flask
+        from routes import iptv as iptv_route
+        from core import playlist_sync
+
+        fresh_root = Path(self._tmp.name) / "fresh_zenfone"
+        playlists_dir = fresh_root / "playlists"
+        cache_dir = fresh_root / "cache"
+        fresh_db = cache_dir / "catalog.db"
+        playlists_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        # Fresh environment has NO catalog.db at all yet!
+        self.assertFalse(fresh_db.exists())
+
+        m3u_srv1 = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- DanDaDan S01E02 - Isso é um Alien',
+            "http://alpha.vod.test/series/u/p/2.mp4",
+        ])
+        m3u_srv2 = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="SÉRIES | CRUNCHYROLL",DanDaDan S01E02',
+            "http://beta.vod.test/series/u/p/200.mp4",
+        ])
+
+        app = Flask(__name__)
+        app.register_blueprint(iptv_route.iptv_bp, url_prefix="/api/iptv")
+
+        orig_pdir = iptv_route.PLAYLISTS_DIR
+        orig_cdir = iptv_route.CACHE_DIR
+        orig_sfile = iptv_route.SOURCES_FILE
+        try:
+            iptv_route.PLAYLISTS_DIR = playlists_dir
+            iptv_route.CACHE_DIR = playlists_dir / "_cache"
+            iptv_route.SOURCES_FILE = playlists_dir / "sources.json"
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CATALOG_DB": str(fresh_db),
+                    "CACHE_DIR": str(cache_dir),
+                    "PLAYLISTS_DIR": str(playlists_dir),
+                    "IPTV_CATALOG_DB": "1",
+                    "DISABLE_BG_TASKS": "1",
+                },
+            ):
+                # 1) Adding first remote M3U when catalog.db doesn't exist yet MUST create catalog.db!
+                def _fake_import_url(url, *args, **kwargs):
+                    txt = m3u_srv1 if "srv1" in url else m3u_srv2
+                    return catalog_db.import_text(
+                        txt,
+                        label="Test",
+                        source_key=catalog_db.source_key_for_url(url),
+                        source_url=url,
+                        path=fresh_db,
+                    )
+
+                with mock.patch.object(catalog_db, "import_url", side_effect=_fake_import_url):
+                    with app.test_client() as client:
+                        res1 = client.post(
+                            "/api/iptv/playlist",
+                            json={"name": "Lista 1", "url": "http://list1.example.com/srv1.m3u"},
+                            base_url="http://192.168.100.73:7833",
+                        ).get_json()
+                        self.assertTrue(res1["ok"])
+                        self.assertEqual(res1["channels_found"], 1)
+                        self.assertTrue(catalog_db.catalog_ready(fresh_db))
+
+                        # 2) Syncing GitHub list into an empty/second source also streams into catalog.db from zero!
+                        (cache_dir / "playlist_sync.json").write_text(
+                            json.dumps({"iptv_org_enabled": False, "auto_sync_enabled": False, "entries": {}}),
+                            encoding="utf-8",
+                        )
+                        iptv_route.SOURCES_FILE.write_text(
+                            json.dumps([{"name": "GH", "url": "https://raw.githubusercontent.com/u/r/main/srv2.m3u"}]),
+                            encoding="utf-8",
+                        )
+                        sync_calls = []
+
+                        def _sync_import(url, *a, **kw):
+                            sync_calls.append(url)
+                            return catalog_db.import_text(
+                                m3u_srv2,
+                                label="GH",
+                                source_key=catalog_db.source_key_for_url(url),
+                                source_url=url,
+                                path=fresh_db,
+                            )
+
+                        orig_cache_cfg = playlist_sync.CACHE_DIR
+                        playlist_sync.CACHE_DIR = cache_dir
+                        try:
+                            with mock.patch.object(catalog_db, "import_url", side_effect=_sync_import), \
+                                 mock.patch.object(playlist_sync, "_fetch_latest_commit", return_value=("ok", {"sha": "abc123", "date": "", "message": ""}, "etag1")), \
+                                 mock.patch.object(playlist_sync, "_fetch_raw_etag", return_value="retag1"):
+                                st1 = playlist_sync.sync_playlists_now(force_download=False)
+                                self.assertEqual(len(sync_calls), 1)
+                                self.assertFalse(any(e["last_status"] == "error" for e in st1["entries"]))
+
+                            # Subsequent 304 unchanged sync MUST NOT re-download just because _cache/*.m3u is absent!
+                            sync_calls.clear()
+                            with mock.patch.object(catalog_db, "import_url", side_effect=_sync_import), \
+                                 mock.patch.object(playlist_sync, "_fetch_latest_commit", return_value=("unchanged", None, "etag1")):
+                                playlist_sync.sync_playlists_now(force_download=False)
+                                self.assertEqual(sync_calls, [])
+                        finally:
+                            playlist_sync.CACHE_DIR = orig_cache_cfg
+
+                        # 3) _bootstrap_catalog_if_empty also seeds local .m3u files from scratch!
+                        local_db = fresh_root / "boot" / "catalog.db"
+                        boot_pdir = fresh_root / "boot_playlists"
+                        boot_pdir.mkdir(parents=True, exist_ok=True)
+                        (boot_pdir / "br_gratis.m3u").write_text(m3u_srv1, encoding="utf-8")
+                        iptv_route.PLAYLISTS_DIR = boot_pdir
+                        iptv_route.SOURCES_FILE = boot_pdir / "sources.json"
+                        with mock.patch.dict(os.environ, {"CATALOG_DB": str(local_db), "DISABLE_BG_TASKS": "1"}):
+                            with mock.patch.object(iptv_route, "start_sync_background") as mock_sync_bg:
+                                iptv_route._bootstrap_catalog_if_empty()
+                                self.assertTrue(catalog_db.catalog_ready(local_db))
+                                mock_sync_bg.assert_not_called()
+
+                        # 4) Mirrors work across both newly added lists!
+                        rm = client.get(
+                            "/api/iptv/mirrors?title=-%20DanDaDan%20S01E02%20-%20Isso%20%C3%A9%20um%20Alien&kind=vod",
+                            base_url="http://192.168.100.73:7833",
+                        ).get_json()
+                        self.assertEqual([m["provider"] for m in rm["mirrors"]], ["alpha", "beta"])
+        finally:
+            iptv_route.PLAYLISTS_DIR = orig_pdir
+            iptv_route.CACHE_DIR = orig_cdir
+            iptv_route.SOURCES_FILE = orig_sfile
+
 
 if __name__ == "__main__":
     unittest.main()

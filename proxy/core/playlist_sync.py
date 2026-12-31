@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 
 from core.channel_health import health_registry
-from core.config import CACHE_DIR
+from core.config import CACHE_DIR, background_disabled
 from core import catalog_db
 
 SYNC_INTERVAL_SEC = 2 * 3600  # 2 hours
@@ -353,12 +353,23 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
             tpath: Path = tgt["target_path"]
             file_missing = (not tpath.is_file()) or tpath.stat().st_size < 30
 
+            catalog_mode = os.environ.get("IPTV_CATALOG_DB", "1") != "0"
+            in_catalog = False
+            if catalog_mode:
+                for cand_u in (tgt.get("download_url") or "", tgt["raw_url"]):
+                    if cand_u and catalog_db.source_has_active_channels(
+                        catalog_db.source_key_for_url(cand_u)
+                    ):
+                        in_catalog = True
+                        break
+            source_missing = (not in_catalog) if catalog_mode else file_missing
+
             c_status, commit_meta, new_etag = _fetch_latest_commit(
                 tgt["owner"],
                 tgt["repo"],
                 tgt["path"],
                 tgt["branch"],
-                prev_etag="" if (force_download or file_missing) else prev_etag,
+                prev_etag="" if (force_download or source_missing) else prev_etag,
             )
 
             entry = {
@@ -380,7 +391,7 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
                 "last_error": "",
             }
 
-            need_download = file_missing or force_download
+            need_download = source_missing or force_download
             if c_status == "ok" and commit_meta:
                 new_sha = commit_meta["sha"]
                 entry["sha"] = new_sha
@@ -388,18 +399,17 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
                 entry["commit_msg"] = commit_meta["message"]
                 if new_sha and new_sha != prev_sha:
                     need_download = True
-            elif c_status == "unchanged" and not file_missing and not force_download:
+            elif c_status == "unchanged" and not source_missing and not force_download:
                 need_download = False
             elif c_status == "rate_limited":
                 # Fallback cleanly to raw.githubusercontent.com ETag check
                 need_download = True
-            elif c_status == "error" and file_missing:
+            elif c_status == "error" and source_missing:
                 need_download = True
 
             if need_download:
                 dl_primary = tgt.get("download_url") or tgt["raw_url"]
-                dl_force = bool(force_download or file_missing or (c_status == "ok" and entry["sha"] != prev_sha))
-                catalog_mode = catalog_db.catalog_ready()
+                dl_force = bool(force_download or source_missing or (c_status == "ok" and entry["sha"] != prev_sha))
                 if catalog_mode:
                     # Full lists are streamed straight into SQLite; nothing is
                     # trimmed to an arbitrary 6.000-channel cap anymore.
@@ -496,6 +506,20 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
         if updated_labels:
             summary = "Atualizado via GitHub: " + ", ".join(updated_labels)
             health_registry.bump_iptv_version(summary)
+            if os.environ.get("IPTV_CATALOG_DB", "1") != "0" and not background_disabled():
+                def _post_sync_warm() -> None:
+                    try:
+                        catalog_db.facets()
+                        catalog_db.stats()
+                        hres = catalog_db.probe_all_hosts()
+                        if int(hres.get("hosts_bad") or 0) > 0:
+                            health_registry.bump_iptv_version(
+                                f"Servidores verificados ({hres.get('hosts_bad', 0)} offline ocultados)"
+                            )
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_post_sync_warm, daemon=True, name="PlaylistSync-Probe").start()
         elif error_count:
             summary = f"Verificado ({unchanged_count} em dia, {error_count} erro(s))"
         else:

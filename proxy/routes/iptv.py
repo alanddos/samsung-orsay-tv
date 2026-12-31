@@ -369,6 +369,11 @@ def _catalog_enabled() -> bool:
         return False
 
 
+def _catalog_write_enabled() -> bool:
+    """True whenever SQLite catalog writes are allowed (even before first import)."""
+    return os.environ.get("IPTV_CATALOG_DB", "1") != "0"
+
+
 def _attach_epg_fields(ch: Dict[str, Any]) -> None:
     if "nowProgram" in ch:
         return
@@ -1253,7 +1258,7 @@ def add_playlist():
         dest = PLAYLISTS_DIR / f"{safe_name}.m3u"
         PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
         dest.write_text(raw_text, encoding="utf-8")
-        if _catalog_enabled():
+        if _catalog_write_enabled():
             try:
                 result = catalog_db.import_text(
                     raw_text,
@@ -1272,6 +1277,8 @@ def add_playlist():
         if not channels_found:
             return jsonify({"error": "Nenhum canal valido encontrado no conteudo M3U."}), 400
         ver = health_registry.bump_iptv_version(f"Lista {name} adicionada (+{channels_found} canais)")
+        if _catalog_write_enabled():
+            _schedule_post_import_warmup(probe_hosts=True)
         return jsonify({"ok": True, "saved_file": f"{safe_name}.m3u", "channels_found": channels_found, "iptv_version": ver}), 200
 
     if not url or not (url.startswith("http://") or url.startswith("https://")):
@@ -1279,7 +1286,7 @@ def add_playlist():
 
     norm_url = _normalize_playlist_url(url)
     priority = 2 if _is_vod_source(name, norm_url) else 0
-    if _catalog_enabled():
+    if _catalog_write_enabled():
         try:
             result = catalog_db.import_url(
                 norm_url,
@@ -1311,7 +1318,9 @@ def add_playlist():
     ver = health_registry.bump_iptv_version(f"Lista {name} atualizada (+{channels_found} canais)")
     # The catalog scheduler verifies new channels incrementally; a full-list
     # blocking cleanup here would freeze imports of 300k-entry lists.
-    if not _catalog_enabled():
+    if _catalog_write_enabled():
+        _schedule_post_import_warmup(probe_hosts=True)
+    elif not _catalog_enabled():
         health_registry.start_background_cleanup(parsed, probe_resolution=False, queue_if_busy=True)
     return jsonify({
         "ok": True,
@@ -1779,15 +1788,21 @@ def iptv_mirrors():
         )
     else:
         channels, _ = _collect_all_channels()
-        norm_target = re.sub(r"[^a-z0-9]+", " ", catalog_db.norm_text(title or "")).strip()
+        req_live = kind == "live"
+        ep_t = (9999, 9999) if req_live else catalog_db._episode_sort_tuple(title or "")
+        is_ep = ep_t != (9999, 9999)
+        target_key = catalog_db._mirror_core_key(title or "", is_episode=is_ep, is_live=req_live)
         seen = set()
         for ch in channels:
             cname = str(ch.get("name") or "")
             if not cname:
                 continue
-            cnorm = re.sub(r"[^a-z0-9]+", " ", catalog_db.norm_text(cname)).strip()
-            if norm_target and cnorm != norm_target:
-                continue
+            if target_key:
+                ckind = str(ch.get("kind") or "live").lower()
+                if is_ep and (ckind != "vod" or catalog_db._episode_sort_tuple(cname) != ep_t):
+                    continue
+                if catalog_db._mirror_core_key(cname, is_episode=is_ep, is_live=req_live) != target_key:
+                    continue
             cu = str(ch.get("url") or "").strip()
             if not cu or cu in seen:
                 continue
@@ -2032,8 +2047,112 @@ def iptv_git_sync():
     return jsonify({"ok": True, **st}), 200
 
 
+_post_import_lock = threading.Lock()
+_post_import_running = False
+_post_import_pending_probe = False
+
+
+def _schedule_post_import_warmup(probe_hosts: bool = True) -> None:
+    """Coalesce background facets warmup and host probing after catalog imports."""
+    if background_disabled() or not _catalog_write_enabled():
+        return
+    global _post_import_running, _post_import_pending_probe
+    with _post_import_lock:
+        if probe_hosts:
+            _post_import_pending_probe = True
+        if _post_import_running:
+            return
+        _post_import_running = True
+
+    def _run() -> None:
+        global _post_import_running, _post_import_pending_probe
+        try:
+            while True:
+                with _post_import_lock:
+                    do_probe = _post_import_pending_probe
+                    _post_import_pending_probe = False
+                if catalog_db.catalog_ready():
+                    try:
+                        catalog_db.facets()
+                        catalog_db.stats()
+                    except Exception:
+                        pass
+                    if do_probe:
+                        try:
+                            hres = catalog_db.probe_all_hosts()
+                            if int(hres.get("hosts_bad") or 0) > 0:
+                                health_registry.bump_iptv_version(
+                                    f"Servidores testados: {hres.get('hosts_ok', 0)} online, {hres.get('hosts_bad', 0)} offline"
+                                )
+                        except Exception:
+                            pass
+                with _post_import_lock:
+                    if not _post_import_pending_probe:
+                        _post_import_running = False
+                        return
+        except Exception:
+            with _post_import_lock:
+                _post_import_running = False
+
+    threading.Thread(target=_run, daemon=True, name="Catalog-PostImport").start()
+
+
+def _bootstrap_catalog_if_empty() -> None:
+    """On a fresh install (no catalog.db yet), seed SQLite from local playlists/sources."""
+    if not _catalog_write_enabled() or catalog_db.catalog_ready():
+        return
+    imported_any = False
+    if PLAYLISTS_DIR.is_dir():
+        local_files = sorted(
+            [p for p in PLAYLISTS_DIR.iterdir() if p.is_file() and p.suffix.lower() in (".m3u", ".m3u8")]
+        )
+        for fp in local_files:
+            try:
+                res = catalog_db.import_file(
+                    str(fp),
+                    fp.stem,
+                    source_key=f"file:{fp.name}",
+                    priority=0,
+                    kind_hint="vod" if _is_vod_source(fp.stem, fp.name) else "mixed",
+                )
+                if int(res.get("raw_count") or 0) > 0:
+                    imported_any = True
+            except Exception:
+                pass
+
+    has_github = False
+    for src in _load_sources():
+        s_url = _normalize_playlist_url(src.get("url") or "")
+        s_name = (src.get("name") or "IPTV").strip()
+        if not s_url:
+            continue
+        if parse_github_repo_info(s_url):
+            has_github = True
+            continue
+        try:
+            prio = 2 if _is_vod_source(s_name, s_url) else 0
+            res = catalog_db.import_url(
+                s_url,
+                s_name,
+                priority=prio,
+                kind_hint="vod" if prio == 2 else "mixed",
+                timeout=120.0,
+            )
+            if int(res.get("raw_count") or 0) > 0:
+                imported_any = True
+        except Exception:
+            pass
+
+    if imported_any:
+        health_registry.bump_iptv_version("Catalogo inicializado")
+        _schedule_post_import_warmup(probe_hosts=True)
+    if has_github or not catalog_db.catalog_ready():
+        start_sync_background(force_download=False)
+
+
 def _warm_catalog_cache() -> None:
-    """Precompute category facets so the TV's first request is not slow."""
+    """Seed catalog if empty on fresh boot, then precompute category facets."""
+    _bootstrap_catalog_if_empty()
     for _ in range(24):
         if _catalog_enabled():
             try:
