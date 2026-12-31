@@ -1093,6 +1093,7 @@ MOBILE_REMOTE_HTML = r"""<!DOCTYPE html>
       <div class="svc-row"><span>Proxy MeuTV (:7833)</span><span id="svcProxy" class="mono-badge">ATIVO</span></div>
       <div class="svc-row"><span>Servidores IPTV</span><span id="svcHosts" class="mono-badge">--</span></div>
       <div class="svc-row"><span>Slow Reviewer</span><span id="svcRev" class="mono-badge muted">--</span></div>
+      <div class="svc-row"><span>Versão Git</span><span id="svcGit" class="mono-badge muted">--</span></div>
     </section>
 
     <section style="display:flex;flex-direction:column;gap:8px;">
@@ -1103,6 +1104,10 @@ MOBILE_REMOTE_HTML = r"""<!DOCTYPE html>
       <div class="btn-2col">
         <button type="button" class="btn-card" onclick="mobServerSync()">Sincronizar Listas</button>
         <button type="button" class="btn-card" onclick="sendCmd('reload')">Recarregar App TV</button>
+      </div>
+      <div id="mobGitRow" class="btn-2col" style="display:none;">
+        <button id="mobGitUpdBtn" type="button" class="btn-card" onclick="mobGitUpdate()">Atualizar Servidor</button>
+        <button id="mobGitRbBtn" type="button" class="btn-card" style="display:none;color:#fca5a5;" onclick="mobGitRollback()">Voltar Versão</button>
       </div>
     </section>
 
@@ -1730,7 +1735,19 @@ function loadServerPane() {
     document.getElementById('srvEnv').textContent = (s.env_mode || '--').toUpperCase();
     var mem = s.memory || {};
     document.getElementById('srvRam').textContent = mem.used_mb ? (mem.used_mb + ' MB') : '--';
-    document.getElementById('srvUp').textContent = fmtClock(s.uptime_sec || 0);
+    document.getElementById('srvUp').textContent = fmtClock(s.uptime_s || s.uptime_sec || 0);
+    var g = s.git || {};
+    var caps = s.capabilities || {};
+    var upd = s.update_state || {};
+    var gEl = document.getElementById('svcGit');
+    if (gEl) gEl.textContent = g.available ? ((g.branch || 'main') + ' @ ' + (g.commit || '?')) : 'Docker';
+    var gRow = document.getElementById('mobGitRow');
+    if (gRow) gRow.style.display = caps.can_git ? 'grid' : 'none';
+    var rbB = document.getElementById('mobGitRbBtn');
+    if (rbB) {
+      rbB.style.display = caps.can_rollback ? 'block' : 'none';
+      if (upd.prev_short) rbB.textContent = 'Voltar ' + upd.prev_short;
+    }
   }).catch(function(){});
   fetch('/api/iptv/cleanup').then(function(r){ return r.json(); }).then(function(c){
     var hh = (c && c.host_health) || {};
@@ -1761,6 +1778,31 @@ function mobServerSync() {
   fetch('/api/iptv/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' })
     .then(function(){ toast('Sincronização de listas iniciada!'); setTimeout(loadServerPane, 2000); })
     .catch(function(){ toast('Erro ao sincronizar'); });
+}
+function mobGitUpdate() {
+  var btn = document.getElementById('mobGitUpdBtn');
+  if (btn) btn.disabled = true;
+  toast('Baixando atualização e validando...');
+  fetch('/api/system/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'git_update_restart'}) })
+    .then(function(r){ return r.json().then(function(d){ return {ok: r.ok, d: d}; }); })
+    .then(function(res){
+      if (btn) btn.disabled = false;
+      var d = res.d || {};
+      if (!res.ok || d.ok === false) { toast(d.error || 'Falha na atualização'); return; }
+      toast(d.restarting ? 'Atualizado! Reiniciando proxy...' : (d.up_to_date ? 'Já atualizado!' : 'Atualizado (reinicie o container)!'));
+      setTimeout(loadServerPane, d.restarting ? 3000 : 800);
+    }).catch(function(){ if (btn) btn.disabled = false; toast('Erro ao atualizar'); });
+}
+function mobGitRollback() {
+  if (!confirm('Reverter para a versão anterior e reiniciar?')) return;
+  fetch('/api/system/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'git_rollback'}) })
+    .then(function(r){ return r.json().then(function(d){ return {ok: r.ok, d: d}; }); })
+    .then(function(res){
+      var d = res.d || {};
+      if (!res.ok || d.ok === false) { toast(d.error || 'Falha no rollback'); return; }
+      toast('Rollback concluído!' + (d.restarting ? ' Reiniciando...' : ''));
+      setTimeout(loadServerPane, d.restarting ? 3000 : 800);
+    }).catch(function(){ toast('Erro no rollback'); });
 }
 
 refreshRemoteState();

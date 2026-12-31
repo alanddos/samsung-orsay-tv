@@ -281,10 +281,12 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <div>
         <button class="sec" id="btnGitCheck" onclick="sysAction('git_check')">Verificar Atualizações</button>
         <button id="btnGitUpdate" onclick="sysAction('git_update_restart')">Atualizar (Git) &amp; Reiniciar Proxy</button>
+        <button class="red" id="btnGitRollback" style="display:none;" onclick="confirmRollback()">Voltar Versão Anterior</button>
         <button class="sec" id="btnRestartProxy" onclick="sysAction('restart_proxy')">Reiniciar Proxy</button>
         <button class="green" id="btnReviewerToggle" onclick="toggleReviewer()">Ligar Slow Reviewer</button>
         <button class="sec" id="btnStartSsh" onclick="sysAction('start_ssh')">Garantir SSH (8022)</button>
       </div>
+      <div id="sysRollbackBanner" class="meta" style="display:none;margin-top:8px;padding:8px 10px;border-radius:8px;background:#451a03;border:1px solid #d97706;color:#fde68a;"></div>
       <div id="sysActionMsg" class="meta" style="margin-top:6px;"></div>
       <pre id="sysActionOut" class="term-out" style="display:none;"></pre>
     </div>
@@ -1183,12 +1185,24 @@ function refreshSystem() {
     }
 
     var git = d.git || {};
+    var upd = d.update_state || {};
     if (git.available) {
-      document.getElementById('sysGit').textContent = (git.branch || 'main') + ' @ ' + (git.commit || '?') + ' (' + (git.date || '') + ')';
+      var gitTxt = (git.branch || 'main') + ' @ ' + (git.commit || '?') + ' (' + (git.date || '') + ')';
+      if (upd.can_rollback && upd.prev_short) gitTxt += '  |  Rollback pronto: ' + upd.prev_short;
+      document.getElementById('sysGit').textContent = gitTxt;
       document.getElementById('sysGitSubject').textContent = git.subject || '';
     } else {
       document.getElementById('sysGit').textContent = 'Docker / Sem .git';
       document.getElementById('sysGitSubject').textContent = 'Atualize via docker compose / git no host';
+    }
+    var rbBanner = document.getElementById('sysRollbackBanner');
+    if (rbBanner) {
+      if (upd.rollback_reason) {
+        rbBanner.style.display = 'block';
+        rbBanner.textContent = 'Aviso de Rollback: ' + upd.rollback_reason;
+      } else {
+        rbBanner.style.display = 'none';
+      }
     }
 
     var mem = d.memory || {};
@@ -1221,6 +1235,11 @@ function refreshSystem() {
     var caps = d.capabilities || {};
     document.getElementById('btnGitCheck').disabled = !caps.can_git;
     document.getElementById('btnGitUpdate').disabled = !caps.can_git;
+    var rbBtn = document.getElementById('btnGitRollback');
+    if (rbBtn) {
+      rbBtn.style.display = caps.can_rollback ? 'inline-block' : 'none';
+      rbBtn.textContent = upd.prev_short ? ('Voltar para ' + upd.prev_short) : 'Voltar Versão Anterior';
+    }
     document.getElementById('btnRestartProxy').style.display = caps.can_restart_proxy ? 'inline-block' : 'none';
     document.getElementById('btnStartSsh').style.display = caps.can_start_ssh ? 'inline-block' : 'none';
     var revBtn = document.getElementById('btnReviewerToggle');
@@ -1278,6 +1297,13 @@ function waitReconnect() {
 function toggleReviewer() {
   var running = _sysSnapshot && _sysSnapshot.processes && _sysSnapshot.processes.reviewer && _sysSnapshot.processes.reviewer.running;
   sysAction(running ? 'reviewer_stop' : 'reviewer_start');
+}
+
+function confirmRollback() {
+  var upd = (_sysSnapshot && _sysSnapshot.update_state) || {};
+  var alvo = upd.prev_short || 'versão anterior';
+  if (!confirm('Reverter código do servidor para ' + alvo + ' e reiniciar?')) return;
+  sysAction('git_rollback');
 }
 
 function sysAction(action) {

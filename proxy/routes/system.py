@@ -8,13 +8,15 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from flask import Blueprint, jsonify, request
 
-from core.config import SERVER_PORT
+from core.config import SERVER_PORT, background_disabled
 from core.process import get_active_pids
 
 system_bp = Blueprint("system", __name__)
@@ -156,6 +158,7 @@ def _get_git_info(repo: Optional[Path]) -> Dict[str, Any]:
         return {"available": False}
     try:
         rc, branch = _run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5)
+        rc_full, full_hash = _run_git(repo, ["rev-parse", "HEAD"], timeout=5)
         rc2, log_line = _run_git(repo, ["log", "-1", "--format=%h|%cs|%s"], timeout=5)
         if rc == 0 and rc2 == 0 and "|" in log_line:
             commit, date_str, subject = log_line.split("|", 2)
@@ -164,12 +167,93 @@ def _get_git_info(repo: Optional[Path]) -> Dict[str, Any]:
                 "repo_dir": str(repo),
                 "branch": branch,
                 "commit": commit,
+                "full_commit": full_hash.strip() if rc_full == 0 else "",
                 "date": date_str,
                 "subject": subject,
             }
     except Exception as exc:
         return {"available": False, "error": str(exc)}
     return {"available": False}
+
+
+def _update_state_file() -> Path:
+    cache_root = Path(os.environ.get("CACHE_DIR", str(CACHE_ROOT)))
+    return cache_root / "update_state.json"
+
+
+def _read_update_state() -> Dict[str, Any]:
+    sf = _update_state_file()
+    if not sf.is_file():
+        return {}
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_update_state(state: Dict[str, Any]) -> None:
+    sf = _update_state_file()
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    tmp = sf.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, sf)
+
+
+def _run_update_precheck(repo: Path) -> Tuple[bool, str]:
+    """Verify Python compilation, Flask app import, and JS syntax before restarting."""
+    proxy_dir = repo / "proxy"
+    if not proxy_dir.is_dir():
+        return False, f"Pasta proxy nao encontrada em {proxy_dir}"
+
+    try:
+        c_proc = subprocess.run(
+            [sys.executable, "-m", "compileall", "-q", "-f", str(proxy_dir)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if c_proc.returncode != 0:
+            detail = ((c_proc.stdout or "") + "\n" + (c_proc.stderr or "")).strip()
+            return False, f"Erro de sintaxe Python:\n{detail[-600:]}"
+
+        with tempfile.TemporaryDirectory(prefix="meutv_precheck_") as tmpdir:
+            env = os.environ.copy()
+            env["MEUTV_DISABLE_BACKGROUND"] = "1"
+            env["IPTV_CATALOG_DB"] = "0"
+            env["CACHE_DIR"] = tmpdir
+            env["PLAYLISTS_DIR"] = tmpdir
+            env["PYTHONPATH"] = str(proxy_dir)
+            i_proc = subprocess.run(
+                [sys.executable, "-c", "import server; assert server.app is not None; print('PRECHECK_OK')"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=20,
+            )
+            if i_proc.returncode != 0 or "PRECHECK_OK" not in (i_proc.stdout or ""):
+                detail = ((i_proc.stdout or "") + "\n" + (i_proc.stderr or "")).strip()
+                return False, f"Falha ao inicializar proxy:\n{detail[-600:]}"
+
+        node_bin = shutil.which("node")
+        app_dir = repo / "app"
+        if node_bin and app_dir.is_dir():
+            for js_name in ("app.js", "ui.js", "player.js"):
+                jp = app_dir / js_name
+                if jp.is_file():
+                    n_proc = subprocess.run(
+                        [node_bin, "--check", str(jp)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if n_proc.returncode != 0:
+                        detail = ((n_proc.stdout or "") + "\n" + (n_proc.stderr or "")).strip()
+                        return False, f"Erro JS em {js_name}:\n{detail[-400:]}"
+    except Exception as exc:
+        return False, f"Falha na pre-checagem: {exc}"
+
+    return True, "Pre-checagem OK (Python compile + Flask import + JS)"
 
 
 def _tail_lines(path: Path, limit: int, tv_only: bool = False) -> Tuple[bool, List[str]]:
@@ -193,16 +277,19 @@ def _tail_lines(path: Path, limit: int, tv_only: bool = False) -> Tuple[bool, Li
         return False, [f"Erro lendo log: {exc}"]
 
 
-def _schedule_termux_proxy_restart(auto_cleanup: str) -> Tuple[bool, str]:
-    """Detach a helper that waits for current proxy PIDs to exit before restarting."""
-    ctl = Path.home() / "meutv-ctl.sh"
-    if not ctl.is_file():
-        return False, "Script ~/meutv-ctl.sh nao encontrado neste ambiente."
-
-    cleanup_val = "0" if auto_cleanup == "0" else "1"
-    pids = _scan_processes()["proxy"] or [os.getpid()]
-    pids_str = " ".join(str(int(p)) for p in pids)
-    helper = (
+def _build_termux_restart_script(
+    ctl: Path,
+    cleanup_val: str,
+    pids_str: str,
+    *,
+    repo: Optional[Path] = None,
+    rollback_commit: str = "",
+    state_file: Optional[Path] = None,
+    port: int = SERVER_PORT,
+) -> str:
+    """Build detached restart script with post-boot /health watchdog and auto-rollback."""
+    q_ctl = shlex.quote(str(ctl))
+    stop_old = (
         f"sleep 0.4; "
         f"kill -TERM {pids_str} 2>/dev/null || true; "
         f"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "
@@ -213,7 +300,74 @@ def _schedule_termux_proxy_restart(auto_cleanup: str) -> Tuple[bool, str]:
         f"done; "
         f"kill -KILL {pids_str} 2>/dev/null || true; "
         f"sleep 0.2; "
-        f"AUTO_CLEANUP_ENABLED={cleanup_val} exec bash {shlex.quote(str(ctl))} start-proxy"
+    )
+    if not (repo and rollback_commit and state_file):
+        return f"{stop_old}AUTO_CLEANUP_ENABLED={cleanup_val} exec bash {q_ctl} start-proxy"
+
+    q_repo = shlex.quote(str(repo))
+    q_rb = shlex.quote(rollback_commit)
+    q_state = shlex.quote(str(state_file))
+    q_py = shlex.quote(sys.executable)
+    health_probe = (
+        f"{q_py} -c \"import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:{int(port)}/health', timeout=2); "
+        f"raise SystemExit(0 if r.status==200 else 1)\" >/dev/null 2>&1"
+    )
+    kill_stray = (
+        f"{q_py} -c \"import os,pathlib,signal\n"
+        f"for d in pathlib.Path('/proc').iterdir():\n"
+        f"    if not d.name.isdigit(): continue\n"
+        f"    try:\n"
+        f"        c=(d/'cmdline').read_bytes().replace(b'\\x00',b' ').decode('utf-8','ignore')\n"
+        f"        if 'gunicorn' in c and 'server:app' in c: os.kill(int(d.name), signal.SIGTERM)\n"
+        f"    except Exception: pass\" >/dev/null 2>&1; sleep 1.0"
+    )
+    mark_rb = (
+        f"{q_py} -c \"import json,pathlib,time\n"
+        f"p=pathlib.Path({repr(str(state_file))})\n"
+        f"st=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {{}}\n"
+        f"st['rolled_back_at']=int(time.time())\n"
+        f"st['rollback_reason']='Proxy novo nao respondeu /health em 20s; revertido para ' + {repr(rollback_commit[:7])}\n"
+        f"p.write_text(json.dumps(st,indent=2),encoding='utf-8')\" >/dev/null 2>&1"
+    )
+    return (
+        f"{stop_old}"
+        f"( AUTO_CLEANUP_ENABLED={cleanup_val} bash {q_ctl} start-proxy ) >/dev/null 2>&1 & "
+        f"ok=0; "
+        f"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
+        f"  sleep 1; "
+        f"  if {health_probe}; then ok=1; break; fi; "
+        f"done; "
+        f"if [ \"$ok\" -eq 0 ]; then "
+        f"  {kill_stray}; "
+        f"  git -C {q_repo} reset --hard {q_rb} >/dev/null 2>&1 || true; "
+        f"  {mark_rb}; "
+        f"  AUTO_CLEANUP_ENABLED={cleanup_val} exec bash {q_ctl} start-proxy; "
+        f"fi"
+    )
+
+
+def _schedule_termux_proxy_restart(
+    auto_cleanup: str,
+    *,
+    repo: Optional[Path] = None,
+    rollback_commit: str = "",
+) -> Tuple[bool, str]:
+    """Detach a helper that waits for current proxy PIDs to exit before restarting."""
+    ctl = Path.home() / "meutv-ctl.sh"
+    if not ctl.is_file():
+        return False, "Script ~/meutv-ctl.sh nao encontrado neste ambiente."
+
+    cleanup_val = "0" if auto_cleanup == "0" else "1"
+    pids = _scan_processes()["proxy"] or [os.getpid()]
+    pids_str = " ".join(str(int(p)) for p in pids)
+    helper = _build_termux_restart_script(
+        ctl,
+        cleanup_val,
+        pids_str,
+        repo=repo,
+        rollback_commit=rollback_commit,
+        state_file=_update_state_file() if rollback_commit else None,
+        port=SERVER_PORT,
     )
     env = os.environ.copy()
     env["AUTO_CLEANUP_ENABLED"] = cleanup_val
@@ -225,7 +379,12 @@ def _schedule_termux_proxy_restart(auto_cleanup: str) -> Tuple[bool, str]:
         env=env,
         start_new_session=True,
     )
-    return True, "Reinicio do proxy agendado."
+    msg = (
+        "Reinicio do proxy agendado com watchdog de rollback automatico (20s)."
+        if rollback_commit
+        else "Reinicio do proxy agendado."
+    )
+    return True, msg
 
 
 def _start_termux_reviewer() -> Tuple[bool, str]:
@@ -293,6 +452,16 @@ def system_status():
     except Exception:
         pass
 
+    git_info = _get_git_info(repo)
+    upd_state = _read_update_state()
+    prev_c = str(upd_state.get("prev_commit") or "").strip()
+    cur_c = str(git_info.get("full_commit") or "").strip()
+    can_rollback = bool(git_info.get("available") and prev_c and cur_c and prev_c != cur_c)
+    if can_rollback:
+        rc_rb, _ = _run_git(repo, ["cat-file", "-e", f"{prev_c}^{{commit}}"], timeout=4)
+        if rc_rb != 0:
+            can_rollback = False
+
     return jsonify({
         "env_mode": env_mode,
         "local_ip": _get_local_ip(),
@@ -302,7 +471,17 @@ def system_status():
         "auto_cleanup_enabled": os.environ.get("AUTO_CLEANUP_ENABLED", "1") != "0",
         "memory": _read_meminfo(),
         "disk": disk_info,
-        "git": _get_git_info(repo),
+        "git": git_info,
+        "update_state": {
+            "prev_commit": prev_c,
+            "prev_short": prev_c[:7] if prev_c else "",
+            "prev_subject": str(upd_state.get("prev_subject") or ""),
+            "target_commit": str(upd_state.get("target_commit") or ""),
+            "updated_at": int(upd_state.get("updated_at") or 0),
+            "rolled_back_at": int(upd_state.get("rolled_back_at") or 0),
+            "rollback_reason": str(upd_state.get("rollback_reason") or ""),
+            "can_rollback": can_rollback,
+        },
         "processes": {
             "sshd": {"running": len(procs["sshd"]) > 0, "pids": procs["sshd"]},
             "proxy": {
@@ -320,6 +499,7 @@ def system_status():
         },
         "capabilities": {
             "can_git": bool(repo),
+            "can_rollback": can_rollback,
             "can_restart_proxy": env_mode == "termux" and Path.home().joinpath("meutv-ctl.sh").is_file(),
             "can_toggle_reviewer": env_mode == "termux",
             "can_start_ssh": env_mode == "termux",
@@ -387,13 +567,67 @@ def system_action():
         if not repo:
             return jsonify({"ok": False, "error": "Repositorio .git nao montado neste container Docker."}), 400
         try:
+            rc_st, dirty = _run_git(repo, ["status", "--porcelain", "--untracked-files=no"], timeout=5)
+            if rc_st == 0 and dirty.strip():
+                return jsonify({
+                    "ok": False,
+                    "error": f"Existem alteracoes locais nao comitadas:\n{dirty[:400]}\nReverta antes para atualizar com seguranca.",
+                }), 409
+
+            rc_h, prev_commit = _run_git(repo, ["rev-parse", "HEAD"], timeout=5)
+            rc_s, prev_subj = _run_git(repo, ["log", "-1", "--format=%s"], timeout=5)
+            prev_commit = prev_commit.strip() if rc_h == 0 else ""
+            prev_subj = prev_subj.strip() if rc_s == 0 else ""
+
             rc, pull_out = _run_git(repo, ["pull", "--ff-only"], timeout=25)
             if rc != 0:
-                return jsonify({"ok": False, "error": f"git pull falhou: {pull_out}"}), 500
+                return jsonify({"ok": False, "error": f"git pull falhou (versao atual mantida): {pull_out}"}), 500
+
+            rc_n, new_commit = _run_git(repo, ["rev-parse", "HEAD"], timeout=5)
+            new_commit = new_commit.strip() if rc_n == 0 else ""
+            if prev_commit and new_commit == prev_commit:
+                return jsonify({
+                    "ok": True,
+                    "up_to_date": True,
+                    "restarting": False,
+                    "output": f"Ja esta na versao mais recente ({prev_commit[:7]}).",
+                    "git": _get_git_info(repo),
+                }), 200
+
+            ok_chk, chk_msg = _run_update_precheck(repo)
+            if not ok_chk:
+                if prev_commit:
+                    _run_git(repo, ["reset", "--hard", prev_commit], timeout=15)
+                _write_update_state({
+                    "prev_commit": prev_commit,
+                    "prev_subject": prev_subj,
+                    "target_commit": new_commit,
+                    "rolled_back_at": int(time.time()),
+                    "rollback_reason": chk_msg,
+                })
+                return jsonify({
+                    "ok": False,
+                    "rolled_back": True,
+                    "error": f"Atualizacao revertida antes de reiniciar (proxy segue online):\n{chk_msg}",
+                    "output": f"{pull_out}\n\n[ROLLBACK -> {prev_commit[:7]}]\n{chk_msg}",
+                    "git": _get_git_info(repo),
+                }), 500
+
+            _write_update_state({
+                "prev_commit": prev_commit,
+                "prev_subject": prev_subj,
+                "target_commit": new_commit,
+                "updated_at": int(time.time()),
+                "rolled_back_at": 0,
+                "rollback_reason": "",
+            })
+            pull_out = f"{pull_out}\n{chk_msg}\nPonto de rollback salvo: {prev_commit[:7]}"
             restarting = False
             if action == "git_update_restart":
                 if env_mode == "termux":
-                    restarting, rmsg = _schedule_termux_proxy_restart(auto_cleanup)
+                    restarting, rmsg = _schedule_termux_proxy_restart(
+                        auto_cleanup, repo=repo, rollback_commit=prev_commit
+                    )
                     if restarting:
                         pull_out = f"{pull_out}\n{rmsg}"
                 else:
@@ -406,6 +640,48 @@ def system_action():
             }), 200
         except Exception as exc:
             return jsonify({"ok": False, "error": f"Erro no git pull: {exc}"}), 500
+
+    if action == "git_rollback":
+        if not repo:
+            return jsonify({"ok": False, "error": "Repositorio .git nao montado neste container Docker."}), 400
+        state = _read_update_state()
+        prev_commit = str(state.get("prev_commit") or "").strip()
+        if not prev_commit:
+            return jsonify({"ok": False, "error": "Nenhum commit anterior salvo para rollback."}), 400
+        rc_v, _ = _run_git(repo, ["cat-file", "-e", f"{prev_commit}^{{commit}}"], timeout=5)
+        if rc_v != 0:
+            return jsonify({"ok": False, "error": f"Commit anterior {prev_commit[:7]} indisponivel no Git local."}), 400
+        rc_st, dirty = _run_git(repo, ["status", "--porcelain", "--untracked-files=no"], timeout=5)
+        if rc_st == 0 and dirty.strip():
+            return jsonify({"ok": False, "error": f"Alteracoes locais impedem rollback:\n{dirty[:400]}"}), 409
+
+        rc_cur, cur_commit = _run_git(repo, ["rev-parse", "HEAD"], timeout=5)
+        cur_commit = cur_commit.strip() if rc_cur == 0 else ""
+        rc_rst, rst_out = _run_git(repo, ["reset", "--hard", prev_commit], timeout=15)
+        if rc_rst != 0:
+            return jsonify({"ok": False, "error": f"Falha no rollback: {rst_out}"}), 500
+
+        ok_chk, chk_msg = _run_update_precheck(repo)
+        if not ok_chk and cur_commit:
+            _run_git(repo, ["reset", "--hard", cur_commit], timeout=15)
+            return jsonify({"ok": False, "error": f"Rollback abortado na pre-checagem:\n{chk_msg}"}), 500
+
+        _write_update_state({
+            "prev_commit": cur_commit,
+            "prev_subject": state.get("prev_subject") or "",
+            "target_commit": prev_commit,
+            "rolled_back_at": int(time.time()),
+            "rollback_reason": f"Rollback manual para {prev_commit[:7]}",
+        })
+        out_msg = f"Revertido para {prev_commit[:7]}.\n{chk_msg}"
+        restarting = False
+        if env_mode == "termux":
+            restarting, rmsg = _schedule_termux_proxy_restart(auto_cleanup)
+            if restarting:
+                out_msg = f"{out_msg}\n{rmsg}"
+        else:
+            out_msg += "\nReinicie o proxy/container se alterou Python."
+        return jsonify({"ok": True, "output": out_msg, "restarting": restarting, "git": _get_git_info(repo)}), 200
 
     if action == "restart_proxy":
         if env_mode != "termux":
