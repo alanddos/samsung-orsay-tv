@@ -3899,9 +3899,11 @@ def _merge_series_rich_facets(
 
     merged_genres = dict(genres_out)
     if has_rich_subgenres:
-        if len(merged_genres) == 1:
+        if len(merged_genres) == 1 and len(rich_genres) >= 2:
             only_k = next(iter(merged_genres.keys()))
-            if norm_text(only_k) in norm_text(cat_name) and len(rich_genres) >= 2:
+            ok_norm = norm_text(only_k)
+            cn_norm = norm_text(cat_name)
+            if ok_norm in cn_norm or (len(ok_norm) >= 5 and ok_norm[:5] in cn_norm):
                 merged_genres.clear()
         for k, v in rich_genres.items():
             if v > merged_genres.get(k, 0):
