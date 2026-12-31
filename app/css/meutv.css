@@ -425,6 +425,7 @@ html, body {
 .mc-card-badge.vod { background-color: #3B82F6; color: #FFFFFF; }
 .mc-card-badge.yt { background-color: #F8FAFC; color: #0B0E14; }
 .mc-card-badge.dur { left: auto; right: 8px; }
+.mc-card-badge.dur.rating { background-color: rgba(250,204,21,0.94); color: #111827; font-weight: 700; }
 .mc-card-iconbg {
     position: absolute;
     left: 0;
@@ -1840,6 +1841,23 @@ html, body {
 .mc-show-strip b { color: #FDE68A; font-weight: 700; margin-right: 6px; }
 .mc-show-strip-genre { color: #93C5FD; margin-right: 8px; }
 .mc-show-strip-plot { color: #94A3B8; }
+.mc-show-strip-focus { position: relative; padding-right: 130px; cursor: pointer; }
+.mc-strip-title { color: #F8FAFC; font-weight: 700; margin-right: 8px; }
+.mc-strip-btn {
+    position: absolute;
+    right: 8px;
+    top: 5px;
+    height: 22px;
+    line-height: 22px;
+    padding: 0 10px;
+    border-radius: 6px;
+    background-color: #1D4ED8;
+    color: #FFFFFF;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.mc-strip-btn:hover { background-color: #2563EB; }
 
 /* Allow smooth scrolling for IPTV filter bar with many chips */
 .mc-iptv-bar { overflow-x: auto; }

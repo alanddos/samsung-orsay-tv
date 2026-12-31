@@ -665,6 +665,157 @@ class XtreamSeriesTests(unittest.TestCase):
         self.assertEqual(by_name["Canal Independente Local"], "Brabus Fonte")
         self.assertEqual(by_name["HBO Explícito"], "Meu Grupo")
 
+    def test_anime_meta_enrichment_subgenre_rating_filter_sort_and_preview_no_iptv_load(self):
+        from pathlib import Path
+        from core import anime_meta
+        from server import app
+
+        anime_db = Path(self._tmp.name) / "anime_filters.db"
+        m3u = (
+            "#EXTM3U\n"
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Dungeon Meshi S01E01\n'
+            "http://iptv.example.com/series/u/p/101.mp4\n"
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Dungeon Meshi S01E02\n'
+            "http://iptv.example.com/series/u/p/102.mp4\n"
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Horimiya S01E01\n'
+            "http://iptv.example.com/series/u/p/201.mp4\n"
+            '#EXTINF:-1 group-title="SÉRIES / CRUNCHOROLL",Low Rated Show S01E01\n'
+            "http://iptv.example.com/series/u/p/301.mp4\n"
+            '#EXTINF:-1 group-title="Séries | AnimesPLUS",- GOBLIN SLAYER\n'
+            "http://iptv.example.com/series/u/p/555.mp4\n"
+        )
+        catalog_db.import_text(m3u, label="AnimeTest", source_key="test:anime", path=anime_db)
+        # Existing PT-BR synopsis must not be overwritten when AniList adds episodes_count.
+        catalog_db.upsert_rich_meta_batch(
+            [{
+                "key": catalog_db.rich_meta_show_key("Dungeon Meshi"),
+                "kind": "series_info",
+                "title": "Dungeon Meshi",
+                "plot": "Sinopse PT original preservada.",
+                "genre": "",
+                "year": 0,
+                "rating": 0,
+            }],
+            path=anime_db,
+        )
+
+        fake_media = {
+            "Dungeon Meshi": {
+                "id": 153518,
+                "title": {"english": "Delicious in Dungeon", "romaji": "Dungeon Meshi"},
+                "averageScore": 85,
+                "seasonYear": 2024,
+                "episodes": 24,
+                "genres": ["Adventure", "Comedy", "Fantasy"],
+                "tags": [{"name": "Dungeon", "rank": 92}],
+                "description": "Adventurers cook monsters inside a dungeon.",
+                "trailer": {"id": "RtpYObV4c1Y", "site": "youtube"},
+                "bannerImage": "https://img.anilist.test/dm.jpg",
+                "coverImage": {"large": "https://img.anilist.test/dm_c.jpg"},
+            },
+            "Horimiya": {
+                "id": 124080,
+                "title": {"english": "Horimiya", "romaji": "Horimiya"},
+                "averageScore": 82,
+                "seasonYear": 2021,
+                "episodes": 13,
+                "genres": ["Comedy", "Drama", "Romance"],
+                "tags": [{"name": "School", "rank": 88}],
+                "description": "Secret personalities at high school.",
+                "trailer": {"id": "abc12345678", "site": "youtube"},
+                "bannerImage": "",
+                "coverImage": {"large": "https://img.anilist.test/h.jpg"},
+            },
+            "Low Rated Show": {
+                "id": 999,
+                "title": {"english": "Low Rated Show", "romaji": "Low Rated Show"},
+                "averageScore": 52,
+                "seasonYear": 2019,
+                "episodes": 12,
+                "genres": ["Action", "Adventure"],
+                "tags": [{"name": "Dungeon", "rank": 70}],
+                "description": "Generic low score dungeon crawler.",
+                "trailer": None,
+                "bannerImage": "",
+                "coverImage": {"large": "https://img.anilist.test/low.jpg"},
+            },
+            "GOBLIN SLAYER": {
+                "id": 101165,
+                "title": {"english": "GOBLIN SLAYER", "romaji": "Goblin Slayer"},
+                "averageScore": 71,
+                "seasonYear": 2018,
+                "episodes": 12,
+                "genres": ["Action", "Adventure", "Fantasy"],
+                "tags": [{"name": "Dark Fantasy", "rank": 80}],
+                "description": "Slaying goblins in caves.",
+                "trailer": None,
+                "bannerImage": "",
+                "coverImage": {"large": "https://img.anilist.test/gs.jpg"},
+            },
+        }
+
+        def _fake_anilist_page(queries, timeout=8.0):
+            return [fake_media.get(q) for q in queries]
+
+        with mock.patch.dict(os.environ, {"CATALOG_DB": str(anime_db), "CACHE_DIR": self._tmp.name}):
+            with mock.patch("core.access.has_active_admin", return_value=False):
+                with mock.patch("core.anime_meta._query_anilist_page_batch", side_effect=_fake_anilist_page), \
+                     mock.patch("core.anime_meta._translate_batch", side_effect=lambda txts, **kw: [f"PT:{t}" for t in txts]):
+                    written = anime_meta._persist_batch(
+                        ["Dungeon Meshi", "Horimiya", "Low Rated Show"],
+                        path=anime_db,
+                    )
+                    self.assertEqual(written, 3)
+
+                    # Existing PT-BR synopsis preserved while missing fields were enriched.
+                    dm_meta = catalog_db.get_rich_meta_map(
+                        [catalog_db.rich_meta_show_key("Dungeon Meshi")], path=anime_db
+                    )[catalog_db.rich_meta_show_key("Dungeon Meshi")]
+                    self.assertEqual(dm_meta["plot"], "Sinopse PT original preservada.")
+                    self.assertEqual(dm_meta["rating"], 8.5)
+                    self.assertEqual(dm_meta["episodesCount"], 24)
+                    self.assertIn("Dungeon", dm_meta["tmdbGenre"])
+                    self.assertIn("Aventura", dm_meta["tmdbGenre"])
+
+                    with app.test_client() as client:
+                        # Sub-genres & ratings buckets surfaced cleanly for category picker
+                        rf = client.get(
+                            "/api/iptv/filters?cat=S%C3%89RIES%20/%20CRUNCHOROLL",
+                            base_url="http://192.168.100.73:7833",
+                        ).get_json()
+                        self.assertIn("Dungeon", rf["genres"])
+                        self.assertIn("Aventura", rf["genres"])
+                        self.assertEqual(rf["ratings"].get("8+"), 2)
+
+                        # Filter by Dungeon + rating >= 7.0 sorts highest stars first
+                        rs = client.get(
+                            "/api/iptv/series?cat=S%C3%89RIES%20/%20CRUNCHOROLL&genre=Dungeon&min_rating=7&sort=rating",
+                            base_url="http://192.168.100.73:7833",
+                        ).get_json()
+                        self.assertEqual([s["title"] for s in rs["shows"]], ["Dungeon Meshi"])
+                        self.assertEqual(rs["shows"][0]["episodesCount"], 24)
+
+                        # Sort by rating across all shows in category
+                        rs_all = client.get(
+                            "/api/iptv/series?cat=S%C3%89RIES%20/%20CRUNCHOROLL&sort=rating",
+                            base_url="http://192.168.100.73:7833",
+                        ).get_json()
+                        self.assertEqual(
+                            [s["title"] for s in rs_all["shows"]],
+                            ["Dungeon Meshi", "Horimiya", "Low Rated Show"],
+                        )
+
+                        # preview=1 on stubbed AnimesPLUS fills via AniList with ZERO IPTV calls
+                        with mock.patch("core.xtream_series.safe_urlopen", side_effect=AssertionError("Must not hit IPTV on preview=1")):
+                            rd = client.get(
+                                "/api/iptv/details?kind=series&show=-%20GOBLIN%20SLAYER&cat=S%C3%A9ries%20|%20AnimesPLUS&preview=1",
+                                base_url="http://192.168.100.73:7833",
+                            ).get_json()
+                        self.assertTrue(rd["found"])
+                        self.assertEqual(rd["rating"], 7.1)
+                        self.assertEqual(rd["episodesCount"], 12)
+                        self.assertTrue(rd["plot"].startswith("PT:"))
+
 
 if __name__ == "__main__":
     unittest.main()

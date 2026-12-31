@@ -1711,15 +1711,21 @@ var UI = {
         s = s || {};
         var title = s.title || "";
         var count = parseInt(s.count, 10) || 0;
+        var epEst = parseInt(s.episodesCount, 10) || 0;
         var logo = s.logo || "";
         var bdrop = s.backdrop || "";
         var grp = s.group || catName || ((this.app && this.app.catName) ? this.app.catName : "");
+        var subLbl = s.stub
+            ? (epEst > 0 ? ("~" + epEst + (epEst === 1 ? " ep" : " eps")) : "Ver episódios")
+            : (count + (count === 1 ? " episódio" : " episódios"));
         return {
             id: "show:" + title,
             title: title,
             group: grp,
             count: count,
-            sub: s.stub ? "Ver episódios" : (count + (count === 1 ? " episódio" : " episódios")),
+            episodesCount: epEst,
+            stub: !!s.stub,
+            sub: subLbl,
             isShow: true,
             showKey: title,
             rating: s.rating || 0,
@@ -1748,12 +1754,22 @@ var UI = {
         return "Todos";
     },
 
+    iptvSortLabel: function(val) {
+        if (val === "rating") return "★ Nota";
+        if (val === "year") return "Ano";
+        if (val === "episodes") return "Episódios";
+        if (val === "az") return "A-Z";
+        return "Padrão";
+    },
+
     iptvBarItems: function() {
         var curType = (window.Main && Main.iptvMediaType) ? Main.iptvMediaType : "";
         var curQual = (window.Main && Main.iptvQualities) ? (Main.iptvQualities[Main.iptvQualIdx] || "Todas") : "Todas";
         var curAudio = (window.Main && Main.iptvAudio) ? Main.iptvAudio : "";
         var curGenre = (window.Main && Main.iptvGenre) ? Main.iptvGenre : "";
         var curYear = (window.Main && Main.iptvYear) ? Main.iptvYear : "";
+        var curMinRating = (window.Main && Main.iptvMinRating) ? String(Main.iptvMinRating) : "";
+        var curSort = (window.Main && Main.iptvSort) ? String(Main.iptvSort) : "";
         var noHevc = !!(window.Main && Main.iptvNoHevc);
         var onlyEpg = !!(window.Main && Main.iptvOnlyEpg);
         var inCat = !!(this.app && this.app.tab === 1 && this.app.iptvView === "cat" && this.app.catSubView !== "episodes");
@@ -1766,10 +1782,12 @@ var UI = {
             var catItems = [
                 { id: "catpick", label: "Cat: " + shortCat, active: false }
             ];
-            if (curGenre !== "" || this.app.catHasMultiGenre) {
+            if (curGenre !== "" || this.app.catHasMultiGenre || isVodOrSeries) {
                 catItems.push({ id: "genre", label: "Gênero: " + (curGenre || "Todos"), active: curGenre !== "" });
             }
             if (catMt !== "live") {
+                catItems.push({ id: "rating", label: curMinRating ? ("★ " + curMinRating + "+") : "Nota: Todas", active: curMinRating !== "" });
+                catItems.push({ id: "sort", label: "Ordem: " + this.iptvSortLabel(curSort), active: curSort !== "" });
                 catItems.push({ id: "year", label: "Ano: " + (curYear || "Todos"), active: curYear !== "" });
             }
             catItems.push({ id: "qual", label: "Qual: " + curQual, active: curQual !== "Todas" });
@@ -1778,7 +1796,7 @@ var UI = {
             if (!isVodOrSeries) {
                 catItems.push({ id: "epg", label: onlyEpg ? "Com EPG ✓" : "Com EPG", active: onlyEpg });
             }
-            if (curQual !== "Todas" || curAudio || curGenre || curYear || noHevc || onlyEpg) {
+            if (curQual !== "Todas" || curAudio || curGenre || curYear || curMinRating || curSort || noHevc || onlyEpg) {
                 catItems.push({ id: "clear", label: "Limpar", active: false });
             }
             return catItems;
@@ -1790,12 +1808,13 @@ var UI = {
             { id: "type:series", label: "Séries", active: curType === "series" },
             { id: "genre", label: "Gênero: " + (curGenre || "Todos"), active: curGenre !== "" },
             { id: "year", label: "Ano: " + (curYear || "Todos"), active: curYear !== "" },
+            { id: "rating", label: curMinRating ? ("★ " + curMinRating + "+") : "Nota: Todas", active: curMinRating !== "" },
             { id: "qual", label: "Qual: " + curQual, active: curQual !== "Todas" },
             { id: "audio", label: "Áudio: " + this.iptvAudioLabel(curAudio), active: curAudio !== "" },
             { id: "nohevc", label: noHevc ? "Sem HEVC ✓" : "Sem HEVC", active: noHevc },
             { id: "epg", label: onlyEpg ? "Com EPG ✓" : "Com EPG", active: onlyEpg }
         ];
-        if (curType || curQual !== "Todas" || curAudio || curGenre || curYear || noHevc || onlyEpg) {
+        if (curType || curQual !== "Todas" || curAudio || curGenre || curYear || curMinRating || curSort || noHevc || onlyEpg) {
             items.push({ id: "clear", label: "Limpar", active: false });
         }
         return items;
@@ -1940,6 +1959,14 @@ var UI = {
         }
         if (id.indexOf("type:") === 0) {
             Main.iptvMediaType = id.substring(5);
+        } else if (id === "rating") {
+            var rOrder = ["", "8", "7", "6", "9"];
+            var rIdx = rOrder.indexOf(String(Main.iptvMinRating || ""));
+            Main.iptvMinRating = rOrder[(rIdx + 1) % rOrder.length];
+        } else if (id === "sort") {
+            var sOrder = ["", "rating", "year", "episodes", "az"];
+            var sIdx = sOrder.indexOf(String(Main.iptvSort || ""));
+            Main.iptvSort = sOrder[(sIdx + 1) % sOrder.length];
         } else if (id === "qual" && Main.iptvQualities) {
             Main.iptvQualIdx = (Main.iptvQualIdx + 1) % Main.iptvQualities.length;
         } else if (id === "audio" && Main.cycleIptvAudio) {
@@ -1975,6 +2002,8 @@ var UI = {
         Main.iptvNoHevc = false;
         Main.iptvGenre = "";
         Main.iptvYear = "";
+        Main.iptvMinRating = "";
+        Main.iptvSort = "";
         Main.iptvOnlyEpg = false;
         this.app.barIdx = 0;
         this.focusArea = "iptvBar";
@@ -2590,7 +2619,9 @@ var UI = {
         var offset = reset ? 0 : this.app.catOffset;
         this.app.catLoading = true;
         if (reset) { this.app.catItems = []; this.app.catOffset = 0; this.renderCategoryGrid(); }
-        var filterQs = (window.Main && Main.buildIptvFilterQuery) ? Main.buildIptvFilterQuery({ skipType: true }) : "";
+        var filterQs = (window.Main && Main.buildIptvFilterQuery)
+            ? Main.buildIptvFilterQuery({ skipType: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true })
+            : "";
         var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=20&offset=" + offset + "&_t=" + new Date().getTime() + filterQs;
         if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
         if (this.app.catSubView === "episodes" && this.app.catShowTitle) {
@@ -2627,7 +2658,9 @@ var UI = {
         this.app.catShows = [];
         this.app.catShowLimit = 80;
         this.renderCategoryGrid();
-        var filterQs = (window.Main && Main.buildIptvFilterQuery) ? Main.buildIptvFilterQuery({ skipType: true }) : "";
+        var filterQs = (window.Main && Main.buildIptvFilterQuery)
+            ? Main.buildIptvFilterQuery({ skipType: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true })
+            : "";
         var url = PROXY_URL + "/api/iptv/series?cat=" + encodeURIComponent(this.app.catName || "") +
             filterQs + "&_t=" + new Date().getTime();
         Main.xhrGet(url, function(st, txt) {
@@ -2673,6 +2706,9 @@ var UI = {
 
     rightCornerBadgeHtml: function(it) {
         if (!it) return "";
+        if (it.isShow && it.rating > 0) {
+            return '<span class="mc-card-badge dur rating">&#9733; ' + this.esc(String(it.rating)) + '</span>';
+        }
         if (it.watchLabel) {
             return '<span class="mc-card-badge dur">&#9733; ' + this.esc(it.watchLabel) + '</span>';
         }
@@ -2680,7 +2716,7 @@ var UI = {
             return '<span class="mc-card-badge dur">' + this.esc(it.duration) + '</span>';
         }
         if (it.rating > 0) {
-            return '<span class="mc-card-badge dur">&#9733; ' + this.esc(String(it.rating)) + '</span>';
+            return '<span class="mc-card-badge dur rating">&#9733; ' + this.esc(String(it.rating)) + '</span>';
         }
         return "";
     },
@@ -2785,7 +2821,9 @@ var UI = {
         } else {
             this.app.catEpsLoading = true;
         }
-        var filterQs = (window.Main && Main.buildIptvFilterQuery) ? Main.buildIptvFilterQuery({ skipType: true }) : "";
+        var filterQs = (window.Main && Main.buildIptvFilterQuery)
+            ? Main.buildIptvFilterQuery({ skipType: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true })
+            : "";
         var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=500&offset=" + start + "&_t=" + new Date().getTime() + filterQs;
         if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
         url += "&q=" + encodeURIComponent(title || "");
@@ -2920,10 +2958,11 @@ var UI = {
                 ? ("Séries • " + showClean)
                 : this.app.catTitle);
         var backLabel = (this.app.catSubView === "episodes") ? "Todas as séries" : "Voltar";
+        var canDetails = (this.app.catSubView === "episodes" || items.length > 0);
         var html = '<div class="mc-sec-head" style="margin:0 0 8px 0;">' +
             '<span id="catBackBtn" onclick="UI.catBackAction();">' + backLabel + '</span>' +
             '<span id="catSearchBtn" onclick="UI.openCategorySearch();">Buscar</span>' +
-            (this.app.catSubView === "episodes" ? '<span id="catDetailsBtn" onclick="UI.openShowDetails();">Sinopse &amp; Trailer</span>' : '') +
+            (canDetails ? '<span id="catDetailsBtn" onclick="UI.openFocusedCategoryDetails();">Sinopse &amp; Trailer</span>' : '') +
             '<span class="mc-sec-meta">' + this.esc(headTitle || "") + (totalShows ? " (" + totalShows + ")" : "") + '</span></div>';
         if (this.app.catSubView === "episodes" && this.app.catShowInfo) {
             var si = this.app.catShowInfo;
@@ -2936,6 +2975,9 @@ var UI = {
             if (sParts.length) {
                 html += '<div class="mc-show-strip" style="cursor:pointer;" onclick="UI.openShowDetails();">' + sParts.join(" ") + '</div>';
             }
+        } else if (items.length > 0) {
+            var focusIt = items[this.app.cardIdx] || items[0];
+            html += '<div id="catFocusStrip" class="mc-show-strip mc-show-strip-focus" onclick="UI.openFocusedCategoryDetails();">' + this.catFocusStripInnerHtml(focusIt) + '</div>';
         }
         if (!items.length) {
             var emptyMsg = "Nenhum canal nesta categoria.";
@@ -2991,7 +3033,7 @@ var UI = {
         var badge = this.iptvBadgeHtml(it, disp) + this.rightCornerBadgeHtml(it);
         var title = disp.title || "Sem título";
         var sub = disp.sub || "";
-        var click = ' onclick="UI.catGridActivate(' + idx + ');"';
+        var click = ' onclick="UI.catGridActivate(' + idx + ');" onmouseenter="UI.hoverCategoryCard(' + idx + ');"';
         if (it.thumb || it.fallbackThumb) {
             var mediaHtml = '<div class="mc-card-iconbg"></div>';
             if (it.fallbackThumb && it.fallbackThumb !== it.thumb) {
@@ -3022,6 +3064,93 @@ var UI = {
         this.playItem(it, "app");
     },
 
+    catFocusStripInnerHtml: function(it) {
+        if (!it) return "";
+        var disp = this.cardDisplay(it, false);
+        var parts = [];
+        parts.push('<span class="mc-strip-btn" onclick="UI.openFocusedCategoryDetails();event.stopPropagation();">Sinopse &amp; Trailer</span>');
+        parts.push('<span class="mc-strip-title">' + this.esc(disp.title || it.title || "") + '</span>');
+        if (it.rating > 0) parts.push('<b>&#9733; ' + this.esc(String(it.rating)) + '</b>');
+        if (it.isShow) {
+            if (it.count > 0 && !it.stub) parts.push('<span class="mc-show-strip-genre">' + it.count + ' eps</span>');
+            else if (it.episodesCount > 0) parts.push('<span class="mc-show-strip-genre">~' + it.episodesCount + ' eps</span>');
+        } else if (it.duration) {
+            parts.push('<span class="mc-show-strip-genre">' + this.esc(it.duration) + '</span>');
+        }
+        if (it.year > 0) parts.push('<span class="mc-show-strip-genre">' + this.esc(String(it.year)) + '</span>');
+        if (it.tmdbGenre) parts.push('<span class="mc-show-strip-genre">' + this.esc(it.tmdbGenre) + '</span>');
+        if (it.plot) parts.push('<span class="mc-show-strip-plot">' + this.esc(it.plot) + '</span>');
+        else if (it.isShow) parts.push('<span class="mc-show-strip-plot">Passe ou pressione Azul p/ carregar sinopse e trailer</span>');
+        return parts.join(" ");
+    },
+
+    updateCatFocusStrip: function() {
+        if (!this.app || this.app.tab !== 1 || this.app.iptvView !== "cat" || this.app.catSubView === "episodes") return;
+        var el = document.getElementById("catFocusStrip");
+        if (!el) return;
+        var items = this.visibleCatItems();
+        var it = items[this.app.cardIdx] || items[0];
+        if (!it) return;
+        el.innerHTML = this.catFocusStripInnerHtml(it);
+        if (it.plot || it._previewDetLoaded || !(it.isShow || it.mediaType === "series" || it.mediaType === "movie")) return;
+        var self = this;
+        var targetItem = it;
+        if (this._catStripTimer) clearTimeout(this._catStripTimer);
+        this._catStripTimer = setTimeout(function() {
+            self._catStripTimer = null;
+            if (self.screen !== "app" || !self.app || self.app.iptvView !== "cat" || self.app.catSubView === "episodes") return;
+            var cur = (self.visibleCatItems() || [])[self.app.cardIdx];
+            if (cur !== targetItem || targetItem._previewDetLoaded) return;
+            targetItem._previewDetLoaded = true;
+            var isSer = !!(targetItem.isShow || targetItem.mediaType === "series" || (window.Main && Main.isSeriesEpisode && Main.isSeriesEpisode(targetItem)));
+            var showKey = isSer ? self.seriesShowKey(targetItem.title || "") : "";
+            var qs = ["preview=1", "kind=" + encodeURIComponent(isSer ? "series" : "movie")];
+            if (!targetItem.isShow && targetItem.id) qs.push("id=" + encodeURIComponent(targetItem.id));
+            if (isSer && showKey) qs.push("show=" + encodeURIComponent(showKey));
+            if (targetItem.group || self.app.catName) qs.push("cat=" + encodeURIComponent(targetItem.group || self.app.catName));
+            Main.xhrGet(PROXY_URL + "/api/iptv/details?" + qs.join("&") + "&_t=" + (new Date().getTime()), function(st, txt) {
+                if (st !== 200) return;
+                try {
+                    var d = JSON.parse(txt) || {};
+                    if (!d.found) return;
+                    if (d.plot && !targetItem.plot) targetItem.plot = d.plot;
+                    if (d.rating > 0 && !(targetItem.rating > 0)) targetItem.rating = d.rating;
+                    if (d.year > 0 && !(targetItem.year > 0)) targetItem.year = d.year;
+                    if (d.tmdbGenre && !targetItem.tmdbGenre) targetItem.tmdbGenre = d.tmdbGenre;
+                    if (d.episodesCount > 0 && !(targetItem.episodesCount > 0)) targetItem.episodesCount = d.episodesCount;
+                    if (d.trailerId && !targetItem.trailerId) targetItem.trailerId = d.trailerId;
+                    var curAfter = (self.visibleCatItems() || [])[self.app.cardIdx];
+                    if (curAfter === targetItem) {
+                        var stripEl = document.getElementById("catFocusStrip");
+                        if (stripEl) stripEl.innerHTML = self.catFocusStripInnerHtml(targetItem);
+                    }
+                } catch (e) {}
+            });
+        }, 320);
+    },
+
+    hoverCategoryCard: function(idx) {
+        if (this.screen !== "app" || !this.app || this.app.tab !== 1 || this.app.iptvView !== "cat") return;
+        var vis = this.visibleCatItems();
+        if (idx < 0 || idx >= vis.length) return;
+        if (this.app.cardIdx === idx && this.focusArea === "catGrid") return;
+        this.app.cardIdx = idx;
+        this.focusArea = "catGrid";
+        this.clearFocus();
+        this.addFocus("catGridCard-" + idx);
+        this.updateCatFocusStrip();
+    },
+
+    openFocusedCategoryDetails: function() {
+        if (this.app && this.app.catSubView === "episodes") {
+            this.openShowDetails();
+            return;
+        }
+        var items = this.visibleCatItems();
+        var it = items[this.app ? this.app.cardIdx : 0] || items[0];
+        if (it) this.openItemDetails(it);
+    },
+
     openCategorySearch: function() {
         this.openSearch();
     },
@@ -3033,7 +3162,7 @@ var UI = {
         var rowH = 118;
         var cols = 4;
         var totalRows = Math.ceil(items.length / cols);
-        var headerH = 30;
+        var headerH = (this.app.catSubView === "episodes" || items.length > 0) ? 68 : 30;
         var contentH = headerH + totalRows * rowH + 40;
         var viewH = (this.app.iptvView === "cat" && this.app.catSubView !== "episodes") ? 438 : 476;
         var max = Math.max(0, contentH - viewH);
@@ -4419,12 +4548,16 @@ var UI = {
             else if (a === "pills") this.addFocus("appPill-" + this.app.pillIdx);
             else if (a === "cards") this.addFocus("appCard-" + (this.app.cardIdx - this.app.cardOffset));
             else if (a === "grid") this.addFocus("appGridCard-" + this.app.cardIdx);
-            else if (a === "catGrid") this.addFocus("catGridCard-" + this.app.cardIdx);
+            else if (a === "catGrid") {
+                this.addFocus("catGridCard-" + this.app.cardIdx);
+                this.updateCatFocusStrip();
+            }
             else if (a === "catHead") {
-                var headIds = (this.app.catSubView === "episodes")
+                var headIds = (this.app.catSubView === "episodes" || this.visibleCatItems().length > 0)
                     ? ["catBackBtn", "catSearchBtn", "catDetailsBtn"]
                     : ["catBackBtn", "catSearchBtn"];
                 this.addFocus(headIds[this.app.catHeadIdx || 0] || "catBackBtn");
+                this.updateCatFocusStrip();
             }
             else if (a === "appRows") {
                 var arow = this.app.rows[this.app.rowIdx];
@@ -4691,7 +4824,7 @@ var UI = {
         }
         if (this.app.tab === 1) {
             if (a === "catHead") {
-                var headCnt = (this.app.catSubView === "episodes") ? 3 : 2;
+                var headCnt = (this.app.catSubView === "episodes" || this.visibleCatItems().length > 0) ? 3 : 2;
                 if (l) this.app.catHeadIdx = Math.max(0, (this.app.catHeadIdx || 0) - 1);
                 else if (r) this.app.catHeadIdx = Math.min(headCnt - 1, (this.app.catHeadIdx || 0) + 1);
                 else if (u) this.focusArea = (this.app.catSubView === "episodes") ? "topbar" : "iptvBar";
@@ -4705,7 +4838,7 @@ var UI = {
                     var hi = this.app.catHeadIdx || 0;
                     if (hi === 0) this.catBackAction();
                     else if (hi === 1) this.openCategorySearch();
-                    else if (hi === 2) this.openShowDetails();
+                    else if (hi === 2) this.openFocusedCategoryDetails();
                     return false;
                 } else if (ret) { this.catBackAction(); return false; }
                 this.refreshFocus(); return false;
@@ -5559,6 +5692,7 @@ var UI = {
             else facetOpts.genre = "";
             if (kind === "genre") facetOpts.year = (window.Main && Main.iptvYear) ? Main.iptvYear : "";
             else facetOpts.year = "";
+            facetOpts.minRating = (window.Main && Main.iptvMinRating) ? Main.iptvMinRating : "";
         }
 
         Main.loadIptvFilterFacets(facetOpts, function(facets) {
@@ -5848,6 +5982,7 @@ var UI = {
         var qs = [];
         if (!it.isShow && it.id) qs.push("id=" + encodeURIComponent(it.id));
         if (isSer && showKey) qs.push("show=" + encodeURIComponent(showKey));
+        if (it.group) qs.push("cat=" + encodeURIComponent(it.group));
         qs.push("kind=" + encodeURIComponent(isSer ? "series" : (it.isVod ? "movie" : "live")));
         Main.xhrGet(PROXY_URL + "/api/iptv/details?" + qs.join("&") + "&_t=" + new Date().getTime(), function(st, txt) {
             if (seq !== self.detailsSeq || !self.detailsOpen) return;

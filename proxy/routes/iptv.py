@@ -556,6 +556,11 @@ def _parse_channel_filter_args(args: Any) -> Dict[str, Any]:
     codec_filter = (args.get("codec") or "").strip().lower()
     if not codec_filter and args.get("no_hevc") == "1":
         codec_filter = "no_hevc"
+    try:
+        min_rating = max(0.0, min(10.0, float(args.get("min_rating") or 0.0)))
+    except (TypeError, ValueError):
+        min_rating = 0.0
+    sort_mode = (args.get("sort") or "").strip().lower()
     return {
         "hide_bad": args.get("hide_bad", "1") != "0",
         "hide_unstable": args.get("hide_unstable", "0") == "1",
@@ -565,6 +570,8 @@ def _parse_channel_filter_args(args: Any) -> Dict[str, Any]:
         "codec": codec_filter,
         "genre": (args.get("genre") or "").strip(),
         "year": (args.get("year") or "").strip(),
+        "min_rating": min_rating,
+        "sort": sort_mode,
         "has_epg": args.get("epg") == "1",
     }
 
@@ -627,6 +634,8 @@ def _catalog_list_channels():
         codec=codec_filter,
         genre=genre_filter,
         year=year_filter,
+        min_rating=fargs["min_rating"],
+        sort=fargs["sort"],
         has_epg=has_epg,
     )
 
@@ -652,6 +661,8 @@ def _catalog_list_channels():
                 codec=codec_filter,
                 genre=genre_filter,
                 year=year_filter,
+                min_rating=fargs["min_rating"],
+                sort=fargs["sort"],
                 has_epg=has_epg,
             )
 
@@ -901,6 +912,7 @@ def iptv_filters():
         codec=fargs["codec"],
         genre=fargs["genre"],
         year=fargs["year"],
+        min_rating=fargs["min_rating"],
         has_epg=fargs["has_epg"],
         only_facet=only_facet,
     )
@@ -911,6 +923,7 @@ def iptv_filters():
         "codecs": facets.get("codecs") or {},
         "genres": facets.get("genres") or {},
         "years": facets.get("years") or {},
+        "ratings": facets.get("ratings") or {},
     }), 200
 
 
@@ -1130,6 +1143,11 @@ def list_series_shows():
         codec = "no_hevc" if request.args.get("no_hevc") == "1" else (request.args.get("codec") or "").strip().lower()
         genre = (request.args.get("genre") or "").strip()
         year = (request.args.get("year") or "").strip()
+        try:
+            min_rating = max(0.0, min(10.0, float(request.args.get("min_rating") or 0.0)))
+        except (TypeError, ValueError):
+            min_rating = 0.0
+        sort_mode = (request.args.get("sort") or "").strip().lower()
         hide_bad = request.args.get("hide_bad", "1") != "0"
         result = catalog_db.list_series(
             category_filter,
@@ -1139,6 +1157,8 @@ def list_series_shows():
             codec=codec,
             genre=genre,
             year=year,
+            min_rating=min_rating,
+            sort=sort_mode,
             hide_bad=hide_bad,
         )
         return jsonify(result), 200
@@ -1187,6 +1207,8 @@ def iptv_item_details():
     item_id = (request.args.get("id") or "").strip()
     show_title = (request.args.get("show") or "").strip()
     kind = (request.args.get("kind") or "").strip().lower()
+    category = (request.args.get("cat") or "").strip()
+    allow_iptv_fetch = request.args.get("preview") != "1"
     if not item_id and not show_title:
         return jsonify({"ok": False, "error": "Informe id ou show"}), 400
     if not _catalog_enabled():
@@ -1197,6 +1219,8 @@ def iptv_item_details():
         item_id=item_id,
         show_title=show_title,
         kind=kind,
+        category=category,
+        allow_iptv_fetch=allow_iptv_fetch,
     )
     if data.get("kind") == "live" and item_id:
         rows = catalog_db.get_channels_by_cids([item_id], include_fallbacks=False)

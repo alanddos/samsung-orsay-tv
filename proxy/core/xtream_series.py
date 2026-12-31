@@ -868,6 +868,8 @@ def get_or_fetch_item_details(
     item_id: str = "",
     show_title: str = "",
     kind: str = "",
+    category: str = "",
+    allow_iptv_fetch: bool = True,
     path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Return full cached/on-demand TMDB/Xtream metadata for a show, episode or VOD movie."""
@@ -905,7 +907,7 @@ def get_or_fetch_item_details(
     vod_rm = rm_map.get(f"vod:{cid}") if cid else None
     show_rm = rm_map.get(sk) if sk else None
 
-    if is_series_ctx and not show_rm and clean_show:
+    if is_series_ctx and allow_iptv_fetch and not show_rm and clean_show:
         cand_norms = sorted({
             catalog_db.norm_text(clean_show),
             f"- {catalog_db.norm_text(clean_show)}",
@@ -950,7 +952,28 @@ def get_or_fetch_item_details(
             if show_rm or ep_rm:
                 break
 
-    elif not is_series_ctx and cid and not vod_rm and ch_row:
+    if is_series_ctx and clean_show and (not show_rm or not show_rm.get("plot") or not show_rm.get("rating")):
+        from core import anime_meta
+
+        cat_hint = category or ((ch_row.get("group") if ch_row else "") or "")
+        is_anime_hint = anime_meta.is_anime_category(cat_hint)
+        if not is_anime_hint and clean_show:
+            # Check quickly whether any channel row matching this show belongs to an Anime group.
+            cnorm = catalog_db.norm_text(clean_show)
+            if cnorm:
+                with catalog_db._connect(path) as conn:
+                    hit_a = conn.execute(
+                        "SELECT 1 FROM channels WHERE name_norm LIKE ? AND (LOWER(group_name) LIKE '%anime%' OR LOWER(group_name) LIKE '%crunch%') LIMIT 1",
+                        (f"{cnorm}%",),
+                    ).fetchone()
+                is_anime_hint = bool(hit_a)
+        if is_anime_hint:
+            anime_meta.ensure_anime_show_meta(clean_show, path=path)
+            rm_map = catalog_db.get_rich_meta_map(keys_to_check, path=path)
+            ep_rm = rm_map.get(f"ep:{cid}") if cid else None
+            show_rm = rm_map.get(sk) if sk else None
+
+    elif not is_series_ctx and allow_iptv_fetch and cid and not vod_rm and ch_row:
         parsed_v = parse_xtream_vod_url(ch_row.get("url") or "")
         if parsed_v:
             b_url, u_nm, pw, vid, _ = parsed_v
@@ -1001,6 +1024,7 @@ def get_or_fetch_item_details(
         "releaseDate": "",
         "year": int((ch_row.get("year") if ch_row else 0) or 0),
         "rating": 0,
+        "episodesCount": int((show_rm.get("episodesCount") if show_rm else 0) or 0),
         "duration": "",
         "durationSecs": 0,
         "cast": "",

@@ -241,6 +241,8 @@ var Main = {
     iptvNoHevc: false,
     iptvGenre: "",
     iptvYear: "",
+    iptvMinRating: "",
+    iptvSort: "",
     iptvOnlyEpg: false,
     iptvFilterFacets: null,
     iptvFilterFacetsAt: 0,
@@ -1928,8 +1930,18 @@ var Main = {
         if (it.isShow) {
             var showParts = [];
             if (baseSub) showParts.push(baseSub);
-            if (it.rating > 0) showParts.push("★ " + it.rating);
             if (it.year > 0) showParts.push(String(it.year));
+            if (it.tmdbGenre) {
+                var sg = String(it.tmdbGenre).split("/");
+                var sgClean = [];
+                for (var sgi = 0; sgi < sg.length && sgClean.length < 2; sgi++) {
+                    var tok = String(sg[sgi] || "").replace(/^\s+|\s+$/g, "");
+                    if (tok && tok.toLowerCase() !== "animação") sgClean.push(tok);
+                }
+                if (sgClean.length) showParts.push(sgClean.join(" · "));
+            } else if (it.rating > 0) {
+                showParts.push("★ " + it.rating);
+            }
             return {
                 title: this.cleanDisplayTitle(rawTitle) || "Sem título",
                 sub: showParts.join(" · "),
@@ -2135,8 +2147,10 @@ var Main = {
         var mtype = opts.type != null ? opts.type : (this.iptvMediaType || "");
         var audio = opts.audio != null ? opts.audio : (this.iptvAudio || "");
         var noHevc = opts.noHevc != null ? !!opts.noHevc : !!this.iptvNoHevc;
-        var genre = opts.genre != null ? opts.genre : (this.iptvGenre || "");
-        var year = opts.year != null ? opts.year : (this.iptvYear || "");
+        var genre = opts.skipGenre ? "" : (opts.genre != null ? opts.genre : (this.iptvGenre || ""));
+        var year = opts.skipYear ? "" : (opts.year != null ? opts.year : (this.iptvYear || ""));
+        var minRating = opts.skipRating ? "" : (opts.minRating != null ? opts.minRating : (this.iptvMinRating || ""));
+        var sortMode = opts.skipSort ? "" : (opts.sort != null ? opts.sort : (this.iptvSort || ""));
         var onlyEpg = opts.epg != null ? !!opts.epg : !!this.iptvOnlyEpg;
         if (opts.cat && opts.cat !== "Todas") qstr += "&cat=" + encodeURIComponent(opts.cat);
         if (qualName && qualName !== "Todas") qstr += "&qual=" + encodeURIComponent(qualName);
@@ -2145,6 +2159,8 @@ var Main = {
         if (noHevc) qstr += "&no_hevc=1";
         if (genre) qstr += "&genre=" + encodeURIComponent(genre);
         if (year) qstr += "&year=" + encodeURIComponent(year);
+        if (minRating) qstr += "&min_rating=" + encodeURIComponent(minRating);
+        if (sortMode) qstr += "&sort=" + encodeURIComponent(sortMode);
         if (!opts.skipEpg && onlyEpg && (!mtype || mtype === "live")) qstr += "&epg=1";
         if (this.hideUnstable) qstr += "&hide_unstable=1";
         return qstr;

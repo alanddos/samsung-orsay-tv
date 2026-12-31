@@ -88,6 +88,13 @@ def create_app() -> Flask:
     # Register modular route blueprints
     register_routes(app)
 
+    try:
+        from core import anime_meta
+
+        anime_meta.start_background_anime_warmup()
+    except Exception:
+        pass
+
     return app
 
 
