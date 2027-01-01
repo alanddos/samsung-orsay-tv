@@ -593,6 +593,33 @@ class AccessTokenTests(unittest.TestCase):
                 f"https://meutv.example.org/entrar/{res['token']}",
             )
 
+    def test_stream_token_recovery_for_cookie_authenticated_media_player(self):
+        access.create_token("Admin", days=30, role="admin", code="ADM123")
+        fam = access.create_token("TV Sala", days=30, role="family", code="SAL123")
+
+        # Anonymous caller cannot mint a stream token.
+        anon = self._client()
+        self.assertEqual(anon.post("/api/access/stream-token", base_url=LAN_BASE).status_code, 401)
+
+        # Client holding only an HttpOnly session cookie (e.g. WebKit localStorage cleared)
+        # can exchange it for a signed ?st= query token for the native TV <video> player.
+        cookie_client = self._client()
+        ent = cookie_client.post(
+            "/api/access/enter",
+            base_url=LAN_BASE,
+            json={"code": fam["code"], "device_id": "tv-cookie-1", "client": "tv"},
+        )
+        self.assertEqual(ent.status_code, 200)
+        exch = cookie_client.post("/api/access/stream-token", base_url=LAN_BASE)
+        self.assertEqual(exch.status_code, 200)
+        edata = exch.get_json()
+        self.assertTrue(edata["ok"])
+        st = edata["session_token"]
+        self.assertTrue(st)
+
+        # Bare cookie-less media player succeeds on /stream.ts using that ?st= token.
+        self.assertEqual(anon.get(f"/stream.ts?st={st}", base_url=LAN_BASE).status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

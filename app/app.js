@@ -567,6 +567,12 @@ var Main = {
                         }
                         return;
                     }
+                    if (info && info.auth_required && info.authenticated && !self.sessionToken) {
+                        self.ensureStreamToken(function() {
+                            self.completeAuthenticatedBoot();
+                        });
+                        return;
+                    }
                     self.completeAuthenticatedBoot();
                 });
             } else {
@@ -1604,14 +1610,37 @@ var Main = {
         if (pKey && Object.prototype.hasOwnProperty.call(map, pKey) && map[pKey]) {
             clean = String(map[pKey]).replace(/^\s+|\s+$/g, "");
         } else {
+            var hasMappedEntries = false;
+            for (var mk in map) {
+                if (Object.prototype.hasOwnProperty.call(map, mk) && map[mk]) { hasMappedEntries = true; break; }
+            }
             var savedProxy = this._normalizeProxyKey(readPrefKey("meutv_proxy_url") || DEFAULT_PROXY_URL);
-            if (!savedProxy || savedProxy === pKey) {
+            var defProxy = this._normalizeProxyKey(DEFAULT_PROXY_URL || "");
+            if (!savedProxy || savedProxy === pKey || (!hasMappedEntries && pKey === defProxy)) {
                 var legacy = readPrefKey("meutv_session_token");
                 clean = legacy ? String(legacy).replace(/^\s+|\s+$/g, "") : "";
             }
         }
         this.sessionToken = clean;
         return this.sessionToken;
+    },
+
+    ensureStreamToken: function(cb) {
+        if (this.sessionToken) {
+            if (cb) cb(this.sessionToken);
+            return;
+        }
+        var self = this;
+        this.xhrPost(PROXY_URL + "/api/access/stream-token", {}, function(st, txt) {
+            var d = null;
+            try { d = JSON.parse(txt || "{}"); } catch (e) {}
+            if (st === 200 && d && d.ok && d.session_token) {
+                self.saveSessionToken(d.session_token);
+                if (cb) cb(self.sessionToken);
+                return;
+            }
+            if (cb) cb("");
+        });
     },
 
     saveSessionToken: function(tok, proxyUrlOpt) {
@@ -6546,6 +6575,17 @@ var Main = {
     },
 
     _loadProxyMedia: function(badge, title, streamUrl, meta, playOffset, nativeDirectVod) {
+        var selfGuard = this;
+        if (!IS_WEB_PREVIEW && !this.sessionToken && this.accessInfo && this.accessInfo.auth_required && !this._streamTokenRetryPending) {
+            this._streamTokenRetryPending = true;
+            this.ensureStreamToken(function() {
+                selfGuard._streamTokenRetryPending = false;
+                if (selfGuard.view === "player") {
+                    selfGuard._loadProxyMedia(badge, title, streamUrl, meta, playOffset, nativeDirectVod);
+                }
+            });
+            return;
+        }
         if (nativeDirectVod) {
             this.directSeekOffset = 0;
             if (playOffset > 0) {

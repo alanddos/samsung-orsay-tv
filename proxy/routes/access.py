@@ -200,6 +200,8 @@ def auth_required_for_request(req) -> bool:
 def is_admin_path(path: str, method: str = "GET") -> bool:
     p = str(path or "/")
     m = str(method or "GET").upper()
+    if p == "/api/access/stream-token":
+        return False
     if p in ADMIN_EXACT:
         return True
     for pfx in ADMIN_PREFIXES:
@@ -506,6 +508,29 @@ def access_me():
         "device_id": device_scope.resolve_device_id(request),
         "has_admin": access.has_active_admin(),
     }), 200
+
+
+@access_bp.route("/api/access/stream-token", methods=["POST"])
+def issue_stream_token():
+    """Exchange an active session cookie/header for a stream query token (?st=).
+
+    Smart TV native <video> players often omit browser HttpOnly cookies, so when an
+    authenticated client lost its localStorage sessionToken copy it can recover a
+    fresh signed ?st= token as long as its session cookie is still valid.
+    """
+    rec = getattr(g, "access_token", None)
+    if not rec:
+        if not auth_required_for_request(request):
+            return jsonify({"ok": True, "session_token": "", "auth_required": False}), 200
+        return jsonify({"ok": False, "error": "auth_required"}), 401
+    tok, max_age = access.make_session(rec)
+    resp = jsonify({
+        "ok": True,
+        "session_token": tok,
+        "expires_in": max_age,
+    })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, 200
 
 
 @access_bp.route("/api/access/setup-admin", methods=["POST"])
