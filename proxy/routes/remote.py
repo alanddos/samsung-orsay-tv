@@ -158,6 +158,14 @@ REMOTE_HTML = r"""<!DOCTYPE html>
             </select>
           </div>
           <div>
+            <label>Processamento / Buffer</label>
+            <select id="accProcMode">
+              <option value="auto" selected>Automático (Web ext: cliente • LAN/TV: servidor)</option>
+              <option value="client">Cliente (PC / TV rápida — incl. LAN)</option>
+              <option value="server">Servidor (TV antiga / Zenfone)</option>
+            </select>
+          </div>
+          <div>
             <label>Código personalizado (opcional)</label>
             <input id="accCustomCode" placeholder="Vazio = gerar XXXX-XXXX" maxlength="24" />
           </div>
@@ -467,6 +475,8 @@ function createAccess() {
   var name = document.getElementById('accName').value.trim();
   var days = parseInt(document.getElementById('accDays').value, 10);
   var role = document.getElementById('accRole').value;
+  var procModeEl = document.getElementById('accProcMode');
+  var procMode = procModeEl ? procModeEl.value : 'auto';
   var code = document.getElementById('accCustomCode').value.trim();
   var msg = document.getElementById('accCreateMsg');
   if (!name) { msg.style.color = '#fbbf24'; msg.textContent = 'Informe o nome da conta.'; return; }
@@ -474,7 +484,7 @@ function createAccess() {
   fetch('/api/access/tokens', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: name, days: isNaN(days) ? 90 : days, role: role, code: code})
+    body: JSON.stringify({name: name, days: isNaN(days) ? 90 : days, role: role, proc_mode: procMode, code: code})
   }).then(function(r){ return r.json().then(function(d){ return {ok: r.ok, d: d}; }); }).then(function(res){
     if (!res.ok || !res.d.ok) {
       msg.style.color = '#f87171';
@@ -545,6 +555,22 @@ function renameDevice(devId, oldName) {
     method: 'PATCH',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({name: next.trim()})
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function setAccountProcMode(tid, mode) {
+  fetch('/api/access/tokens/' + encodeURIComponent(tid), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({proc_mode: mode || 'auto'})
+  }).then(function(){ loadAccountsDashboard(); });
+}
+
+function setDeviceProcMode(devId, mode) {
+  fetch('/api/devices/' + encodeURIComponent(devId), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({proc_mode: mode || ''})
   }).then(function(){ loadAccountsDashboard(); });
 }
 
@@ -661,13 +687,24 @@ function loadAccountsDashboard(forceSummary) {
           ? '<div class="meta">Nenhum dispositivo entrou ainda com este código.</div>'
           : devs.map(function(dv) {
               var onPill = dv.online ? '<span class="pill ok">Online</span>' : '<span class="pill">Off</span>';
-              var lbl = dv.client === 'tv' ? 'TV' : (dv.client === 'web' ? 'Web' : 'Dev');
+              var lbl = dv.client === 'tv' ? 'TV' : (dv.client === 'web' ? 'Web' : (dv.client === 'tizen' ? 'Tizen' : 'Dev'));
+              var dvPm = dv.proc_mode || '';
+              var effPm = dv.effective_proc_mode || a.proc_mode || 'auto';
+              var effBadge = effPm === 'client'
+                ? '<span class="pill ok">Cliente</span>'
+                : (effPm === 'server' ? '<span class="pill blue">Servidor</span>' : '<span class="pill">Auto</span>');
+              var dvSel = '<select style="width:auto;margin:0;padding:3px 6px;font-size:11px;" onchange="setDeviceProcMode(\'' + esc(dv.id) + '\', this.value)" title="Processamento / Buffer deste aparelho">' +
+                '<option value=""' + (dvPm === '' ? ' selected' : '') + '>Herdar conta</option>' +
+                '<option value="client"' + (dvPm === 'client' ? ' selected' : '') + '>Cliente (PC/TV)</option>' +
+                '<option value="server"' + (dvPm === 'server' ? ' selected' : '') + '>Servidor (TV)</option>' +
+                '<option value="auto"' + (dvPm === 'auto' ? ' selected' : '') + '>Automático</option>' +
+              '</select>';
               return '<div class="sub-row">' +
                 '<div style="min-width:0;">' +
-                  '<div class="sub-name">' + esc(dv.name || dv.id) + '</div>' +
+                  '<div class="sub-name">' + esc(dv.name || dv.id) + ' ' + effBadge + '</div>' +
                   '<div class="sub-sub">' + esc(lbl) + ' • ' + esc(dv.id) + (dv.last_seen ? (' • ' + esc(fmtDate(dv.last_seen))) : '') + '</div>' +
                 '</div>' +
-                '<div style="display:flex;align-items:center;gap:4px;">' + onPill +
+                '<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end;">' + onPill + dvSel +
                   '<button class="sec sm" onclick="renameDevice(\'' + esc(dv.id) + '\',\'' + esc(dv.name || '') + '\')" title="Renomear">✎</button>' +
                   '<button class="red sm" onclick="unlinkDevice(\'' + esc(a.id) + '\',\'' + esc(dv.id) + '\')" title="Desvincular">&times;</button>' +
                 '</div>' +
@@ -705,8 +742,21 @@ function loadAccountsDashboard(forceSummary) {
             '▶ Assistindo agora: <b>' + esc(a.watching_now.map(function(w){ return w.title; }).join(', ')) + '</b></div>';
         }
 
+        var acctPm = a.proc_mode || 'auto';
+        var pmSelect = (a.status !== 'revoked')
+          ? '<select style="width:auto;margin:0;padding:4px 8px;font-size:12px;" onchange="setAccountProcMode(\'' + esc(a.id) + '\', this.value)" title="Onde converter / bufferizar streams desta conta">' +
+              '<option value="auto"' + (acctPm === 'auto' ? ' selected' : '') + '>Buffer: Automático</option>' +
+              '<option value="client"' + (acctPm === 'client' ? ' selected' : '') + '>Buffer: Cliente (PC/TV)</option>' +
+              '<option value="server"' + (acctPm === 'server' ? ' selected' : '') + '>Buffer: Servidor (TV)</option>' +
+            '</select>'
+          : '';
+        var pmBadge = acctPm === 'client'
+          ? ' <span class="pill ok">Buffer: Cliente</span>'
+          : (acctPm === 'server' ? ' <span class="pill blue">Buffer: Servidor</span>' : ' <span class="pill">Buffer: Auto</span>');
+
         var actBtns = (a.status !== 'revoked')
-          ? '<button class="sec sm" onclick="renameAccount(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Renomear</button>' +
+          ? pmSelect +
+            '<button class="sec sm" onclick="renameAccount(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Renomear</button>' +
             '<button class="sec sm" onclick="extendAccess(\'' + esc(a.id) + '\',30)">+30d</button>' +
             '<button class="amber sm" onclick="rotateAccess(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Novo Código</button>' +
             '<button class="red sm" onclick="revokeAccess(\'' + esc(a.id) + '\',\'' + esc(a.name) + '\')">Revogar</button>'
@@ -718,6 +768,7 @@ function loadAccountsDashboard(forceSummary) {
               '<div class="acct-title">' + esc(a.name) +
                 ' <span class="pill ' + stCls + '">' + esc(a.status) + '</span>' +
                 ' <span class="pill ' + roleCls + '">' + (a.role === 'admin' ? 'Admin' : 'Família') + '</span>' +
+                pmBadge +
                 ' <span class="pill">⏱ ' + esc(iptv.total_watch_label || '0m') + '</span>' +
                 ' <span class="pill">★ ' + (iptv.favorites_count || 0) + '</span>' +
                 ' <span class="pill">▶ ' + (iptv.resumes_count || 0) + '</span>' +
@@ -747,9 +798,17 @@ function loadAccountsDashboard(forceSummary) {
         .map(function(a){ return '<option value="' + esc(a.id) + '">' + esc(a.name) + ' (' + esc(a.role) + ')</option>'; }).join('');
       unList.innerHTML = unDevs.map(function(u) {
         var ov = u.iptv || {};
+        var uPm = u.proc_mode || '';
         var dataTxt = u.has_data
           ? ('Tempo: ' + esc(ov.total_watch_label || '0m') + ' • Favoritos: ' + (ov.favorites_count || 0) + ' • Onde parou: ' + (ov.resumes_count || 0))
           : 'Sem histórico salvo';
+        var unPmSel = (u.id && u.id !== 'default')
+          ? '<select style="width:auto;margin:0;padding:5px 8px;font-size:12px;" onchange="setDeviceProcMode(\'' + esc(u.id) + '\', this.value)">' +
+              '<option value=""' + (uPm === '' ? ' selected' : '') + '>Buffer: Automático</option>' +
+              '<option value="client"' + (uPm === 'client' ? ' selected' : '') + '>Buffer: Cliente (PC/TV)</option>' +
+              '<option value="server"' + (uPm === 'server' ? ' selected' : '') + '>Buffer: Servidor (TV)</option>' +
+            '</select>'
+          : '';
         return '<div class="item">' +
           '<div>' +
             '<div><b>' + esc(u.name || u.id) + '</b> <span class="pill">' + esc(u.id) + '</span>' +
@@ -759,6 +818,7 @@ function loadAccountsDashboard(forceSummary) {
             '<div class="meta" id="migMsg-' + esc(u.id) + '"></div>' +
           '</div>' +
           '<div class="toolbar">' +
+            unPmSel +
             (activeOpts ? (
               '<select id="migSel-' + esc(u.id) + '" style="width:auto;margin:0;padding:6px 8px;font-size:12px;">' + activeOpts + '</select>' +
               '<button class="sm" onclick="migrateScopeToAccount(\'' + esc(u.id) + '\')">Migrar para Conta</button>'

@@ -74,12 +74,25 @@ def register_current_device():
         account_id=acct_id,
         account_name=acct_name,
     )
+    if payload.get("set_proc_mode") and "proc_mode" in payload:
+        pm_raw = str(payload.get("proc_mode") or "").strip().lower()
+        if pm_raw in ("", "inherit", "auto", "client", "server"):
+            device_scope.set_device_meta(dev_id, proc_mode=("" if pm_raw == "inherit" else pm_raw))
+            dv_fresh = device_scope.get_device(dev_id)
+            if dv_fresh:
+                result["device"] = dv_fresh
+    eff_pm, pm_src = device_scope.resolve_effective_proc_mode(acct_id, dev_id)
     if acct_id:
         try:
             access.touch_token(acct_id, dev_id)
         except Exception:
             pass
-    return jsonify({"ok": True, **result}), 200
+    return jsonify({
+        "ok": True,
+        "effective_proc_mode": eff_pm,
+        "proc_mode_source": pm_src,
+        **result,
+    }), 200
 
 
 @devices_bp.route("/api/device/heartbeat", methods=["POST"])
@@ -234,10 +247,21 @@ def manage_registered_device(dev_id: str):
             pass
         return jsonify({"ok": True, "removed": removed, "device_id": norm}), 200
     payload = request.get_json(silent=True) or {}
-    new_name = str(payload.get("name") or "").strip()
-    if not new_name:
+    new_name = str(payload.get("name") or "").strip() if "name" in payload else None
+    has_pm = "proc_mode" in payload
+    if new_name is not None and not new_name:
         return jsonify({"ok": False, "error": "Informe o nome do dispositivo"}), 400
-    updated = device_scope.set_device_meta(norm, name=new_name)
+    pm_val = None
+    if has_pm:
+        pm_raw = str(payload.get("proc_mode") or "").strip().lower()
+        if pm_raw in ("inherit", "default"):
+            pm_raw = ""
+        if pm_raw not in ("", "auto", "client", "server"):
+            return jsonify({"ok": False, "error": "proc_mode invalido"}), 400
+        pm_val = pm_raw
+    if new_name is None and not has_pm:
+        return jsonify({"ok": False, "error": "Informe o nome ou processamento do dispositivo"}), 400
+    updated = device_scope.set_device_meta(norm, name=new_name, proc_mode=pm_val)
     if not updated:
         return jsonify({"ok": False, "error": "not_found"}), 404
     return jsonify({"ok": True, "device": updated}), 200

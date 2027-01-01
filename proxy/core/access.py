@@ -41,6 +41,14 @@ MAX_DEVICES_PER_TOKEN = 20
 _TOKEN_RE = re.compile(r"^mtv_[A-Za-z0-9_-]{20,120}$")
 _CODE_RE = re.compile(r"^[A-Z0-9]{6,24}$")
 _ROLE_VALUES = ("family", "admin")
+_PROC_MODE_VALUES = ("auto", "client", "server")
+
+
+def normalize_proc_mode(raw: object, default: str = "auto") -> str:
+    val = str(raw or "").strip().lower()
+    if val in _PROC_MODE_VALUES:
+        return val
+    return default
 
 _lock = threading.RLock()
 _last_touch: Dict[str, int] = {}
@@ -231,6 +239,7 @@ def public_record(rec: Dict[str, Any], now: Optional[int] = None) -> Dict[str, A
         "name": rec.get("name", ""),
         "role": rec.get("role", "family"),
         "plan": rec.get("plan", DEFAULT_PLAN),
+        "proc_mode": normalize_proc_mode(rec.get("proc_mode"), "auto"),
         "created_at": int(rec.get("created_at") or 0),
         "expires_at": expires_at,
         "revoked_at": revoked_at,
@@ -255,6 +264,7 @@ def create_token(
     plan: str = DEFAULT_PLAN,
     notes: str = "",
     code: str = "",
+    proc_mode: str = "auto",
 ) -> Dict[str, Any]:
     """Create a token + short access code; return {'token', 'code', 'record'}."""
     clean_name = str(name or "").strip()[:80] or "Convidado"
@@ -262,6 +272,9 @@ def create_token(
     if clean_role not in _ROLE_VALUES:
         raise ValueError("role must be 'family' or 'admin'")
     clean_plan = str(plan or DEFAULT_PLAN).strip()[:40] or DEFAULT_PLAN
+    clean_pm = str(proc_mode or "auto").strip().lower() or "auto"
+    if clean_pm not in _PROC_MODE_VALUES:
+        raise ValueError("proc_mode must be 'auto', 'client', or 'server'")
     try:
         ttl_days = int(days)
     except (TypeError, ValueError):
@@ -280,6 +293,7 @@ def create_token(
             "name": clean_name,
             "role": clean_role,
             "plan": clean_plan,
+            "proc_mode": clean_pm,
             "created_at": now,
             "expires_at": (now + ttl_days * 86400) if ttl_days > 0 else 0,
             "revoked_at": 0,
@@ -442,6 +456,7 @@ def update_token(
     role: Optional[str] = None,
     plan: Optional[str] = None,
     notes: Optional[str] = None,
+    proc_mode: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Update mutable metadata on an existing access account."""
     tid = str(token_id or "").strip()
@@ -466,6 +481,11 @@ def update_token(
             rec["plan"] = str(plan).strip()[:40] or DEFAULT_PLAN
         if notes is not None:
             rec["notes"] = str(notes).strip()[:200]
+        if proc_mode is not None:
+            clean_pm = str(proc_mode or "auto").strip().lower() or "auto"
+            if clean_pm not in _PROC_MODE_VALUES:
+                raise ValueError("proc_mode must be 'auto', 'client', or 'server'")
+            rec["proc_mode"] = clean_pm
         _save_store_locked(store)
         return public_record(rec)
 

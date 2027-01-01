@@ -175,6 +175,66 @@ class DeviceScopeTests(unittest.TestCase):
         )
         self.assertEqual(r_keep.get_json()["device"]["name"], "Notebook Sala")
 
+    def test_account_and_device_proc_mode_override_hierarchy_and_sync(self):
+        from core import access
+        from server import app
+
+        adm = access.create_token("Alan", role="admin", proc_mode="client")
+        fam = access.create_token("Irmao", role="family", proc_mode="server")
+        device_scope.register_device("web-pc-1", client="web", account_id=adm["record"]["id"])
+        device_scope.register_device("tv-sala-1", client="tv", account_id=adm["record"]["id"])
+
+        # Web device inherits account proc_mode='client'
+        self.assertEqual(
+            device_scope.resolve_effective_proc_mode(adm["record"]["id"], "web-pc-1"),
+            ("client", "account"),
+        )
+        # Explicit device override wins over account setting
+        device_scope.set_device_meta("tv-sala-1", proc_mode="server")
+        self.assertEqual(
+            device_scope.resolve_effective_proc_mode(adm["record"]["id"], "tv-sala-1"),
+            ("server", "device"),
+        )
+        # Clearing device override reverts to account inheritance
+        device_scope.set_device_meta("tv-sala-1", proc_mode="")
+        self.assertEqual(
+            device_scope.resolve_effective_proc_mode(adm["record"]["id"], "tv-sala-1"),
+            ("client", "account"),
+        )
+
+        # Admin endpoints update account & device proc_mode cleanly and /status reports it
+        adm_sess, _ = access.make_session(adm["record"])
+        with app.test_client() as client:
+            client.set_cookie(access.COOKIE_NAME, adm_sess, domain="127.0.0.1")
+            r_tok = client.patch(
+                f"/api/access/tokens/{fam['record']['id']}",
+                base_url="http://127.0.0.1:7833",
+                json={"proc_mode": "client"},
+            )
+            self.assertEqual(r_tok.status_code, 200)
+            self.assertEqual(r_tok.get_json()["record"]["proc_mode"], "client")
+
+            r_dev = client.patch(
+                "/api/devices/tv-sala-1",
+                base_url="http://127.0.0.1:7833",
+                json={"proc_mode": "server"},
+            )
+            self.assertEqual(r_dev.status_code, 200)
+            self.assertEqual(r_dev.get_json()["device"]["proc_mode"], "server")
+
+            r_st = client.get("/status?device=tv-sala-1", base_url="http://127.0.0.1:7833")
+            self.assertEqual(r_st.status_code, 200)
+            self.assertEqual(r_st.get_json().get("proc_mode"), "server")
+            self.assertEqual(r_st.get_json().get("proc_mode_source"), "device")
+
+            r_acc = client.get("/api/access/accounts", base_url="http://127.0.0.1:7833")
+            self.assertEqual(r_acc.status_code, 200)
+            by_id = {a["id"]: a for a in r_acc.get_json()["accounts"]}
+            self.assertEqual(by_id[fam["record"]["id"]]["proc_mode"], "client")
+            tv_dev = next(d for d in by_id[adm["record"]["id"]]["devices"] if d["id"] == "tv-sala-1")
+            self.assertEqual(tv_dev["proc_mode"], "server")
+            self.assertEqual(tv_dev["effective_proc_mode"], "server")
+
 
 if __name__ == "__main__":
     unittest.main()

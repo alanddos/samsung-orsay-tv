@@ -552,8 +552,17 @@ def admin_tokens_collection():
     plan = str(payload.get("plan") or access.DEFAULT_PLAN).strip()
     notes = str(payload.get("notes") or "").strip()
     custom_code = str(payload.get("code") or "").strip()
+    proc_mode = str(payload.get("proc_mode") or "auto").strip().lower() or "auto"
     try:
-        created = access.create_token(name=name, days=days, role=role, plan=plan, notes=notes, code=custom_code)
+        created = access.create_token(
+            name=name,
+            days=days,
+            role=role,
+            plan=plan,
+            notes=notes,
+            code=custom_code,
+            proc_mode=proc_mode,
+        )
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
     base_url = str(payload.get("base_url") or "").strip()
@@ -648,10 +657,13 @@ def admin_accounts_summary():
             claimed_devices.add(did)
             dv = dev_map.get(did)
             if dv:
+                dv_pm = device_scope.normalize_device_proc_mode(dv.get("proc_mode"))
                 devices_out.append({
                     "id": did,
                     "name": dv.get("name") or did,
                     "client": dv.get("client") or ("tv" if did.startswith("tv-") else "web"),
+                    "proc_mode": dv_pm,
+                    "effective_proc_mode": device_scope.resolve_effective_proc_mode(tid, did)[0],
                     "online": bool(dv.get("online")),
                     "last_seen": int(dv.get("last_seen") or 0),
                     "created_at": int(dv.get("created_at") or 0),
@@ -661,6 +673,8 @@ def admin_accounts_summary():
                     "id": did,
                     "name": "TV" if did.startswith("tv-") else ("Navegador" if did.startswith("web-") else did),
                     "client": "tv" if did.startswith("tv-") else ("web" if did.startswith("web-") else ""),
+                    "proc_mode": "",
+                    "effective_proc_mode": device_scope.resolve_effective_proc_mode(tid, did)[0],
                     "online": False,
                     "last_seen": 0,
                     "created_at": 0,
@@ -700,6 +714,7 @@ def admin_accounts_summary():
             "id": scope_id,
             "name": (dv.get("name") if dv else "Legado (Padrão)") or scope_id,
             "client": (dv.get("client") if dv else "legacy") or "",
+            "proc_mode": device_scope.normalize_device_proc_mode((dv or {}).get("proc_mode")),
             "online": bool(dv.get("online")) if dv else False,
             "last_seen": int(dv.get("last_seen") or 0) if dv else 0,
             "has_data": has_data,
@@ -739,6 +754,7 @@ def admin_manage_token(tid: str):
             role=payload.get("role"),
             plan=payload.get("plan"),
             notes=payload.get("notes"),
+            proc_mode=payload.get("proc_mode"),
         )
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400

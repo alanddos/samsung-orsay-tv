@@ -295,11 +295,18 @@ def resolve_iptv():
     start_sec = _parse_float(payload.get("start_sec"), 0.0, 0.0, 86400.0)
 
     payload_is_vod = _parse_bool(payload.get("is_vod"))
-    proc_mode = clean_text(payload.get("proc_mode") or "auto", 16, "auto").lower()
-    if proc_mode not in ("auto", "client", "server"):
-        proc_mode = "auto"
+    hint_pm = clean_text(payload.get("proc_mode") or "auto", 16, "auto").lower()
+    if hint_pm not in ("auto", "client", "server"):
+        hint_pm = "auto"
+    proc_mode, _ = device_scope.resolve_effective_proc_mode(
+        account_id=acct_id,
+        device_id=device_id,
+        client_hint=hint_pm,
+    )
     is_tv = bool(device_id.startswith("tv-") or client == "tv")
     allow_hevc = bool(is_tv or _parse_bool(payload.get("hevc")))
+    if proc_mode == "server" and client not in ("tizen",) and not device_id.startswith("tv-"):
+        allow_hevc = False
     chosen, sources, is_vod, proxy_native_vod, swap_reason = _classify_sources(
         url, name, start_sec, is_vod_hint=payload_is_vod, is_tv=is_tv, allow_hevc=allow_hevc
     )
@@ -315,6 +322,7 @@ def resolve_iptv():
             "offload": False,
             "mode": "proxy",
             "reason": reason,
+            "proc_mode": proc_mode,
             "sources": [],
             "proxy_url": _build_proxy_url(
                 url,

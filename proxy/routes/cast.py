@@ -17,10 +17,15 @@ Provides network endpoints for the mobile casting controller and TV client:
 """
 import os
 import subprocess
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, g, jsonify, request
 
 from core.cast_manager import get_cast_manager, list_cast_managers
-from core.device_scope import DEFAULT_DEVICE_ID, device_from_request, resolve_device_id
+from core.device_scope import (
+    DEFAULT_DEVICE_ID,
+    device_from_request,
+    resolve_device_id,
+    resolve_effective_proc_mode,
+)
 from core.channel_health import health_registry, stream_tracker
 from core import remote_control
 from core.process import get_ffmpeg_binary, kill_process
@@ -287,6 +292,11 @@ def status():
     cmds, latest_seq = remote_control.poll_commands(dev_id, ack_seq=ack_seq)
     state["remote_commands"] = cmds
     state["remote_cmd_seq"] = latest_seq
+    tok = getattr(g, "access_token", None)
+    acct_id = str(tok.get("id") or "").strip() if isinstance(tok, dict) else ""
+    eff_pm, pm_src = resolve_effective_proc_mode(account_id=acct_id, device_id=dev_id)
+    state["proc_mode"] = eff_pm
+    state["proc_mode_source"] = pm_src
     return jsonify(state), 200
 
 

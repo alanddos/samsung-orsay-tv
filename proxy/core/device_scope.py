@@ -303,8 +303,13 @@ def touch_device(device_id: str, client: str = "", account_id: str = "", account
         _last_touch[dev] = now
 
 
-def set_device_meta(device_id: str, name: Optional[str] = None, clear_account: bool = False) -> Optional[Dict[str, Any]]:
-    """Update device display name or clear its account association."""
+def set_device_meta(
+    device_id: str,
+    name: Optional[str] = None,
+    clear_account: bool = False,
+    proc_mode: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update device display name, account binding, or processing mode."""
     dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
     if dev == DEFAULT_DEVICE_ID:
         return None
@@ -320,8 +325,64 @@ def set_device_meta(device_id: str, name: Optional[str] = None, clear_account: b
         if clear_account:
             rec.pop("account_id", None)
             rec.pop("account_name", None)
+        if proc_mode is not None:
+            pm = normalize_device_proc_mode(proc_mode)
+            if pm:
+                rec["proc_mode"] = pm
+            else:
+                rec.pop("proc_mode", None)
         _save_registry_locked(reg)
         return dict(rec)
+
+
+_DEVICE_PROC_MODE_VALUES = ("auto", "client", "server")
+
+
+def normalize_device_proc_mode(raw: object) -> str:
+    """Return 'auto'|'client'|'server' for an explicit device setting, else '' (inherit)."""
+    val = str(raw or "").strip().lower()
+    if val in _DEVICE_PROC_MODE_VALUES:
+        return val
+    return ""
+
+
+def resolve_effective_proc_mode(
+    account_id: str = "",
+    device_id: str = "",
+    client_hint: str = "",
+) -> Tuple[str, str]:
+    """Resolve effective processing/buffer mode: (mode, source).
+
+    Precedence:
+      1) Per-device override set on the server ('device')
+      2) Account-level setting ('account') when client/server
+      3) Client's own preference hint ('local') when client/server
+      4) 'auto' ('default')
+    """
+    dev = normalize_device_id(device_id, DEFAULT_DEVICE_ID)
+    if dev != DEFAULT_DEVICE_ID:
+        dv = get_device(dev)
+        dev_pm = normalize_device_proc_mode((dv or {}).get("proc_mode"))
+        if dev_pm:
+            return dev_pm, "device"
+        if not account_id and dv:
+            account_id = str(dv.get("account_id") or "").strip()
+
+    acct_id = str(account_id or "").strip()
+    if acct_id:
+        try:
+            from core import access
+            tok = access.get_token(acct_id)
+        except Exception:
+            tok = None
+        acct_pm = normalize_device_proc_mode((tok or {}).get("proc_mode"))
+        if acct_pm in ("client", "server"):
+            return acct_pm, "account"
+
+    hint_pm = normalize_device_proc_mode(client_hint)
+    if hint_pm in ("client", "server"):
+        return hint_pm, "local"
+    return "auto", "default"
 
 
 def _authenticated_account_profile() -> str:

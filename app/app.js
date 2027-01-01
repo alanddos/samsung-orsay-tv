@@ -639,10 +639,17 @@ var Main = {
         var cur = String(this.procMode || "auto").toLowerCase();
         var next = (cur === "auto") ? "client" : (cur === "client" ? "server" : "auto");
         this.procMode = next;
+        this._procModeServerControlled = true;
         try { writePrefKey("meutv_proc_mode", next); } catch (e) {}
         this._hevcOk = null;
         this.showVolToast("Processamento: " + this.getProcModeLabel(next));
         logToPC("proc_mode=" + next);
+        this.xhrPost(PROXY_URL + "/api/device/register", {
+            device_id: getDeviceId(),
+            client: (typeof IS_TIZEN !== "undefined" && IS_TIZEN) ? "tizen" : (IS_WEB_PREVIEW ? "web" : "tv"),
+            proc_mode: next,
+            set_proc_mode: true
+        }, function() {});
         if (this.view !== "player" || !this.isPlaying || this.castMode || !this.currentStreamUrl) return;
         var pos = this.isLiveChannel() ? 0 : this.getVodResumePosition();
         this._disableOffloadForCurrent = false;
@@ -654,6 +661,42 @@ var Main = {
             true,
             pos
         );
+    },
+
+    syncServerProcMode: function(mode, source) {
+        var m = String(mode || "").toLowerCase();
+        var s = String(source || "").toLowerCase();
+        if (m !== "auto" && m !== "client" && m !== "server") return;
+        if (s === "device" || s === "account") {
+            this._procModeServerControlled = true;
+        } else if (!this._procModeServerControlled) {
+            return;
+        } else if (s === "default") {
+            this._procModeServerControlled = false;
+        } else {
+            return;
+        }
+        if (m === this.procMode) return;
+        this.procMode = m;
+        this._hevcOk = null;
+        try { writePrefKey("meutv_proc_mode", m); } catch (e) {}
+        logToPC("proc_mode_sync=" + m + " src=" + s);
+        if (typeof UI !== "undefined" && UI.screen === "settings" && UI.settings && UI.settings.tab === "iptv" && UI.renderSettingsPanel) {
+            UI.renderSettingsPanel();
+        }
+        if (this.view === "player" && this.isPlaying && !this.castMode && this.currentStreamUrl) {
+            var pos = this.isLiveChannel() ? 0 : this.getVodResumePosition();
+            this._disableOffloadForCurrent = false;
+            this.showVolToast("Processamento: " + this.getProcModeLabel(m));
+            this.openPlayer(
+                this.currentStreamBadge,
+                this.currentStreamTitle,
+                this.currentStreamUrl,
+                this.currentChannelMeta,
+                true,
+                pos
+            );
+        }
     },
 
     initAudio: function() {
@@ -1519,13 +1562,22 @@ var Main = {
     },
 
     registerDevice: function() {
+        var self = this;
         var payload = {
             device_id: getDeviceId(),
-            client: IS_WEB_PREVIEW ? "web" : "tv",
+            client: (typeof IS_TIZEN !== "undefined" && IS_TIZEN) ? "tizen" : (IS_WEB_PREVIEW ? "web" : "tv"),
             default_name: detectDeviceLabel(),
             claim_legacy: true
         };
-        this.xhrPost(PROXY_URL + "/api/device/register", payload, function(st, txt) {});
+        this.xhrPost(PROXY_URL + "/api/device/register", payload, function(st, txt) {
+            if (st !== 200 || !txt) return;
+            try {
+                var d = JSON.parse(txt);
+                if (d && d.effective_proc_mode) {
+                    self.syncServerProcMode(d.effective_proc_mode, d.proc_mode_source || "");
+                }
+            } catch (e) {}
+        });
     },
 
     syncYtHistoryFromServer: function() {
@@ -6386,8 +6438,11 @@ var Main = {
         var self = this;
         var startedAt = new Date().getTime();
         var readySince = 0;
-        var targetSec = this._mseSession ? 6.0 : 4.5;
-        var maxWaitMs = this._mseSession ? 9000 : 5200;
+        var is4kVod = (String(qual || "").toUpperCase().indexOf("4K") !== -1) ||
+            /4K|UHD|2160/i.test(String(title || this.currentStreamTitle || ""));
+        var targetSec = is4kVod ? (this._mseSession ? 9.5 : 8.5) : (this._mseSession ? 6.0 : 4.5);
+        var maxWaitMs = is4kVod ? 15000 : (this._mseSession ? 9000 : 5200);
+        var maxTotalMs = Math.max(14000, maxWaitMs + 5000);
         this._vodPrebufPending = true;
         function step() {
             var vid = self.videoEl;
@@ -6425,7 +6480,7 @@ var Main = {
             } catch (eb) {}
             var ready = (vid.readyState || 0);
             var readyElapsed = nowTs - readySince;
-            if ((ready >= 2 && ahead >= targetSec) || (!self._mseSession && ready >= 4) || readyElapsed >= maxWaitMs || totalElapsed >= 14000) {
+            if ((ready >= 2 && ahead >= targetSec) || (!self._mseSession && ready >= 4) || readyElapsed >= maxWaitMs || totalElapsed >= maxTotalMs) {
                 self._vodPrebufPending = false;
                 if (self.isPaused) {
                     if (self.view === "player" && !self._pauseBufferBusy) self.startPausedBufferFill();
@@ -9148,6 +9203,9 @@ var Main = {
                     }
                     if (data.app_version) {
                         self.onAppVersionSignal(data.app_version, data.app_event || "");
+                    }
+                    if (data.proc_mode) {
+                        self.syncServerProcMode(data.proc_mode, data.proc_mode_source || "");
                     }
                     var statusDev = String(data.device_id || "");
                     var castStateMatches = !statusDev || (statusDev === getDeviceId());
