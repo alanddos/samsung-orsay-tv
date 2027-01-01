@@ -96,9 +96,17 @@ def _connect(path: Optional[Path] = None) -> sqlite3.Connection:
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=15000")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    for attempt in range(4):
+        try:
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            break
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt >= 3:
+                conn.close()
+                raise
+            time.sleep(0.05 * (attempt + 1))
     return conn
 
 
@@ -106,14 +114,39 @@ _SCHEMA_READY: set = set()
 
 
 def ensure_schema(path: Optional[Path] = None) -> None:
-    target = str(Path(path) if path else db_path())
+    target_path = Path(path) if path else db_path()
+    target = str(target_path)
     if target in _SCHEMA_READY:
         return
     with _SCHEMA_LOCK:
         if target in _SCHEMA_READY:
             return
+        if target_path.is_file() and target_path.stat().st_size > 0:
+            try:
+                with _connect(path) as conn:
+                    meta_rows = {
+                        str(r[0]): str(r[1])
+                        for r in conn.execute(
+                            "SELECT key, value FROM meta "
+                            "WHERE key IN ('schema_version', 'metadata_version')"
+                        ).fetchall()
+                    }
+                    idx_row = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' "
+                        "AND name='idx_channels_priority_name_nocase'"
+                    ).fetchone()
+                    if (
+                        meta_rows.get("schema_version") == str(SCHEMA_VERSION)
+                        and meta_rows.get("metadata_version") == str(_METADATA_VERSION)
+                        and idx_row
+                    ):
+                        _SCHEMA_READY.add(target)
+                        return
+            except sqlite3.Error:
+                pass
         with _connect(path) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=2000")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -386,6 +419,10 @@ def ensure_schema(path: Optional[Path] = None) -> None:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_channels_year ON channels(active, year)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_priority_name_nocase "
+                "ON channels(active, priority, name COLLATE NOCASE)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_channels_epg ON channels(active, group_name) WHERE tvg_id <> ''"
@@ -1258,6 +1295,7 @@ _VOD_HOST_FAIL_STREAK: Dict[Tuple[str, int, str], Tuple[float, set]] = {}
 _VOD_HOST_VERIFIED_AT: Dict[Tuple[str, int, str], float] = {}
 _HOST_LOCK = threading.Lock()
 _QUERY_CACHE_TTL = 20.0
+_STATS_TTL = 60.0
 _FACETS_TTL = 300.0
 _FILTERED_CATS_TTL = 120.0
 _BASE_FACETS_TTL = 86400.0
@@ -2185,7 +2223,7 @@ def invalidate_facets_cache() -> None:
 def stats(path: Optional[Path] = None) -> Dict[str, int]:
     key = str(path or db_path())
     cached = _STATS_CACHE.get(key)
-    if cached and (time.time() - cached[0]) < _QUERY_CACHE_TTL:
+    if cached and (time.time() - cached[0]) < _STATS_TTL:
         return cached[1]
     if not db_exists(path):
         result = {
@@ -2202,13 +2240,13 @@ def stats(path: Optional[Path] = None) -> Dict[str, int]:
             total = conn.execute(
                 "SELECT COUNT(*) FROM channels WHERE active=1"
             ).fetchone()
-            # Health rows are only a few thousand even in a 600k channel catalog,
-            # so aggregate them separately instead of joining every channel.
+            # Drive the join from channel_health (~few thousand rows) via CROSS JOIN
+            # so SQLite never scans all 600k+ channels just to count status totals.
             rows = conn.execute(
                 """
                 SELECT h.status, COUNT(*)
                 FROM channel_health h
-                JOIN channels c ON c.id=h.channel_id
+                CROSS JOIN channels c ON c.id=h.channel_id
                 WHERE c.active=1
                 GROUP BY h.status
                 """
@@ -3876,11 +3914,37 @@ def list_channels(
                 params + [limit, offset],
             ).fetchall()
         else:
-            if skip_total and not rm_join:
+            unfiltered_host_only = bool(
+                skip_total
+                and not rm_join
+                and not (cat and cat.lower() != "todas")
+                and not qf
+                and not mclauses
+            )
+            if unfiltered_host_only and host_clauses:
+                union_dead = sorted(
+                    {str(h) for h in dead_hosts if h}
+                    | {str(h) for vs in dead_vod_hosts.values() for h in (vs or ()) if h}
+                )
+                raw_row = conn.execute("SELECT COUNT(*) FROM channels WHERE active=1").fetchone()
+                raw_cnt = int(raw_row[0]) if raw_row else 0
+                if union_dead:
+                    uph = ",".join("?" for _ in union_dead)
+                    bad_row = conn.execute(
+                        f"SELECT COUNT(*) FROM channels c WHERE c.active=1 "
+                        f"AND c.host IN ({uph}) AND NOT ({' AND '.join(host_clauses)})",
+                        union_dead + list(host_params),
+                    ).fetchone()
+                    bad_cnt = int(bad_row[0]) if bad_row else 0
+                else:
+                    bad_cnt = 0
+                total = max(0, raw_cnt - bad_cnt)
+            elif skip_total and not rm_join:
                 total_row = conn.execute(
                     f"SELECT COUNT(*) FROM channels c WHERE {' AND '.join(simple_clauses)}",
                     simple_params,
                 ).fetchone()
+                total = int(total_row[0]) if total_row else 0
             else:
                 total_row = conn.execute(
                     f"""
@@ -3890,7 +3954,7 @@ def list_channels(
                     """,
                     params,
                 ).fetchone()
-            total = int(total_row[0]) if total_row else 0
+                total = int(total_row[0]) if total_row else 0
             if fast_order and not rm_join:
                 # Only touch a small candidate pool with the health join. The base
                 # query uses idx_channels_group/idx_channels_priority_name and

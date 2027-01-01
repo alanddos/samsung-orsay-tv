@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -43,6 +44,7 @@ _EP_AFTER_TAG_RE = re.compile(
     re.I,
 )
 _GENERIC_EP_SUB_RE = re.compile(r"^(?:ep\.?|epis[oó]dio|episode)\s*\d+$", re.I)
+_EXPAND_DB_WRITE_LOCK = threading.Lock()
 _YT_ID_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/embed/|/shorts/|^)([A-Za-z0-9_-]{11})(?:$|[?&#/])")
 _YEAR_DATE_RE = re.compile(r"\b(19[2-9]\d|20[0-3]\d)\b")
 _XTREAM_UA = "IPTVSmartersPlayer"
@@ -568,11 +570,15 @@ def expand_stub_url(
                     ).fetchone()[0]
                     if int(cnt_active or 0) > 0:
                         if int(stub.get("active") or 0) == 1 and rec_first and rec_first != url:
-                            conn.execute(
-                                "UPDATE channels SET active=0, updated_at=? WHERE url=?",
-                                (now, url),
-                            )
-                            conn.commit()
+                            try:
+                                with _EXPAND_DB_WRITE_LOCK:
+                                    conn.execute(
+                                        "UPDATE channels SET active=0, updated_at=? WHERE url=?",
+                                        (now, url),
+                                    )
+                                    conn.commit()
+                            except sqlite3.OperationalError:
+                                pass
                         return {
                             "expanded": False,
                             "already": True,
@@ -591,106 +597,109 @@ def expand_stub_url(
         with _PROBE_INFO_CACHE_LOCK:
             cached_bundle = _SERIES_BUNDLE_CACHE.get((host_key, str(series_id)))
             show_info = dict(cached_bundle[1].get("info") or {}) if cached_bundle else {}
-        with catalog_db._connect(path) as conn:
-            if not eps:
+        try:
+            with _EXPAND_DB_WRITE_LOCK, catalog_db._connect(path) as conn:
+                if not eps:
+                    conn.execute(
+                        """
+                        INSERT INTO xtream_series_expanded(host, series_id, expanded_at, ep_count, status, first_ep_url)
+                        VALUES(?, ?, ?, 0, 'empty', '')
+                        ON CONFLICT(host, series_id) DO UPDATE SET
+                            expanded_at=excluded.expanded_at, ep_count=0, status='empty', first_ep_url=''
+                        """,
+                        (host_only, str(series_id), now),
+                    )
+                    conn.commit()
+                    return {"expanded": False, "ep_count": 0, "first_url": ""}
+
+                # Re-read stub fields inside transaction so concurrent updates stay safe.
+                stub = _load_full_channel_row(conn, url)
+                if not stub:
+                    return None
+                base_show = catalog_db.series_show_key(stub.get("name") or "") or str(
+                    stub.get("name") or ""
+                ).strip()
+                group_name = str(stub.get("group_name") or "Séries")
+                raw_group = str(stub.get("raw_group") or group_name)
+                stub_logo = str(stub.get("logo") or "")
+                source_key = str(stub.get("source_key") or "")
+                source_name = str(stub.get("source_name") or "")
+                priority = int(stub.get("priority") or 0)
+                audio = str(stub.get("audio") or "")
+                codec = str(stub.get("codec") or "")
+                year = int(stub.get("year") or 0)
+                genre = str(stub.get("genre") or "")
+                quality = str(stub.get("quality") or "Auto")
+                height = int(stub.get("height") or 0)
+                host_col = str(stub.get("host") or host_only)
+                port_col = int(stub.get("port") or 80)
+
+                show_year = int(show_info.get("year") or year or 0)
+                batch: List[Tuple[Any, ...]] = []
+                ep_urls: set = set()
+                for ep in eps:
+                    sn = int(ep["season"])
+                    en = int(ep["episode"])
+                    sub = _extract_episode_subtitle(ep.get("title") or "", base_show)
+                    ep_name = f"{base_show} S{sn:02d}E{en:02d}" + (f" - {sub}" if sub else "")
+                    ep_url = str(ep["url"])
+                    ep_urls.add(ep_url)
+                    ep_logo = str(ep.get("logo") or "") or stub_logo
+                    ep_year = int(ep.get("year") or show_year or 0)
+                    batch.append(
+                        (
+                            channel_id_for_url(ep_url),
+                            ep_url,
+                            ep_name,
+                            catalog_db.norm_text(ep_name),
+                            catalog_db.channel_group_key(ep_name, group_name),
+                            group_name,
+                            raw_group,
+                            quality,
+                            height,
+                            ep_logo,
+                            "",
+                            source_key,
+                            source_name,
+                            "vod",
+                            "series",
+                            audio,
+                            codec,
+                            ep_year,
+                            genre,
+                            priority,
+                            host_col,
+                            port_col,
+                            now,
+                            now,
+                        )
+                    )
+
+                catalog_db._batch_upsert(conn, batch)
+                was_active = int(stub.get("active") or 0) == 1
+                deactivated = 0
+                if was_active and url not in ep_urls:
+                    conn.execute(
+                        "UPDATE channels SET active=0, updated_at=? WHERE url=?",
+                        (now, url),
+                    )
+                    deactivated = 1
+                first_ep_url = str(eps[0]["url"])
                 conn.execute(
                     """
                     INSERT INTO xtream_series_expanded(host, series_id, expanded_at, ep_count, status, first_ep_url)
-                    VALUES(?, ?, ?, 0, 'empty', '')
+                    VALUES(?, ?, ?, ?, 'ok', ?)
                     ON CONFLICT(host, series_id) DO UPDATE SET
-                        expanded_at=excluded.expanded_at, ep_count=0, status='empty', first_ep_url=''
+                        expanded_at=excluded.expanded_at,
+                        ep_count=excluded.ep_count,
+                        status='ok',
+                        first_ep_url=excluded.first_ep_url
                     """,
-                    (host_only, str(series_id), now),
+                    (host_only, str(series_id), now, len(eps), first_ep_url),
                 )
                 conn.commit()
-                return {"expanded": False, "ep_count": 0, "first_url": ""}
-
-            # Re-read stub fields inside transaction so concurrent updates stay safe.
-            stub = _load_full_channel_row(conn, url)
-            if not stub:
-                return None
-            base_show = catalog_db.series_show_key(stub.get("name") or "") or str(
-                stub.get("name") or ""
-            ).strip()
-            group_name = str(stub.get("group_name") or "Séries")
-            raw_group = str(stub.get("raw_group") or group_name)
-            stub_logo = str(stub.get("logo") or "")
-            source_key = str(stub.get("source_key") or "")
-            source_name = str(stub.get("source_name") or "")
-            priority = int(stub.get("priority") or 0)
-            audio = str(stub.get("audio") or "")
-            codec = str(stub.get("codec") or "")
-            year = int(stub.get("year") or 0)
-            genre = str(stub.get("genre") or "")
-            quality = str(stub.get("quality") or "Auto")
-            height = int(stub.get("height") or 0)
-            host_col = str(stub.get("host") or host_only)
-            port_col = int(stub.get("port") or 80)
-
-            show_year = int(show_info.get("year") or year or 0)
-            batch: List[Tuple[Any, ...]] = []
-            ep_urls: set = set()
-            for ep in eps:
-                sn = int(ep["season"])
-                en = int(ep["episode"])
-                sub = _extract_episode_subtitle(ep.get("title") or "", base_show)
-                ep_name = f"{base_show} S{sn:02d}E{en:02d}" + (f" - {sub}" if sub else "")
-                ep_url = str(ep["url"])
-                ep_urls.add(ep_url)
-                ep_logo = str(ep.get("logo") or "") or stub_logo
-                ep_year = int(ep.get("year") or show_year or 0)
-                batch.append(
-                    (
-                        channel_id_for_url(ep_url),
-                        ep_url,
-                        ep_name,
-                        catalog_db.norm_text(ep_name),
-                        catalog_db.channel_group_key(ep_name, group_name),
-                        group_name,
-                        raw_group,
-                        quality,
-                        height,
-                        ep_logo,
-                        "",
-                        source_key,
-                        source_name,
-                        "vod",
-                        "series",
-                        audio,
-                        codec,
-                        ep_year,
-                        genre,
-                        priority,
-                        host_col,
-                        port_col,
-                        now,
-                        now,
-                    )
-                )
-
-            catalog_db._batch_upsert(conn, batch)
-            was_active = int(stub.get("active") or 0) == 1
-            deactivated = 0
-            if was_active and url not in ep_urls:
-                conn.execute(
-                    "UPDATE channels SET active=0, updated_at=? WHERE url=?",
-                    (now, url),
-                )
-                deactivated = 1
-            first_ep_url = str(eps[0]["url"])
-            conn.execute(
-                """
-                INSERT INTO xtream_series_expanded(host, series_id, expanded_at, ep_count, status, first_ep_url)
-                VALUES(?, ?, ?, ?, 'ok', ?)
-                ON CONFLICT(host, series_id) DO UPDATE SET
-                    expanded_at=excluded.expanded_at,
-                    ep_count=excluded.ep_count,
-                    status='ok',
-                    first_ep_url=excluded.first_ep_url
-                """,
-                (host_only, str(series_id), now, len(eps), first_ep_url),
-            )
-            conn.commit()
+        except sqlite3.OperationalError:
+            return None
 
         rich_entries = _build_rich_entries_from_bundle(
             base_show,

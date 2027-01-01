@@ -803,6 +803,22 @@ class CatalogSearchTests(unittest.TestCase):
         self.assertEqual(res_legacy["total"], 3)
         self.assertEqual(len(res_legacy["channels"]), 3)
 
+        # Schema fast-path recognizes idx_channels_priority_name_nocase without running DDL write lock
+        from unittest import mock
+        catalog_db._SCHEMA_READY.discard(str(dedupe_db))
+        with mock.patch("core.catalog_db._backfill_metadata_if_needed") as mock_bf:
+            catalog_db.ensure_schema(dedupe_db)
+            mock_bf.assert_not_called()
+        with catalog_db._connect(dedupe_db) as conn:
+            plan = [
+                str(r[3])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT c.id FROM channels c "
+                    "WHERE c.active=1 ORDER BY c.priority ASC, c.name COLLATE NOCASE ASC LIMIT 1"
+                ).fetchall()
+            ]
+        self.assertTrue(any("idx_channels_priority_name_nocase" in p for p in plan), plan)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -120,7 +120,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div class="header" style="margin-bottom:8px;">
         <div class="card-title" style="margin:0;">Assistindo Agora (Ao Vivo &amp; VOD)</div>
-        <button class="sec sm" onclick="loadAccountsDashboard()">Atualizar</button>
+        <button class="sec sm" onclick="loadAccountsDashboard(true)">Atualizar</button>
       </div>
       <div id="liveViewersBox" class="meta">Carregando atividade ao vivo...</div>
     </div>
@@ -130,7 +130,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
         <div class="card-title" style="margin:0;">Contas &amp; Códigos de Acesso</div>
         <div class="toolbar">
           <button class="green sm" onclick="toggleCreateAccount()">+ Nova Conta</button>
-          <button class="sec sm" onclick="loadAccountsDashboard()">Atualizar</button>
+          <button class="sec sm" onclick="loadAccountsDashboard(true)">Atualizar</button>
         </div>
       </div>
 
@@ -347,6 +347,10 @@ var _logKind = 'proxy';
 var _sysSnapshot = null;
 var _reconnecting = false;
 var _accountsCache = [];
+var _accInFlight = false;
+var _m3uInFlight = false;
+var _sysInFlight = false;
+var _lastKpiSummaryTs = 0;
 
 function esc(str) {
   return String(str == null ? '' : str)
@@ -615,7 +619,19 @@ function renderLiveViewers(viewers) {
   }).join('');
 }
 
-function loadAccountsDashboard() {
+function loadKpiChannelsTotal(force) {
+  var now = Date.now();
+  if (!force && _lastKpiSummaryTs && (now - _lastKpiSummaryTs) < 30000) return;
+  _lastKpiSummaryTs = now;
+  fetch('/api/iptv/summary').then(function(r){ return r.json(); }).then(function(c){
+    var el = document.getElementById('kpiChannels');
+    if (el && c && c.total != null) el.textContent = String(c.total);
+  }).catch(function(){});
+}
+
+function loadAccountsDashboard(forceSummary) {
+  if (_accInFlight && !forceSummary) return;
+  _accInFlight = true;
   fetch('/api/access/accounts').then(function(r){ return r.json(); }).then(function(d){
     if (!d || !d.ok) return;
     _accountsCache = d.accounts || [];
@@ -751,12 +767,11 @@ function loadAccountsDashboard() {
         '</div>';
       }).join('');
     }
-  }).catch(function(){});
+  }).catch(function(){}).finally(function(){
+    _accInFlight = false;
+  });
 
-  fetch('/api/iptv/channels?limit=1').then(function(r){ return r.json(); }).then(function(c){
-    var el = document.getElementById('kpiChannels');
-    if (el && c && c.total != null) el.textContent = String(c.total);
-  }).catch(function(){});
+  loadKpiChannelsTotal(!!forceSummary);
 }
 
 function api(path, method, body) {
@@ -895,7 +910,9 @@ function refreshYtFeedNow() {
 }
 
 function loadM3uInfo() {
-  fetch('/api/iptv/channels?limit=1').then(r => r.json()).then(d => {
+  if (_m3uInFlight) return;
+  _m3uInFlight = true;
+  fetch('/api/iptv/summary').then(r => r.json()).then(d => {
     var box = document.getElementById('m3uSources');
     var srcs = d.sources || [];
     var stats = d.stats || {};
@@ -910,7 +927,9 @@ function loadM3uInfo() {
     ).join('');
     window._m3uSources = srcs;
     box.innerHTML = html;
-  }).catch(() => {});
+  }).catch(() => {}).finally(() => {
+    _m3uInFlight = false;
+  });
   refreshCleanup();
   loadIptvFavorites();
   loadPlaylistSync();
@@ -1168,6 +1187,8 @@ function clearM3u() {
 }
 
 function refreshSystem() {
+  if (_sysInFlight) return;
+  _sysInFlight = true;
   fetch('/api/system/status').then(r => r.json()).then(d => {
     _sysSnapshot = d;
     var pill = document.getElementById('envPill');
@@ -1261,6 +1282,8 @@ function refreshSystem() {
     var pill = document.getElementById('envPill');
     pill.className = 'pill off';
     pill.textContent = 'Offline / Reconectando';
+  }).finally(() => {
+    _sysInFlight = false;
   });
 }
 

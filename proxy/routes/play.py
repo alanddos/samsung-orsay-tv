@@ -72,18 +72,28 @@ def _is_lan_request(req) -> bool:
         return False
 
 
-def _offload_enabled_for_request(req) -> Tuple[bool, str]:
+def _offload_enabled_for_request(req, proc_mode: str = "auto") -> Tuple[bool, str]:
     mode = (os.environ.get("MEUTV_IPTV_OFFLOAD") or "").strip().lower()
     if mode in ("0", "false", "no", "off", "disabled"):
         return False, "offload_disabled"
-    if mode in ("all", "force"):
+    pm = str(proc_mode or "auto").strip().lower()
+    if pm == "server":
+        return False, "server_mode"
+    if mode in ("all", "force") or pm == "client":
         return True, ""
     if _is_lan_request(req):
         return False, "lan_proxy"
     return True, ""
 
 
-def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool = False, is_tv: bool = False) -> Tuple[Optional[str], List[Dict[str, str]], bool, bool, str]:
+def _classify_sources(
+    url: str,
+    name: str,
+    start_sec: float,
+    is_vod_hint: bool = False,
+    is_tv: bool = False,
+    allow_hevc: bool = False,
+) -> Tuple[Optional[str], List[Dict[str, str]], bool, bool, str]:
     """Choose upstream URL and classify browser-playable direct sources.
 
     Returns (chosen_url, sources, is_vod, proxy_native_vod, swap_reason).
@@ -107,7 +117,7 @@ def _classify_sources(url: str, name: str, start_sec: float, is_vod_hint: bool =
         and (not is_tv)
         and stream_mod._is_direct_browser_vod_url(chosen)
         and not stream_mod._is_hls_url(chosen)
-        and stream_mod._vod_needs_browser_transcode(chosen)
+        and stream_mod._vod_needs_browser_transcode(chosen, allow_hevc=bool(is_tv or allow_hevc))
     )
     candidates = stream_mod._candidate_upstream_urls(chosen)
     if chosen not in candidates:
@@ -168,6 +178,7 @@ def _build_proxy_url(
     device_id: str = "",
     is_vod: bool = False,
     proxy_native_vod: bool = False,
+    allow_hevc: bool = False,
     start_sec: float = 0.0,
     lease_token: str = "",
 ) -> str:
@@ -185,6 +196,8 @@ def _build_proxy_url(
         params.append("logo=" + quote(str(logo), safe=""))
     if device_id:
         params.append("device=" + quote(str(device_id), safe=""))
+    if is_vod and allow_hevc:
+        params.append("hevc=1")
     if is_vod and not proxy_native_vod:
         params.append("remux=1")
     if is_vod and not proxy_native_vod and start_sec > 0.5:
@@ -204,6 +217,7 @@ def _lease_payload(rec: Dict[str, Any]) -> Dict[str, Any]:
         device_id=str(rec.get("device_id") or ""),
         is_vod=bool(rec.get("is_vod")),
         proxy_native_vod=bool(rec.get("proxy_native_vod")),
+        allow_hevc=bool(rec.get("allow_hevc")),
         start_sec=float(rec.get("start_sec") or 0.0),
         lease_token=token,
     )
@@ -281,15 +295,19 @@ def resolve_iptv():
     start_sec = _parse_float(payload.get("start_sec"), 0.0, 0.0, 86400.0)
 
     payload_is_vod = _parse_bool(payload.get("is_vod"))
+    proc_mode = clean_text(payload.get("proc_mode") or "auto", 16, "auto").lower()
+    if proc_mode not in ("auto", "client", "server"):
+        proc_mode = "auto"
     is_tv = bool(device_id.startswith("tv-") or client == "tv")
+    allow_hevc = bool(is_tv or _parse_bool(payload.get("hevc")))
     chosen, sources, is_vod, proxy_native_vod, swap_reason = _classify_sources(
-        url, name, start_sec, is_vod_hint=payload_is_vod, is_tv=is_tv
+        url, name, start_sec, is_vod_hint=payload_is_vod, is_tv=is_tv, allow_hevc=allow_hevc
     )
     if payload_is_vod:
         is_vod = True
     if not is_vod:
         start_sec = 0.0
-    offload_ok, offload_reason = _offload_enabled_for_request(request)
+    offload_ok, offload_reason = _offload_enabled_for_request(request, proc_mode=proc_mode)
     if (not offload_ok) or (not chosen) or (not sources):
         reason = offload_reason or ("upstream_unavailable" if not chosen else "unsupported")
         return jsonify({
@@ -306,6 +324,7 @@ def resolve_iptv():
                 device_id=device_id,
                 is_vod=is_vod,
                 proxy_native_vod=proxy_native_vod,
+                allow_hevc=allow_hevc,
                 start_sec=start_sec,
             ),
             "is_vod": is_vod,
@@ -340,6 +359,7 @@ def resolve_iptv():
         is_series=is_series,
         start_sec=start_sec,
         proxy_native_vod=proxy_native_vod,
+        allow_hevc=allow_hevc,
     )
     if not lease:
         reason = "line_budget" if err == "line_budget" else (err or "lease_error")
@@ -357,6 +377,7 @@ def resolve_iptv():
                 device_id=device_id,
                 is_vod=is_vod,
                 proxy_native_vod=proxy_native_vod,
+                allow_hevc=allow_hevc,
                 start_sec=start_sec,
             ),
             "is_vod": is_vod,

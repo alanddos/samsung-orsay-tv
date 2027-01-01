@@ -585,6 +585,43 @@ def _parse_channel_filter_args(args: Any) -> Dict[str, Any]:
     }
 
 
+def _merged_sources_and_errors() -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Combine configured M3U sources with SQLite import stats and error messages."""
+    db_sources = catalog_db.list_sources()
+    errors = [
+        f"{s.get('label') or s.get('source_key')}: {s.get('last_error')}"
+        for s in db_sources if s.get("last_error")
+    ]
+    by_url = {
+        _normalize_playlist_url(s.get("url") or ""): s
+        for s in db_sources if s.get("url")
+    }
+    by_label = {s.get("label") or "": s for s in db_sources}
+    sources: List[Dict[str, Any]] = []
+    for s in _load_sources():
+        item: Dict[str, Any] = dict(s)
+        db_s = (
+            by_url.get(_normalize_playlist_url(item.get("url") or ""))
+            or by_label.get((item.get("name") or "").strip())
+        )
+        if db_s:
+            item["raw_count"] = int(db_s.get("raw_count") or 0)
+            item["imported_count"] = int(db_s.get("imported_count") or 0)
+            item["last_import_at"] = int(db_s.get("last_import_at") or 0)
+        sources.append(item)
+    if not sources:
+        sources = [
+            {
+                "name": s.get("label") or "",
+                "url": s.get("url") or "",
+                "raw_count": int(s.get("raw_count") or 0),
+                "imported_count": int(s.get("imported_count") or 0),
+            }
+            for s in db_sources if s.get("url")
+        ]
+    return sources, errors
+
+
 def _catalog_list_channels():
     """SQL-backed /channels implementation (same response contract as legacy)."""
     device_id = device_from_request(request)
@@ -725,38 +762,7 @@ def _catalog_list_channels():
 
     db_stats = catalog_db.stats()
     summary = health_registry.get_summary()
-    db_sources = catalog_db.list_sources()
-    errors = [
-        f"{s.get('label') or s.get('source_key')}: {s.get('last_error')}"
-        for s in db_sources if s.get("last_error")
-    ]
-    by_url = {
-        _normalize_playlist_url(s.get("url") or ""): s
-        for s in db_sources if s.get("url")
-    }
-    by_label = {s.get("label") or "": s for s in db_sources}
-    sources: List[Dict[str, Any]] = []
-    for s in _load_sources():
-        item: Dict[str, Any] = dict(s)
-        db_s = (
-            by_url.get(_normalize_playlist_url(item.get("url") or ""))
-            or by_label.get((item.get("name") or "").strip())
-        )
-        if db_s:
-            item["raw_count"] = int(db_s.get("raw_count") or 0)
-            item["imported_count"] = int(db_s.get("imported_count") or 0)
-            item["last_import_at"] = int(db_s.get("last_import_at") or 0)
-        sources.append(item)
-    if not sources:
-        sources = [
-            {
-                "name": s.get("label") or "",
-                "url": s.get("url") or "",
-                "raw_count": int(s.get("raw_count") or 0),
-                "imported_count": int(s.get("imported_count") or 0),
-            }
-            for s in db_sources if s.get("url")
-        ]
+    sources, errors = _merged_sources_and_errors()
 
     response_total = page["total"]
     has_extra_meta = any((media_type, audio_filter, codec_filter, genre_filter, year_filter, has_epg))
@@ -931,6 +937,56 @@ def iptv_filters():
         "genres": facets.get("genres") or {},
         "years": facets.get("years") or {},
         "ratings": facets.get("ratings") or {},
+    }), 200
+
+
+@iptv_bp.route("/summary", methods=["GET"])
+def iptv_summary():
+    """Lightweight catalog/source summary for admin dashboards & TV settings without scanning channel rows."""
+    device_id = device_from_request(request)
+    watch_map = get_watch_map(device_id)
+    fav_count = len(watch_map)
+    epg_stat = get_epg_status()
+    summary = health_registry.get_summary()
+    if _catalog_enabled():
+        db_stats = catalog_db.summary_for_api()
+        sources, errors = _merged_sources_and_errors()
+        return jsonify({
+            "total": int(db_stats.get("raw_total") or 0),
+            "favorites_count": fav_count,
+            "epg": epg_stat,
+            "stats": {
+                "raw_total": int(db_stats.get("raw_total") or 0),
+                "duplicates_removed": int(db_stats.get("duplicates_removed") or 0),
+                "source_raw_total": int(db_stats.get("source_raw_total") or 0),
+                "source_imported_total": int(db_stats.get("source_imported_total") or 0),
+                "hidden_bad": int(db_stats.get("hidden_bad") or 0),
+                "unstable": int(db_stats.get("unstable") or 0),
+                "ok": int(db_stats.get("ok") or 0),
+                "unknown": int(db_stats.get("unknown") or 0),
+                "iptv_version": summary["iptv_version"],
+                "cleanup": summary["cleanup"],
+            },
+            "sources": _sanitize_sources_for_client(sources),
+            "errors": errors,
+        }), 200
+
+    all_channels, errors = _collect_all_channels()
+    return jsonify({
+        "total": len(all_channels),
+        "favorites_count": fav_count,
+        "epg": epg_stat,
+        "stats": {
+            "raw_total": len(all_channels),
+            "duplicates_removed": _last_collect_stats.get("duplicates_removed", 0),
+            "hidden_bad": 0,
+            "unstable": 0,
+            "ok": 0,
+            "iptv_version": summary["iptv_version"],
+            "cleanup": summary["cleanup"],
+        },
+        "sources": _sanitize_sources_for_client(_load_sources()),
+        "errors": errors,
     }), 200
 
 

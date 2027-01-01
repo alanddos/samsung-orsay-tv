@@ -1153,10 +1153,34 @@ class XtreamSeriesTests(unittest.TestCase):
                             base_url="http://192.168.100.73:7833",
                         ).get_json()
                         self.assertEqual([m["provider"] for m in rm["mirrors"]], ["alpha", "beta"])
+
+                        # /api/iptv/summary serves total & sources cleanly without scanning all channel rows
+                        r_sum = client.get("/api/iptv/summary", base_url="http://192.168.100.73:7833")
+                        self.assertEqual(r_sum.status_code, 200)
+                        sdata = r_sum.get_json()
+                        self.assertGreaterEqual(int(sdata.get("total") or 0), 2)
+                        self.assertTrue(isinstance(sdata.get("sources"), list) and len(sdata["sources"]) >= 2)
         finally:
             iptv_route.PLAYLISTS_DIR = orig_pdir
             iptv_route.CACHE_DIR = orig_cdir
             iptv_route.SOURCES_FILE = orig_sfile
+
+    def test_expand_stub_url_tolerates_database_locked_without_crashing(self):
+        import sqlite3
+        from core import catalog_db, xtream_series
+
+        tmp_db = Path(tempfile.mkdtemp()) / "locked.db"
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="Séries",Solo Leveling S01E01',
+            "http://xt.lock.test/series/u1/p1/555.mp4",
+        ])
+        catalog_db.import_text(m3u, label="LockTest", source_key="test:lock", path=tmp_db)
+        fake_eps = [{"season": 1, "episode": 1, "title": "S01E01", "url": "http://xt.lock.test/series/u1/p1/9001.mp4"}]
+        with mock.patch("core.xtream_series.fetch_series_episodes", return_value=fake_eps), \
+             mock.patch("core.catalog_db._batch_upsert", side_effect=sqlite3.OperationalError("database is locked")):
+            res = xtream_series.expand_stub_url("http://xt.lock.test/series/u1/p1/555.mp4", path=tmp_db)
+            self.assertIsNone(res)
 
 
 if __name__ == "__main__":

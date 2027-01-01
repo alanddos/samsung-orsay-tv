@@ -258,6 +258,7 @@ var Main = {
     iptvFavoritesCount: 0,
     hideUnstable: false,
     nightMode: false,
+    procMode: "auto",
     _serverNightActive: false,
     knownIptvVersion: 0,
     _remoteAckSeq: 0,
@@ -462,6 +463,7 @@ var Main = {
         this.focusAnchor();
         this.loadSessionToken();
         this.loadNightMode();
+        this.loadProcMode();
         this.loadLocalYtHistory();
         this.updateFocusUI();
         this.updateRemoteHint();
@@ -617,6 +619,41 @@ var Main = {
                 pos
             );
         }
+    },
+
+    loadProcMode: function() {
+        var saved = "";
+        try { saved = String(readPrefKey("meutv_proc_mode") || "").toLowerCase(); } catch (e) {}
+        if (saved !== "auto" && saved !== "client" && saved !== "server") saved = "auto";
+        this.procMode = saved;
+    },
+
+    getProcModeLabel: function(mode) {
+        var m = String(mode || this.procMode || "auto").toLowerCase();
+        if (m === "client") return "Cliente (PC/TV)";
+        if (m === "server") return "Servidor (TV)";
+        return "Automático";
+    },
+
+    cycleProcMode: function() {
+        var cur = String(this.procMode || "auto").toLowerCase();
+        var next = (cur === "auto") ? "client" : (cur === "client" ? "server" : "auto");
+        this.procMode = next;
+        try { writePrefKey("meutv_proc_mode", next); } catch (e) {}
+        this._hevcOk = null;
+        this.showVolToast("Processamento: " + this.getProcModeLabel(next));
+        logToPC("proc_mode=" + next);
+        if (this.view !== "player" || !this.isPlaying || this.castMode || !this.currentStreamUrl) return;
+        var pos = this.isLiveChannel() ? 0 : this.getVodResumePosition();
+        this._disableOffloadForCurrent = false;
+        this.openPlayer(
+            this.currentStreamBadge,
+            this.currentStreamTitle,
+            this.currentStreamUrl,
+            this.currentChannelMeta,
+            true,
+            pos
+        );
     },
 
     initAudio: function() {
@@ -4022,8 +4059,11 @@ var Main = {
             return;
         }
         if (!this.isResumableItem(this.currentChannelMeta)) return;
-        if (this.streamEnded || this.videoEl.ended) return;
-        if ((now - this.lastPlaybackProgressTs) < 12000 || this._stallReconnectPending) return;
+        if (this.streamEnded || this.videoEl.ended || this._vodPrebufPending) return;
+        var mseSess = this._mseSession;
+        var mseActive = !!(mseSess && !mseSess.aborted && mseSess.lastDataTs && (now - mseSess.lastDataTs) < 15000);
+        var vodStallLimit = mseActive ? 35000 : ((this.videoEl.readyState <= 2 && this.videoEl.networkState === 2) ? 25000 : 18000);
+        if ((now - this.lastPlaybackProgressTs) < vodStallLimit || this._stallReconnectPending) return;
         this._stallReconnectPending = true;
         var releaseStallFlag = function() {
             setTimeout(function() { self._stallReconnectPending = false; }, 4000);
@@ -4741,6 +4781,42 @@ var Main = {
         return !!meta.isVod;
     },
 
+    supportsBrowserHevc: function() {
+        if (this.procMode === "server" && !(typeof IS_TIZEN !== "undefined" && IS_TIZEN)) {
+            return false;
+        }
+        if (typeof this._hevcOk === "boolean") return this._hevcOk;
+        var ok = false;
+        if (!IS_WEB_PREVIEW || (typeof IS_TIZEN !== "undefined" && IS_TIZEN)) {
+            this._hevcOk = true;
+            return true;
+        }
+        try {
+            if (typeof document !== "undefined" && document.createElement) {
+                var v = document.createElement("video");
+                if (v && typeof v.canPlayType === "function") {
+                    if (v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+                        v.canPlayType('video/mp4; codecs="hvc1.2.4.L150.90"') ||
+                        v.canPlayType('video/mp4; codecs="hvc1.2.4.L153.B0"') ||
+                        v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')) {
+                        ok = true;
+                    }
+                }
+            }
+        } catch (e1) {}
+        if (!ok && typeof window !== "undefined" && window.MediaSource && typeof window.MediaSource.isTypeSupported === "function") {
+            try {
+                if (window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+                    window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L150.90"') ||
+                    window.MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')) {
+                    ok = true;
+                }
+            } catch (e2) {}
+        }
+        this._hevcOk = ok;
+        return ok;
+    },
+
     isDirectBrowserVodStream: function(streamUrl, meta) {
         if (!IS_WEB_PREVIEW || this.castMode || !meta) return false;
         if (this.nightMode) return false;
@@ -5404,6 +5480,10 @@ var Main = {
         this._mseSession = null;
         s.aborted = true;
         s.pausedPump = false;
+        if (s.initTimer) {
+            try { clearTimeout(s.initTimer); } catch (et) {}
+            s.initTimer = null;
+        }
         try { if (s.ctrl) s.ctrl.abort(); } catch (ea) {}
         try { if (s.reader && typeof s.reader.cancel === "function") s.reader.cancel(); } catch (ec) {}
         try {
@@ -5437,18 +5517,54 @@ var Main = {
             return h.length < 2 ? ("0" + h) : h;
         }
         var avc = "";
+        var hevc = "";
+        var hevcBox = "hvc1";
         var audioCodec = "";
         for (var i = 0; i + 8 <= moovEnd; i++) {
             if (b[i] === 0x61 && b[i + 1] === 0x76 && b[i + 2] === 0x63 && b[i + 3] === 0x43 && b[i + 4] === 1) {
                 avc = "avc1." + hex2(b[i + 5]) + hex2(b[i + 6]) + hex2(b[i + 7]);
+            } else if (!hevc && b[i] === 0x68 && b[i + 1] === 0x65 && b[i + 2] === 0x76 && b[i + 3] === 0x31) {
+                hevcBox = "hev1";
+            } else if (!hevc && b[i] === 0x68 && b[i + 1] === 0x76 && b[i + 2] === 0x63 && b[i + 3] === 0x31) {
+                hevcBox = "hvc1";
+            } else if (b[i] === 0x68 && b[i + 1] === 0x76 && b[i + 2] === 0x63 && b[i + 3] === 0x43 && b[i + 4] === 1 && i + 17 <= moovEnd) {
+                var b1 = b[i + 5];
+                var spaceArr = ["", "A", "B", "C"];
+                var space = spaceArr[(b1 >> 6) & 3] || "";
+                var tier = ((b1 >> 5) & 1) ? "H" : "L";
+                var pidc = b1 & 31;
+                var compatVal = (((b[i + 6] << 24) >>> 0) | (b[i + 7] << 16) | (b[i + 8] << 8) | b[i + 9]) >>> 0;
+                var rev = 0;
+                for (var bi = 0; bi < 32; bi++) {
+                    rev |= compatVal & 1;
+                    if (bi < 31) {
+                        compatVal >>>= 1;
+                        rev <<= 1;
+                    }
+                }
+                var compatHex = (rev >>> 0).toString(16);
+                var lidc = b[i + 16];
+                var cbytes = [];
+                var lastNz = 0;
+                for (var ci = 0; ci < 6; ci++) {
+                    var cb = b[i + 10 + ci];
+                    cbytes.push(cb);
+                    if (cb !== 0) lastNz = ci;
+                }
+                var cstr = "";
+                for (var cj = 0; cj <= lastNz; cj++) {
+                    cstr += "." + cbytes[cj].toString(16).toUpperCase();
+                }
+                hevc = hevcBox + "." + space + pidc + "." + compatHex + "." + tier + lidc + cstr;
             } else if (b[i] === 0x6d && b[i + 1] === 0x70 && b[i + 2] === 0x34 && b[i + 3] === 0x61) {
                 audioCodec = "mp4a.40.2";
             } else if (!audioCodec && b[i] === 0x4f && b[i + 1] === 0x70 && b[i + 2] === 0x75 && b[i + 3] === 0x73) {
                 audioCodec = "opus";
             }
         }
-        if (!avc) return "";
-        return 'video/mp4; codecs="' + avc + (audioCodec ? (", " + audioCodec) : "") + '"';
+        var vCodec = avc || hevc;
+        if (!vCodec) return "";
+        return 'video/mp4; codecs="' + vCodec + (audioCodec ? (", " + audioCodec) : "") + '"';
     },
 
     _findMoovEndOffset: function(b) {
@@ -5479,6 +5595,8 @@ var Main = {
             sb: null,
             reader: null,
             objUrl: objUrl,
+            initTimer: null,
+            lastDataTs: (new Date()).getTime(),
             pausedPump: false,
             reading: false,
             pump: null
@@ -5492,8 +5610,13 @@ var Main = {
             fallbackDone = true;
             logToPC("mse_fallback=" + reason);
             self._teardownMseSession();
-            if (typeof onFallback === "function") onFallback();
+            if (typeof onFallback === "function") onFallback(reason);
         }
+        sess.initTimer = setTimeout(function() {
+            if (!mimeChecked && !sess.aborted && self._mseSession === sess) {
+                triggerFallback("init_timeout");
+            }
+        }, 28000);
         v.src = objUrl;
         try { v.load(); } catch (el) {}
 
@@ -5593,6 +5716,7 @@ var Main = {
                             return;
                         }
                         var chunk = res.value;
+                        if (chunk && chunk.length) sess.lastDataTs = (new Date()).getTime();
                         if (!mimeChecked) {
                             var merged = new Uint8Array(initBuf.length + chunk.length);
                             merged.set(initBuf, 0);
@@ -5615,6 +5739,10 @@ var Main = {
                             try {
                                 sess.sb = ms.addSourceBuffer(mime);
                                 mimeChecked = true;
+                                if (sess.initTimer) {
+                                    try { clearTimeout(sess.initTimer); } catch (et2) {}
+                                    sess.initTimer = null;
+                                }
                             } catch (ems) {
                                 triggerFallback("add_sb");
                                 return;
@@ -5778,7 +5906,11 @@ var Main = {
     },
 
     shouldResolveOffload: function(meta, streamUrl) {
-        if (!IS_WEB_PREVIEW || this.castMode || !meta) return false;
+        var pm = String(this.procMode || "auto").toLowerCase();
+        if (pm === "server") return false;
+        var isTizenDev = (typeof IS_TIZEN !== "undefined" && IS_TIZEN);
+        if (!IS_WEB_PREVIEW && !(pm === "client" && isTizenDev)) return false;
+        if (this.castMode || !meta) return false;
         if (this.nightMode) return false;
         if (this._disableOffloadForCurrent) return false;
         if (meta.source === "files") return false;
@@ -5817,11 +5949,13 @@ var Main = {
             quality: (meta && meta.quality) || "",
             badge: badge || "",
             cid: (meta && meta.id) || "",
-            client: IS_WEB_PREVIEW ? "web" : "tv",
+            client: (typeof IS_TIZEN !== "undefined" && IS_TIZEN) ? "tizen" : (IS_WEB_PREVIEW ? "web" : "tv"),
+            proc_mode: this.procMode || "auto",
             device_id: getDeviceId(),
             start_sec: playOffset || 0,
             is_vod: !!(meta && meta.isVod),
             is_series: (meta && typeof this.isSeriesEpisode === "function") ? !!this.isSeriesEpisode(meta) : false,
+            hevc: this.supportsBrowserHevc(),
             page_https: (typeof window !== "undefined" && window.location && window.location.protocol === "https:") ? true : false
         };
         this.xhrPost(PROXY_URL + "/api/iptv/resolve", payload, function(st, txt) {
@@ -6150,6 +6284,11 @@ var Main = {
         if (useServerNight && playUrl.indexOf("night=1") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/stream.mp4") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "night=1";
         }
+        var isVodProxy = (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/stream.mp4") !== -1) &&
+            ((meta && meta.isVod) || this.isResumableItem(meta));
+        if (isVodProxy && this.supportsBrowserHevc() && playUrl.indexOf("hevc=1") === -1) {
+            playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "hevc=1";
+        }
         this._serverNightActive = useServerNight;
         var sep = (playUrl.indexOf("?") === -1) ? "?_t=" : "&_t=";
         var fullUrl = this.withSessionUrl(playUrl + sep + (new Date().getTime()));
@@ -6180,10 +6319,30 @@ var Main = {
                     self._playVideoSafe(vid, pbToken);
                 }
             };
+            var onMseFallback = function(reason) {
+                if (self.view !== "player" || self.videoEl !== vid) return;
+                self._vodPrebufPending = false;
+                var r = String(reason || "");
+                // Network / timeout / HTTP failures must try mirror fallback first rather
+                // than immediately respawning a duplicate proxy FFmpeg on the same URL.
+                if (r === "init_timeout" || r.indexOf("http_") === 0 || r === "empty_stream") {
+                    if (self.playFallback()) return;
+                    if (r === "init_timeout" || r === "http_404" || r === "http_403") {
+                        self.showVodError("Stream indisponivel ou tempo esgotado.");
+                        return;
+                    }
+                }
+                startDirectSrc();
+            };
             if (useMseFmp4) {
-                this._loadFmp4MseStream(vid, fullUrl, startDirectSrc, function() {
+                if (IS_WEB_PREVIEW && !self.castMode && self.isResumableItem(meta)) {
+                    this._vodPrebufPending = true;
+                }
+                this._loadFmp4MseStream(vid, fullUrl, onMseFallback, function() {
                     if (self.view !== "player" || self.videoEl !== vid) return;
-                    if (!self.isPaused) {
+                    if (IS_WEB_PREVIEW && !self.castMode && self.isResumableItem(meta)) {
+                        self.startVodPrebuffer(pbToken, badge, title, (meta && meta.quality) ? meta.quality : "AUTO");
+                    } else if (!self.isPaused) {
                         self._playVideoSafe(vid, pbToken);
                     }
                 });
@@ -6227,8 +6386,8 @@ var Main = {
         var self = this;
         var startedAt = new Date().getTime();
         var readySince = 0;
-        var targetSec = 4.5;
-        var maxWaitMs = 5200;
+        var targetSec = this._mseSession ? 6.0 : 4.5;
+        var maxWaitMs = this._mseSession ? 9000 : 5200;
         this._vodPrebufPending = true;
         function step() {
             var vid = self.videoEl;
@@ -6266,7 +6425,7 @@ var Main = {
             } catch (eb) {}
             var ready = (vid.readyState || 0);
             var readyElapsed = nowTs - readySince;
-            if ((ready >= 2 && ahead >= targetSec) || ready >= 4 || readyElapsed >= maxWaitMs || totalElapsed >= 14000) {
+            if ((ready >= 2 && ahead >= targetSec) || (!self._mseSession && ready >= 4) || readyElapsed >= maxWaitMs || totalElapsed >= 14000) {
                 self._vodPrebufPending = false;
                 if (self.isPaused) {
                     if (self.view === "player" && !self._pauseBufferBusy) self.startPausedBufferFill();
@@ -8399,6 +8558,7 @@ var Main = {
         });
         this.videoEl.addEventListener("canplay", function() {
             logToPC("video_canplay");
+            self.lastPlaybackProgressTs = (new Date()).getTime();
             self._clearOffloadWatchdog();
             self._clearStallWaitTimer();
             if (!self.isLiveChannel()) self.updateVodTimeDisplay();
@@ -8412,6 +8572,7 @@ var Main = {
         });
         this.videoEl.addEventListener("playing", function() {
             logToPC("video_playing");
+            self.lastPlaybackProgressTs = (new Date()).getTime();
             self._vodPrebufPending = false;
             self._clearOffloadWatchdog();
             self._clearStallWaitTimer();
@@ -8423,7 +8584,6 @@ var Main = {
             self.hasStartedPlaying = true;
             self.streamEnded = false;
             self.isPaused = false;
-            self.vodRetryCount = 0;
             self._vodNaturallyEnded = false;
             self.hideLoadingPanel();
             document.getElementById("osdState").innerHTML = "REPRODUZINDO";
@@ -8542,6 +8702,9 @@ var Main = {
                 self._liveSessionStarted = true;
                 self.hasStartedPlaying = true;
                 self.hideLoadingPanel();
+            }
+            if (rawCur >= 10) {
+                self.vodRetryCount = 0;
             }
             if (rawCur >= 15 && self.stallCount === 0 && !self.reportedOk && self.currentChannelMeta && !self.offlinePromptOpen) {
                 self.reportedOk = true;

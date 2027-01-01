@@ -1008,6 +1008,93 @@ class IptvOffloadTests(unittest.TestCase):
             pt.assert_called_once()
             fm.assert_not_called()
 
+    def test_hevc_vod_offloads_when_browser_supports_hevc_and_copies_video_in_night_mode(self):
+        from flask import Response as FlaskResponse
+
+        fam_pub = self._login_client(self.family_res, PUBLIC_BASE)
+        with mock.patch("routes.stream._probe_vod_codecs", return_value=("hevc", "aac")):
+            # Browser without HEVC support falls back to proxy (no hevc=1)
+            r_no_hevc = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={"url": MP4_URL, "title": "Odisseia 4K", "is_vod": True, "hevc": False, "device_id": "web-nohevc-1"},
+            ).get_json()
+            self.assertFalse(r_no_hevc["offload"])
+            self.assertFalse(r_no_hevc["proxy_native_vod"])
+            self.assertNotIn("hevc=1", r_no_hevc["proxy_url"])
+
+            # Browser confirming HEVC support offloads 4K HEVC directly (0% proxy CPU)
+            r_hevc = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={"url": MP4_URL, "title": "Odisseia 4K", "is_vod": True, "hevc": True, "device_id": "web-hevc-1"},
+            ).get_json()
+            self.assertTrue(r_hevc["offload"])
+            self.assertEqual(r_hevc["mode"], "native")
+            self.assertTrue(r_hevc["proxy_native_vod"])
+            self.assertIn("hevc=1", r_hevc["proxy_url"])
+
+        # /stream.ts with hevc=1 allows passthrough without software transcode
+        stream_app = Flask(__name__)
+        stream_app.register_blueprint(stream_mod.stream_bp)
+        b64 = base64.b64encode(MP4_URL.encode("utf-8")).decode("ascii")
+        client = stream_app.test_client()
+        with mock.patch("routes.stream.is_safe_remote_url", side_effect=lambda u, **kw: u), \
+             mock.patch("routes.stream._select_upstream_url", return_value=(MP4_URL, "")), \
+             mock.patch("routes.stream._get_cached_dead_vod", return_value=None), \
+             mock.patch("routes.stream._ensure_vod_fmp4_reachable", return_value=None), \
+             mock.patch("routes.stream._probe_vod_codecs", return_value=("hevc", "aac")), \
+             mock.patch("routes.stream._stream_vod_passthrough", return_value=FlaskResponse(b"HEVC_PASS", status=200)) as pt, \
+             mock.patch("routes.stream._stream_vod_fmp4", return_value=FlaskResponse(b"HEVC_NIGHT", status=200)) as fm:
+            r_pass = client.get(f"/stream.ts?b64={b64}&fmt=mp4&hevc=1&device=web-hevc-1", base_url=LAN_BASE)
+            self.assertEqual(r_pass.get_data(), b"HEVC_PASS")
+            pt.assert_called_once()
+            fm.assert_not_called()
+
+            pt.reset_mock()
+            r_night = client.get(f"/stream.ts?b64={b64}&fmt=mp4&hevc=1&night=1&device=web-hevc-1", base_url=LAN_BASE)
+            self.assertEqual(r_night.get_data(), b"HEVC_NIGHT")
+            self.assertTrue(fm.call_args.kwargs.get("allow_hevc"))
+            self.assertTrue(fm.call_args.kwargs.get("night_mode"))
+            pt.assert_not_called()
+
+    def test_proc_mode_client_unlocks_lan_offload_and_server_forces_proxy(self):
+        adm_lan = self._login_client(self.admin_res, LAN_BASE)
+        with mock.patch("routes.stream._probe_vod_codecs", return_value=("hevc", "aac")):
+            # Explicit proc_mode=client overrides LAN proxy rule so fast local PCs decode directly
+            r_lan_client = adm_lan.post(
+                "/api/iptv/resolve",
+                base_url=LAN_BASE,
+                json={
+                    "url": MP4_URL,
+                    "title": "Odisseia 4K",
+                    "is_vod": True,
+                    "hevc": True,
+                    "proc_mode": "client",
+                    "device_id": "web-lan-client-1",
+                },
+            ).get_json()
+            self.assertTrue(r_lan_client["offload"])
+            self.assertEqual(r_lan_client["mode"], "native")
+
+        # Explicit proc_mode=server forces server proxy even on public WAN
+        fam_pub = self._login_client(self.family_res, PUBLIC_BASE)
+        r_pub_server = fam_pub.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={
+                "url": MP4_URL,
+                "title": "Anime Server",
+                "is_vod": True,
+                "hevc": False,
+                "proc_mode": "server",
+                "device_id": "web-pub-server-1",
+            },
+        ).get_json()
+        self.assertFalse(r_pub_server["offload"])
+        self.assertEqual(r_pub_server["mode"], "proxy")
+        self.assertEqual(r_pub_server["reason"], "server_mode")
+
 
 if __name__ == "__main__":
     unittest.main()

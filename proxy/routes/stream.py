@@ -298,7 +298,11 @@ def _select_upstream_url(
 _duration_lock = threading.Lock()
 _duration_cache: Dict[str, Tuple[float, float]] = {}
 _codec_cache: Dict[str, Tuple[str, str, float]] = {}
+_dim_cache: Dict[str, Tuple[int, int, float]] = {}
 _probe_inflight: Dict[str, threading.Event] = {}
+
+_vod_fmp4_lock = threading.Lock()
+_active_vod_fmp4: Dict[str, Tuple[subprocess.Popen, str]] = {}
 
 _vod_status_lock = threading.Lock()
 _dead_vod_cache: Dict[str, Tuple[float, int]] = {}
@@ -490,6 +494,7 @@ def _probe_vod_codecs(url: str, timeout: float = 10.0) -> Tuple[str, str]:
                 return cached2[0], cached2[1]
         return "", ""
     v_codec, a_codec = "", ""
+    v_width, v_height = 0, 0
     try:
         out = subprocess.check_output(
             [
@@ -498,7 +503,7 @@ def _probe_vod_codecs(url: str, timeout: float = 10.0) -> Tuple[str, str]:
                 "-rw_timeout", "8000000",
                 "-probesize", "2000000",
                 "-analyzeduration", "2000000",
-                "-show_entries", "format=duration:stream=codec_type,codec_name",
+                "-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
                 "-of", "json",
                 url,
             ],
@@ -511,6 +516,11 @@ def _probe_vod_codecs(url: str, timeout: float = 10.0) -> Tuple[str, str]:
             cname = (s.get("codec_name") or "").lower()
             if ctype == "video" and not v_codec:
                 v_codec = cname
+                try:
+                    v_width = int(s.get("width") or 0)
+                    v_height = int(s.get("height") or 0)
+                except (TypeError, ValueError):
+                    v_width, v_height = 0, 0
             elif ctype == "audio" and not a_codec:
                 a_codec = cname
         try:
@@ -531,17 +541,30 @@ def _probe_vod_codecs(url: str, timeout: float = 10.0) -> Tuple[str, str]:
     if v_codec or a_codec:
         with _duration_lock:
             _codec_cache[url] = (v_codec, a_codec, now)
+            if v_width > 0 or v_height > 0:
+                _dim_cache[url] = (v_width, v_height, now)
             if len(_codec_cache) > 500:
                 oldest = sorted(_codec_cache.items(), key=lambda kv: kv[1][2])[:100]
                 for key, _ in oldest:
                     _codec_cache.pop(key, None)
+                    _dim_cache.pop(key, None)
     return v_codec, a_codec
 
 
-def _vod_needs_browser_transcode(url: str) -> bool:
-    """Return True when VOD streams require transcoding (e.g. EAC3/AC3 audio or HEVC video) for browsers."""
+def _cached_vod_dims(url: str) -> Tuple[int, int]:
+    now = time.time()
+    with _duration_lock:
+        rec = _dim_cache.get(url)
+        if rec and (now - rec[2]) < 6 * 3600:
+            return rec[0], rec[1]
+    return 0, 0
+
+
+def _vod_needs_browser_transcode(url: str, allow_hevc: bool = False) -> bool:
+    """Return True when VOD streams require transcoding for the target client."""
     v_codec, a_codec = _probe_vod_codecs(url, timeout=10.0)
-    if v_codec and v_codec not in ('h264', 'vp8', 'vp9', 'av1'):
+    ok_v = ('h264', 'vp8', 'vp9', 'av1', 'hevc', 'h265') if allow_hevc else ('h264', 'vp8', 'vp9', 'av1')
+    if v_codec and v_codec not in ok_v:
         return True
     if a_codec and a_codec not in ('aac', 'mp3', 'opus'):
         return True
@@ -1815,6 +1838,9 @@ def _build_direct_vod_fmp4_cmd(
     v_codec: str = "",
     a_codec: str = "",
     night_mode: bool = False,
+    allow_hevc: bool = False,
+    width: int = 0,
+    height: int = 0,
 ) -> List[str]:
     """Single-stage direct VOD -> fragmented MP4 remux (no MPEG-TS or +genpts drift)."""
     cmd = [
@@ -1838,10 +1864,23 @@ def _build_direct_vod_fmp4_cmd(
         '-map', '0:v:0?',
         '-map', '0:a:0?',
     ])
-    if v_codec and v_codec not in ('h264', 'vp8', 'vp9', 'av1'):
-        cmd.extend(['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p'])
+    v_low = str(v_codec or "").strip().lower()
+    ok_v = ('h264', 'vp8', 'vp9', 'av1', 'hevc', 'h265') if allow_hevc else ('h264', 'vp8', 'vp9', 'av1')
+    if v_low and v_low not in ok_v:
+        is_heavy = (v_low in ('hevc', 'h265') or int(width or 0) > 1920 or int(height or 0) > 1080)
+        cmd.extend([
+            '-vf', "scale='min(1280,iw)':-2",
+            '-c:v', 'libx264',
+            '-preset', 'ultrafast' if is_heavy else 'superfast',
+            '-crf', '24',
+            '-pix_fmt', 'yuv420p',
+            '-threads', '2',
+        ])
     else:
         cmd.extend(['-c:v', 'copy'])
+        if v_low in ('hevc', 'h265'):
+            # Ensure hvc1 box fourcc so Chrome/Edge/Tizen MSE & <video> accept remuxed HEVC.
+            cmd.extend(['-tag:v', 'hvc1'])
     if (a_codec and a_codec not in ('aac', 'mp3', 'opus')) or night_mode:
         # Omit first_pts=0 and keep -noaccurate_seek: otherwise audio decoded after a keyframe
         # seek gets stretched/shifted ahead of copied video by up to a full GOP (~2-7s).
@@ -2590,9 +2629,11 @@ def _stream_vod_fmp4(
     force_probe: bool = False,
     viewer_meta: Optional[Dict[str, str]] = None,
     night_mode: bool = False,
+    allow_hevc: bool = False,
 ) -> Response:
     """Single-stage direct VOD -> fragmented MP4 remux (for seek/MKV/codec fallback)."""
     v_codec, a_codec = _probe_vod_codecs(url, timeout=10.0)
+    v_w, v_h = _cached_vod_dims(url)
 
     cmd = _build_direct_vod_fmp4_cmd(
         url,
@@ -2600,12 +2641,26 @@ def _stream_vod_fmp4(
         v_codec=v_codec,
         a_codec=a_codec,
         night_mode=night_mode,
+        allow_hevc=allow_hevc,
+        width=v_w,
+        height=v_h,
     )
     popen_kwargs = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
     if os.name != 'nt':
         popen_kwargs['start_new_session'] = True
     proc = subprocess.Popen(cmd, **popen_kwargs)
     register_stream(proc)
+    dev_key = normalize_device_id(device_id) or DEFAULT_DEVICE_ID
+    stale_proc: Optional[subprocess.Popen] = None
+    if not preview:
+        with _vod_fmp4_lock:
+            prev_entry = _active_vod_fmp4.get(dev_key)
+            if prev_entry and prev_entry[0] is not proc:
+                stale_proc = prev_entry[0]
+            _active_vod_fmp4[dev_key] = (proc, url)
+    if stale_proc is not None:
+        unregister_stream(stale_proc)
+        kill_process(stale_proc)
     vod_host = _track_vod_host_enter(url)
     vod_released = [False]
     err_lines: deque = deque(maxlen=6)
@@ -2669,6 +2724,11 @@ def _stream_vod_fmp4(
         if cleaned[0]:
             return
         cleaned[0] = True
+        if not preview:
+            with _vod_fmp4_lock:
+                cur_entry = _active_vod_fmp4.get(dev_key)
+                if cur_entry and cur_entry[0] is proc:
+                    _active_vod_fmp4.pop(dev_key, None)
         unregister_stream(proc)
         kill_process(proc)
         if not vod_released[0]:
@@ -2772,8 +2832,9 @@ def stream():
         if cached_dead:
             return Response(b'', status=cached_dead, headers={'Access-Control-Allow-Origin': '*'})
         is_tv_dev = device_id.startswith("tv-")
+        allow_hevc = is_tv_dev or (request.args.get('hevc') == '1')
         if start_sec <= 0 and not remux and not night and _is_direct_browser_vod_url(url):
-            if is_tv_dev or not _vod_needs_browser_transcode(url):
+            if is_tv_dev or not _vod_needs_browser_transcode(url, allow_hevc=allow_hevc):
                 direct_resp = _stream_vod_passthrough(
                     url,
                     device_id=device_id,
@@ -2801,6 +2862,7 @@ def stream():
             force_probe=remux,
             viewer_meta=viewer_meta,
             night_mode=night,
+            allow_hevc=allow_hevc,
         )
 
     relay = _get_or_create_relay(

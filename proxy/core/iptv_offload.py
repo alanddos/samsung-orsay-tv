@@ -207,6 +207,7 @@ def create_lease(
     is_series: bool = False,
     start_sec: float = 0.0,
     proxy_native_vod: bool = False,
+    allow_hevc: bool = False,
     ttl_sec: Optional[float] = None,
     now: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -281,6 +282,7 @@ def create_lease(
             "is_series": bool(is_series),
             "start_sec": max(0.0, float(start_sec or 0.0)),
             "proxy_native_vod": bool(proxy_native_vod),
+            "allow_hevc": bool(allow_hevc),
             "direct_active": True,
         }
         _leases[lid] = rec

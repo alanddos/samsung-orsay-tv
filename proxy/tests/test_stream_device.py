@@ -1575,6 +1575,37 @@ class StreamDeviceTests(unittest.TestCase):
                 stream_mod._active_relays.clear()
                 stream_mod._active_relays.update(orig_relays)
 
+    def test_hevc_fmp4_uses_copy_with_hvc1_when_allowed_and_downscales_otherwise(self):
+        cmd_copy = stream_mod._build_direct_vod_fmp4_cmd(
+            "https://cdn.example.com/movie/4k.mp4",
+            start_offset=0,
+            v_codec="hevc",
+            a_codec="aac",
+            night_mode=True,
+            allow_hevc=True,
+            width=3840,
+            height=2160,
+        )
+        self.assertEqual(cmd_copy[cmd_copy.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd_copy[cmd_copy.index("-tag:v") + 1], "hvc1")
+        self.assertNotIn("libx264", cmd_copy)
+        self.assertEqual(cmd_copy[cmd_copy.index("-c:a") + 1], "aac")
+
+        cmd_transcode = stream_mod._build_direct_vod_fmp4_cmd(
+            "https://cdn.example.com/movie/4k.mp4",
+            start_offset=120,
+            v_codec="hevc",
+            a_codec="aac",
+            night_mode=False,
+            allow_hevc=False,
+            width=3840,
+            height=2160,
+        )
+        self.assertEqual(cmd_transcode[cmd_transcode.index("-c:v") + 1], "libx264")
+        self.assertEqual(cmd_transcode[cmd_transcode.index("-vf") + 1], "scale='min(1280,iw)':-2")
+        self.assertEqual(cmd_transcode[cmd_transcode.index("-preset") + 1], "ultrafast")
+        self.assertEqual(cmd_transcode[cmd_transcode.index("-threads") + 1], "2")
+
 
 if __name__ == "__main__":
     unittest.main()

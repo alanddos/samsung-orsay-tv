@@ -3473,15 +3473,22 @@ var UI = {
         var noHevc = !!(window.Main && Main.iptvNoHevc);
         var hideUnst = !!(window.Main && Main.hideUnstable);
         var nightOn = !!(window.Main && Main.nightMode);
+        var procMode = (window.Main && Main.procMode) ? Main.procMode : "auto";
+        var procLabel = (window.Main && Main.getProcModeLabel) ? Main.getProcModeLabel(procMode) : "Automático";
+        var procColor = (procMode === "client") ? "green" : (procMode === "server" ? "blue" : "");
+        var procSub = (procMode === "client")
+            ? "Cliente decodifica/bufferiza (incl. LAN)"
+            : (procMode === "server" ? "Sempre converte no servidor (TV lenta)" : "Web externa: cliente • LAN/TV: servidor");
         if (!this.isAdminUser()) {
             var htmlFam = this.panelHead("Preferências de Reprodução", "Qualidade padrão, áudio, modo noturno e estabilidade", this.ic("refresh") + "Atualizar", "cfgAct-refreshIptv");
             htmlFam += '<div class="mc-cfg-grid">' +
                 this.tile("Qualidade preferida", "Filtro ao abrir IPTV", qualLabel, "blue") +
                 this.tile("Áudio / Legenda", "Preferência de idioma", audioLabel, "blue", true) +
                 this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "") +
-                this.tile("Codec HEVC (H.265)", "Compatibilidade TV", noHevc ? "Ocultar H.265" : "Permitir todos", noHevc ? "green" : "", true) +
-                this.tile("Canais lentos", "Evitar links instáveis", hideUnst ? "Ocultados" : "Mostrar todos", hideUnst ? "green" : "") +
-                this.tile("Catálogo ativo", "Canais, filmes e séries", total !== "—" ? this.fmtNum(total) : "—", "blue", true) +
+                this.tile("Processamento / Buffer", procSub, procLabel, procColor, true) +
+                this.tile("Codec HEVC (H.265)", "Compatibilidade TV", noHevc ? "Ocultar H.265" : "Permitir todos", noHevc ? "green" : "") +
+                this.tile("Canais lentos", "Evitar links instáveis", hideUnst ? "Ocultados" : "Mostrar todos", hideUnst ? "green" : "", true) +
+                this.tile("Catálogo ativo", "Canais, filmes e séries", total !== "—" ? this.fmtNum(total) : "—", "blue") +
                 '</div>';
             htmlFam += '<div class="mc-cfg-btnrow">' +
                 '<span id="cfgAct-cycleQuality" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleQuality\');">Qualidade: ' + this.esc(qualLabel) + '</span>' +
@@ -3489,6 +3496,7 @@ var UI = {
                 '<span id="cfgAct-toggleNight" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleNight\');">Noturno: ' + (nightOn ? "ON" : "OFF") + '</span>' +
                 '</div>' +
                 '<div class="mc-cfg-btnrow">' +
+                '<span id="cfgAct-cycleProcMode" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleProcMode\');">Buffer: ' + this.esc(procLabel) + '</span>' +
                 '<span id="cfgAct-toggleHevc" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleHevc\');">' + (noHevc ? "Permitir H.265" : "Ocultar H.265") + '</span>' +
                 '<span id="cfgAct-toggleUnstable" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleUnstable\');">' + (hideUnst ? "Mostrar instáveis" : "Ocultar instáveis") + '</span>' +
                 '</div>';
@@ -3503,10 +3511,11 @@ var UI = {
         html += '<div class="mc-cfg-grid">' +
             this.tile("Canais disponíveis", chanSub, total, "blue") +
             this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "", true) +
-            this.tile("Qualidade / Áudio", audioLabel + " • " + (noHevc ? "Sem H.265" : "H.265 OK"), qualLabel, "blue") +
-            this.tile("Canais instáveis", "Filtro automático", hideUnst ? "Ocultados" : "Visíveis", hideUnst ? "green" : "", true) +
-            this.tile("Proxy de mídia", hostLabel, this.proxyReady ? "ATIVADO" : "OFFLINE", this.proxyReady ? "green" : "red") +
-            this.tile("Favoritos / EPG", (s.epg && s.epg.channels_cached) ? (s.epg.channels_cached + " canais EPG") : "EPG automático", fav, "green", true) +
+            this.tile("Processamento / Buffer", procSub, procLabel, procColor) +
+            this.tile("Qualidade / Áudio", audioLabel + " • " + (noHevc ? "Sem H.265" : "H.265 OK"), qualLabel, "blue", true) +
+            this.tile("Canais instáveis", "Filtro automático", hideUnst ? "Ocultados" : "Visíveis", hideUnst ? "green" : "") +
+            this.tile("Proxy de mídia", hostLabel, this.proxyReady ? "ATIVADO" : "OFFLINE", this.proxyReady ? "green" : "red", true) +
+            this.tile("Favoritos / EPG", (s.epg && s.epg.channels_cached) ? (s.epg.channels_cached + " canais EPG") : "EPG automático", fav, "green") +
             '</div>';
         html += '<div class="mc-cfg-btnrow">' +
             '<span id="cfgAct-cycleQuality" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleQuality\');">Qualidade: ' + this.esc(qualLabel) + '</span>' +
@@ -3514,6 +3523,7 @@ var UI = {
             '<span id="cfgAct-toggleNight" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleNight\');">Modo Noturno: ' + (nightOn ? "ON" : "OFF") + '</span>' +
             '</div>' +
             '<div class="mc-cfg-btnrow">' +
+            '<span id="cfgAct-cycleProcMode" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleProcMode\');">Buffer: ' + this.esc(procLabel) + '</span>' +
             '<span id="cfgAct-toggleHevc" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleHevc\');">' + (noHevc ? "Permitir H.265" : "Ocultar H.265") + '</span>' +
             '<span id="cfgAct-toggleUnstable" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-toggleUnstable\');">' + (hideUnst ? "Mostrar instáveis" : "Ocultar instáveis") + '</span>' +
             '<span id="cfgAct-sync" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-sync\');">Sincronizar listas</span>' +
@@ -3759,6 +3769,11 @@ var UI = {
             this.renderSettingsPanel();
             return;
         }
+        if (id === "cfgAct-cycleProcMode") {
+            if (window.Main && Main.cycleProcMode) Main.cycleProcMode();
+            this.renderSettingsPanel();
+            return;
+        }
         if (id === "cfgAct-refreshServer") { this.loadSettingsStatus(); this.renderSettingsPanel(); return; }
         if (id === "cfgAct-reloadApp") { if (window.Main && Main.applyPendingAppUpdate) Main.applyPendingAppUpdate(); return; }
         if (id === "cfgAct-refreshLogs") { this.loadLogs(); return; }
@@ -3880,8 +3895,8 @@ var UI = {
     loadSettingsIptv: function(force) {
         var self = this;
         if (this.settings.iptv && !force) return;
-        Main.xhrGet(PROXY_URL + "/api/iptv/channels?limit=1&_t=" + new Date().getTime(), function(st, txt) {
-            if (st !== 200) return;
+        function applyResp(st, txt) {
+            if (st !== 200) return false;
             try {
                 var d = JSON.parse(txt) || {};
                 self.settings.iptv = d;
@@ -3889,7 +3904,18 @@ var UI = {
                 if (self.screen === "settings") self.renderSettingsTabs();
                 if (self.screen === "settings" && self.settings.tab === "iptv") self.renderSettingsPanel();
                 if (self.screen === "settings" && self.settings.tab === "listas") self.renderSettingsPanel();
-            } catch (e) {}
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+        Main.xhrGet(PROXY_URL + "/api/iptv/summary?_t=" + new Date().getTime(), function(st, txt) {
+            if (applyResp(st, txt)) return;
+            if (st === 404) {
+                Main.xhrGet(PROXY_URL + "/api/iptv/channels?limit=1&_t=" + new Date().getTime(), function(st2, txt2) {
+                    applyResp(st2, txt2);
+                });
+            }
         });
     },
 
