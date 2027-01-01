@@ -450,6 +450,53 @@ def release_device_leases(device_id: str) -> int:
     return removed
 
 
+def _relay_sig_for(lease_id: str, url: str) -> str:
+    return access._sign(f"relay:{lease_id}:{url}")
+
+
+def sign_relay_url(token: str, url: str) -> str:
+    """Return an HMAC signature binding ``url`` to the lease behind ``token``."""
+    lid = _parse_token(token)
+    if not lid or not url:
+        return ""
+    return _relay_sig_for(lid, str(url))
+
+
+def verify_relay_url(
+    token: str,
+    b64_url: str,
+    sig: str,
+    now: Optional[float] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Verify an active lease token + URL HMAC signature and decode the target URL."""
+    token_s = str(token or "").strip()
+    b64_s = str(b64_url or "").strip()
+    sig_s = str(sig or "").strip()
+    if not token_s or not b64_s or not sig_s:
+        return None, ""
+    lid = _parse_token(token_s)
+    if not lid:
+        return None, ""
+    try:
+        padded = b64_s + ("=" * (-len(b64_s) % 4))
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    except Exception:
+        return None, ""
+    try:
+        expected = _relay_sig_for(lid, decoded)
+    except Exception:
+        return None, ""
+    if not hmac.compare_digest(expected, sig_s):
+        return None, ""
+    now_f = float(now if now is not None else time.time())
+    with _lock:
+        _ensure_loaded_locked(now_f)
+        rec = _active_rec_by_token_locked(token_s, now_f)
+        if not rec:
+            return None, ""
+        return _public_lease(rec), decoded
+
+
 def authorize_proxy_stream_request(token: str, b64_url: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """Authorize a public /stream proxy request carrying ``lt=<lease_token>``.
 

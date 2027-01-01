@@ -336,19 +336,26 @@ class IptvOffloadTests(unittest.TestCase):
         self.assertTrue(data["is_live"])
         self.assertEqual(data["start_sec"], 0.0)
         self.assertEqual([s["mode"] for s in data["sources"]], ["hls", "mpegts"])
-        self.assertEqual(
-            data["sources"][0]["url"],
-            "http://line.example/live/usuario/senha/12345.m3u8",
-        )
-        self.assertEqual(data["sources"][1]["url"], TS_URL)
+        self.assertTrue(data["sources"][0]["url"].startswith("/api/iptv/hls?lt="))
+        self.assertTrue(data["sources"][1]["url"].startswith("/api/iptv/ts_relay?lt="))
         self.assertEqual(data["device_id"], "web-resolve-1")
         self.assertTrue(data["lease_token"].startswith("ls-"))
         self.assertIn("lt=", data["proxy_url"])
         self.assertIn("fmt=mp4", data["proxy_url"])
-        self.assertTrue(data["mixed_content"])
-        self.assertEqual(data["play_url"], f"http://tv.agilsystem.com.br/play#{data['lease_token']}")
+        self.assertFalse(data["mixed_content"])
+        self.assertEqual(data["play_url"], "")
 
-        # HTTP SPA playing an HTTP source does not need the /play page.
+        # Top-level (non-iframe) HTTPS page with non-HTTPS MP4 VOD returns /play redirect.
+        r_top_vod = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": MP4_URL, "title": "Filme HTTP", "device_id": "web-resolve-topvod", "page_https": True, "is_vod": True},
+        )
+        d_top_vod = r_top_vod.get_json()
+        self.assertTrue(d_top_vod["mixed_content"])
+        self.assertEqual(d_top_vod["play_url"], f"http://tv.agilsystem.com.br/play#{d_top_vod['lease_token']}")
+
+        # HTTP SPA playing an HTTP source tries direct first and includes signed CORS-relay fallback.
         r_http = fam.post(
             "/api/iptv/resolve",
             base_url=PUBLIC_BASE,
@@ -357,10 +364,14 @@ class IptvOffloadTests(unittest.TestCase):
         self.assertEqual(r_http.status_code, 200)
         d_http = r_http.get_json()
         self.assertTrue(d_http["offload"])
+        self.assertEqual([s["mode"] for s in d_http["sources"]], ["hls", "hls", "mpegts"])
+        self.assertEqual(d_http["sources"][0]["url"], "http://line.example/live/usuario/senha/12345.m3u8")
+        self.assertTrue(d_http["sources"][1]["url"].startswith("/api/iptv/hls?lt="))
+        self.assertEqual(d_http["sources"][2]["url"], TS_URL)
         self.assertFalse(d_http["mixed_content"])
         self.assertEqual(d_http["play_url"], "")
 
-        # HTTPS source on HTTPS page plays directly in the SPA.
+        # HTTPS source on HTTPS page tries direct first and adds CORS-relay fallback.
         r_https = fam.post(
             "/api/iptv/resolve",
             base_url=PUBLIC_BASE,
@@ -370,7 +381,9 @@ class IptvOffloadTests(unittest.TestCase):
         d_https = r_https.get_json()
         self.assertTrue(d_https["offload"])
         self.assertEqual(d_https["mode"], "hls")
-        self.assertEqual([s["mode"] for s in d_https["sources"]], ["hls"])
+        self.assertEqual([s["mode"] for s in d_https["sources"]], ["hls", "hls"])
+        self.assertEqual(d_https["sources"][0]["url"], HLS_URL)
+        self.assertTrue(d_https["sources"][1]["url"].startswith("/api/iptv/hls?lt="))
         self.assertFalse(d_https["mixed_content"])
         self.assertEqual(d_https["play_url"], "")
 
@@ -1098,7 +1111,7 @@ class IptvOffloadTests(unittest.TestCase):
         self.assertEqual(r_pub_server["mode"], "proxy")
         self.assertEqual(r_pub_server["reason"], "server_mode")
 
-    def test_in_iframe_https_live_uses_proxy_and_stops_previews(self):
+    def test_in_iframe_https_live_uses_relay_and_vod_http_stays_in_spa(self):
         fam_pub = self._login_client(self.family_res, PUBLIC_BASE)
         with mock.patch.object(stream_mod, "stop_preview_relays", return_value=1) as stop_prev:
             r_live = fam_pub.post(
@@ -1114,18 +1127,20 @@ class IptvOffloadTests(unittest.TestCase):
                 },
             ).get_json()
             self.assertTrue(stop_prev.called)
-            self.assertFalse(r_live["offload"])
-            self.assertEqual(r_live["mode"], "proxy")
-            self.assertEqual(r_live["reason"], "iframe_live_proxy")
+            self.assertTrue(r_live["offload"])
+            self.assertEqual([s["mode"] for s in r_live["sources"]], ["hls", "mpegts"])
+            self.assertTrue(r_live["sources"][0]["url"].startswith("/api/iptv/hls?lt="))
+            self.assertTrue(r_live["sources"][1]["url"].startswith("/api/iptv/ts_relay?lt="))
+            self.assertFalse(r_live["mixed_content"])
             self.assertEqual(r_live["play_url"], "")
 
-            # VOD with explicit client mode in iframe still returns play_url (SPA navigates top window).
+            # HTTP VOD without HTTPS upgrade inside /tv iframe stays in SPA using native passthrough (no /play exit).
             r_vod = fam_pub.post(
                 "/api/iptv/resolve",
                 base_url=PUBLIC_BASE,
                 json={
                     "url": MP4_URL,
-                    "title": "Odisseia 4K",
+                    "title": "Filme dorencdn",
                     "device_id": "web-iframe-1",
                     "page_https": True,
                     "in_iframe": True,
@@ -1134,9 +1149,127 @@ class IptvOffloadTests(unittest.TestCase):
                     "proc_mode": "client",
                 },
             ).get_json()
-            self.assertTrue(r_vod["offload"])
-            self.assertTrue(r_vod["mixed_content"])
-            self.assertTrue(r_vod["play_url"].startswith("http://tv.agilsystem.com.br/play#"))
+            self.assertFalse(r_vod["offload"])
+            self.assertEqual(r_vod["mode"], "proxy")
+            self.assertEqual(r_vod["reason"], "iframe_vod_proxy")
+            self.assertTrue(r_vod["proxy_native_vod"])
+            self.assertNotIn("remux=1", r_vod["proxy_url"])
+            self.assertEqual(r_vod["play_url"], "")
+
+    def test_signed_hls_and_ts_relays_rewrite_and_enforce_auth_and_ssrf(self):
+        from routes import play as play_mod
+
+        fam = self._login_client(self.family_res, PUBLIC_BASE)
+        resolved = fam.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={"url": TS_URL, "title": "Canal Relay", "device_id": "web-relay-1", "page_https": True, "in_iframe": True},
+        ).get_json()
+        hls_rel = resolved["sources"][0]["url"]
+        ts_rel = resolved["sources"][1]["url"]
+        anon = self.app.test_client()
+
+        master_m3u8 = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a1",NAME="PT",URI="/audio/pt.m3u8"\n'
+            '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.org/key.bin"\n'
+            '#EXT-X-MAP:URI="init.mp4"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=1200000\n"
+            "sub/playlist.m3u8\n"
+            "#EXTINF:4.0,\n"
+            "/seg/001.ts\n"
+            "#EXTINF:4.0,\n"
+            "http://127.0.0.1/private.ts\n"
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, body: bytes, final_url: str, status: int = 200, ctype: str = "application/vnd.apple.mpegurl"):
+                self._body = body
+                self._pos = 0
+                self._url = final_url
+                self.status = status
+                self.headers = {"Content-Type": ctype, "Content-Length": str(len(body))}
+                self.closed = False
+
+            def geturl(self):
+                return self._url
+
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    out = self._body[self._pos:]
+                    self._pos = len(self._body)
+                    return out
+                out = self._body[self._pos:self._pos + n]
+                self._pos += len(out)
+                return out
+
+            def close(self):
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def _fake_safe_url(raw, schemes=("http", "https")):
+            s = str(raw or "").strip()
+            if "127.0.0.1" in s or "localhost" in s:
+                return ""
+            return s if s.startswith(("http://", "https://")) else ""
+
+        seen_reqs = []
+
+        def _fake_urlopen(req, timeout=6.0, context=None):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            seen_reqs.append((u, dict(req.headers)))
+            if u.endswith("12345.m3u8"):
+                return _FakeResp(master_m3u8, "http://edge.example.org/hls/12345.m3u8")
+            if u.endswith("key.bin"):
+                return _FakeResp(b"K" * 16, u, ctype="application/octet-stream")
+            if u.endswith("001.ts"):
+                return _FakeResp(b"\x47" * 188, u, ctype="video/mp2t")
+            return _FakeResp(b"\x47" * 376, u, ctype="video/mp2t")
+
+        with mock.patch("routes.play.is_safe_remote_url", side_effect=_fake_safe_url), \
+             mock.patch("routes.play.safe_urlopen", side_effect=_fake_urlopen):
+            r_hls = anon.get(hls_rel, base_url=PUBLIC_BASE)
+            self.assertEqual(r_hls.status_code, 200)
+            self.assertEqual(r_hls.headers.get("Access-Control-Allow-Origin"), "*")
+            body = r_hls.get_data(as_text=True)
+            self.assertNotIn("127.0.0.1", body)
+            self.assertIn("/api/iptv/hls?", body)
+            self.assertIn("/api/iptv/hls_seg?", body)
+
+            # Extract signed segment/key URLs produced by playlist rewrite and fetch them via lt-auth.
+            seg_urls = re.findall(r"(/api/iptv/hls_seg\?[^\s\"']+)", body)
+            self.assertGreaterEqual(len(seg_urls), 3)
+            r_key = anon.get(seg_urls[0], base_url=PUBLIC_BASE)
+            self.assertEqual(r_key.status_code, 200)
+            self.assertEqual(r_key.get_data(), b"K" * 16)
+
+            r_seg = anon.get(seg_urls[-1], base_url=PUBLIC_BASE, headers={"Range": "bytes=0-187"})
+            self.assertEqual(r_seg.status_code, 200)
+            self.assertEqual(r_seg.get_data(), b"\x47" * 188)
+            self.assertEqual(r_seg.headers.get("Access-Control-Allow-Origin"), "*")
+            self.assertEqual(seen_reqs[-1][1].get("Range"), "bytes=0-187")
+
+            # Raw TS relay streams bytes with CORS header.
+            r_ts = anon.get(ts_rel, base_url=PUBLIC_BASE)
+            self.assertEqual(r_ts.status_code, 200)
+            self.assertEqual(r_ts.get_data(), b"\x47" * 376)
+            self.assertEqual(r_ts.headers.get("Access-Control-Allow-Origin"), "*")
+
+            # Tampered sig / tampered URL / missing lease rejected.
+            self.assertIn(anon.get(hls_rel[:-4] + "0000", base_url=PUBLIC_BASE).status_code, (401, 403, 404))
+            bad_u = base64.urlsafe_b64encode(b"https://evil.example/a.ts").decode("ascii").rstrip("=")
+            tampered_u = re.sub(r"u=[^&]+", "u=" + bad_u, hls_rel)
+            self.assertIn(anon.get(tampered_u, base_url=PUBLIC_BASE).status_code, (401, 403, 404))
+            self.assertIn(anon.get("/api/iptv/hls", base_url=PUBLIC_BASE).status_code, (401, 403, 404))
+
+            # Revoking the caller account invalidates signed relay access.
+            access.revoke_token(self.family_res["record"]["id"])
+            self.assertIn(anon.get(hls_rel, base_url=PUBLIC_BASE).status_code, (401, 403))
 
     def test_lease_persists_across_memory_reset(self):
         lease = self._create_lease(device_id="web-persist-1", url=MP4_URL, now=None, ttl_sec=60.0)

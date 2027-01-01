@@ -39,6 +39,7 @@ _PUBLIC_PLAY_ASSETS = ("/play/player.js",)
 _PUBLIC_PLAY_VENDOR_PREFIX = "/play/vendor/"
 _PUBLIC_APP_PREFIX = "/api/app/"
 _STREAM_LEASE_PATHS = ("/stream.ts", "/stream.mp4")
+_LEASE_RELAY_PATHS = ("/api/iptv/hls", "/api/iptv/hls_seg", "/api/iptv/ts_relay")
 
 # Paths reserved for the administrator token (required on public AND LAN).
 ADMIN_EXACT = {"/admin", "/remote", "/api/devices"}
@@ -245,8 +246,21 @@ def _account_for_lease(lease: dict) -> Optional[dict]:
 
 
 def _lease_stream_auth(req, path: str) -> Optional[dict]:
-    """Authorize a public /stream request carrying a valid ``?lt=`` lease."""
-    if req.method not in ("GET", "HEAD") or path not in _STREAM_LEASE_PATHS:
+    """Authorize a /stream or client relay request carrying a valid ``?lt=`` lease."""
+    if req.method not in ("GET", "HEAD"):
+        return None
+    if path in _LEASE_RELAY_PATHS:
+        lt = (req.args.get("lt") or "").strip()
+        u = (req.args.get("u") or "").strip()
+        sig = (req.args.get("sig") or "").strip()
+        try:
+            lease, target = iptv_offload.verify_relay_url(lt, u, sig)
+        except Exception:
+            lease, target = None, ""
+        if not lease or not target:
+            return None
+        return _account_for_lease(lease)
+    if path not in _STREAM_LEASE_PATHS:
         return None
     lt = (req.args.get("lt") or "").strip()
     b64 = (req.args.get("b64") or "").strip()
@@ -854,7 +868,7 @@ def guard():
     # Public HTTP /play page has no session cookie; its proxy fallback authorizes
     # only the exact stream URL bound to a signed, active lease.
     lease_acct = None
-    if not rec and path in _STREAM_LEASE_PATHS:
+    if not rec and (path in _STREAM_LEASE_PATHS or path in _LEASE_RELAY_PATHS):
         lease_acct = _lease_stream_auth(req, path)
         if lease_acct:
             g.access_token = lease_acct

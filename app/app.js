@@ -449,6 +449,13 @@ var Main = {
             var onFsChange = function() { Main.syncPlayerFullscreenUI(); };
             try { document.addEventListener("fullscreenchange", onFsChange); } catch (efs1) {}
             try { document.addEventListener("webkitfullscreenchange", onFsChange); } catch (efs2) {}
+            try {
+                document.addEventListener("visibilitychange", function() {
+                    if (!document.hidden && Main.view === "player" && Main.isPlaying) {
+                        Main.pushRemoteHeartbeat(true);
+                    }
+                });
+            } catch (evis) {}
         }
         try {
             if (pluginAPI && pluginAPI.SetBannerState) {
@@ -4173,7 +4180,7 @@ var Main = {
             return;
         }
         if (this.isLiveChannel()) {
-            var liveStallLimit = (this._offloadActive && !this._offloadForcingProxy) ? 5000 : 10000;
+            var liveStallLimit = (this._offloadActive && !this._offloadForcingProxy) ? 8000 : 10000;
             if ((now - this.lastPlaybackProgressTs) < liveStallLimit || this._stallReconnectPending) return;
             this._stallReconnectPending = true;
             if (this._offloadActive && !this._offloadForcingProxy) {
@@ -6198,6 +6205,9 @@ var Main = {
         var mode = String(src.mode || "").toLowerCase();
         var url = String(src.url || "");
         if (!url) { this._handleOffloadDirectError("empty_source"); return; }
+        if (url.indexOf("/") === 0 && typeof PROXY_URL === "string" && PROXY_URL) {
+            url = PROXY_URL + url;
+        }
         this._offloadAttemptSeq = (this._offloadAttemptSeq || 0) + 1;
         var attempt = this._offloadAttemptSeq;
         this._offloadCurrentAttempt = attempt;
@@ -6206,13 +6216,14 @@ var Main = {
         this._liveStallTimes = [];
         this._offloadSourceStartTs = (new Date()).getTime();
         var qual = (this.currentChannelMeta && this.currentChannelMeta.quality) ? this.currentChannelMeta.quality : "AUTO";
-        this.showLoadingPanel(this.currentStreamBadge || "VIDEO", this.currentStreamTitle || "Stream", qual, "CONECTANDO DIRETO (" + (index + 1) + "/" + sources.length + ")...");
+        var connLabel = (url.indexOf("/api/iptv/") !== -1) ? "CONECTANDO CLIENTE" : "CONECTANDO DIRETO";
+        this.showLoadingPanel(this.currentStreamBadge || "VIDEO", this.currentStreamTitle || "Stream", qual, connLabel + " (" + (index + 1) + "/" + sources.length + ")...");
         var fail = function(reason) {
             if (attempt !== self._offloadAttemptSeq) return;
             if (!self._offloadActive || self._offloadForcingProxy) return;
             self._handleOffloadDirectError(reason);
         };
-        var wdMs = lease.is_vod ? 10000 : (index > 0 ? 5000 : 7000);
+        var wdMs = lease.is_vod ? 10000 : (mode === "hls" ? 11000 : (index > 0 ? 6000 : 7500));
         var startWatchdog = function(ms) {
             self._clearOffloadWatchdog();
             self._offloadWatchdogTimer = setTimeout(function() {
@@ -6256,7 +6267,14 @@ var Main = {
                         var lastHlsRecoverTs = 0;
                         self._offloadEngine = { kind: "hls", inst: hls };
                         hls.on(HlsCtor.Events.ERROR, function(evt, data) {
-                            if (!data || !data.fatal) return;
+                            if (!data) return;
+                            var respCode = data.response ? (data.response.code || 0) : 0;
+                            if (!self.hasStartedPlaying && data.details === "manifestLoadError" && (index + 1) < sources.length &&
+                                (respCode === 0 || respCode === 403 || respCode === 404 || respCode === 410 || respCode === 502)) {
+                                fail("hls_fast_" + respCode);
+                                return;
+                            }
+                            if (!data.fatal) return;
                             var now = (new Date()).getTime();
                             if (self.hasStartedPlaying && (now - lastHlsRecoverTs) > 15000 && HlsCtor.ErrorTypes) {
                                 if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && typeof hls.recoverMediaError === "function") {

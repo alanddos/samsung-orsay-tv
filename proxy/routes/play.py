@@ -8,25 +8,31 @@ import re
 import ssl
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from flask import Blueprint, Response, g, jsonify, request
 
 from core import access, device_scope, iptv_offload, remote_control
-from core.sanitize import clean_text, is_safe_remote_url
+from core.sanitize import clean_text, is_safe_remote_url, safe_urlopen
 
 play_bp = Blueprint("play", __name__)
 
 _BROWSER_VOD_RE = re.compile(r"\.(?:mp4|m4v|webm|mov)(?:\?.*)?$", re.I)
 _UNSUPPORTED_VOD_RE = re.compile(r"\.(?:mkv|avi|flv|wmv|ts)(?:\?.*)?$", re.I)
 _WORKERS_TS_RE = re.compile(r"/t/(\d{9,11})\.")
+_M3U8_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 OPR/142.0.0.0"
 )
+_HLS_UA = "VLC/3.0.18 LibVLC/3.0.18"
+_RELAY_SSL_CTX = ssl.create_default_context()
+_RELAY_SSL_CTX.check_hostname = False
+_RELAY_SSL_CTX.verify_mode = ssl.CERT_NONE
 _https_vod_lock = threading.Lock()
 _https_vod_cache: Dict[str, Tuple[str, float]] = {}
 
@@ -236,6 +242,96 @@ def _classify_sources(
     return chosen, sources, is_vod, proxy_native_vod, swap_reason or ""
 
 
+def _make_signed_relay_path(endpoint: str, token: str, target_url: str) -> str:
+    """Build a lease-bound, HMAC-signed relay path safe for HTTPS browser pages."""
+    b64 = base64.urlsafe_b64encode(str(target_url).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = iptv_offload.sign_relay_url(token, target_url)
+    return (
+        f"{endpoint}?lt={quote(token, safe='')}"
+        f"&u={quote(b64, safe='')}&sig={quote(sig, safe='')}"
+    )
+
+
+def _make_browser_sources(
+    sources: List[Dict[str, str]],
+    token: str,
+    *,
+    https_page: bool,
+) -> List[Dict[str, str]]:
+    """Transform direct sources into CORS/HTTPS-safe client sources when needed."""
+    out: List[Dict[str, str]] = []
+    seen = set()
+
+    def _add(url_val: str, mode_val: str) -> None:
+        key = (mode_val, url_val)
+        if not url_val or key in seen:
+            return
+        seen.add(key)
+        out.append({"url": url_val, "mode": mode_val})
+
+    for src in sources or []:
+        u = str(src.get("url") or "").strip()
+        mode = str(src.get("mode") or "").strip().lower()
+        if not u or not mode:
+            continue
+        is_http = u.lower().startswith("http://")
+        if mode == "hls":
+            if https_page and is_http:
+                _add(_make_signed_relay_path("/api/iptv/hls", token, u), "hls")
+            else:
+                _add(u, "hls")
+                _add(_make_signed_relay_path("/api/iptv/hls", token, u), "hls")
+        elif mode == "mpegts":
+            if https_page and is_http:
+                _add(_make_signed_relay_path("/api/iptv/ts_relay", token, u), "mpegts")
+            else:
+                _add(u, "mpegts")
+        else:
+            _add(u, mode)
+    return out
+
+
+def _rewrite_m3u8_manifest(text: str, base_url: str, token: str) -> str:
+    """Rewrite M3U8 URIs (playlists, segments, keys, maps) to signed proxy relays."""
+    out: List[str] = []
+    next_is_playlist = False
+
+    def _signed_target(raw_uri: str, force_hls: bool = False) -> str:
+        abs_u = urljoin(base_url, str(raw_uri or "").strip())
+        safe_u = is_safe_remote_url(abs_u, schemes=("http", "https"))
+        if not safe_u:
+            return ""
+        is_pl = force_hls or urlsplit(safe_u).path.lower().endswith((".m3u8", ".m3u"))
+        ep = "/api/iptv/hls" if is_pl else "/api/iptv/hls_seg"
+        return _make_signed_relay_path(ep, token, safe_u)
+
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            out.append(ln)
+            continue
+        if s.startswith("#"):
+            up = s.upper()
+            if up.startswith("#EXT-X-STREAM-INF"):
+                next_is_playlist = True
+                out.append(ln)
+                continue
+            if up.startswith(("#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-KEY", "#EXT-X-SESSION-KEY", "#EXT-X-MAP")):
+                force_hls = up.startswith(("#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF"))
+                def _repl(m):
+                    rewritten = _signed_target(m.group(1), force_hls=force_hls)
+                    return f'URI="{rewritten}"' if rewritten else m.group(0)
+                out.append(_M3U8_URI_ATTR_RE.sub(_repl, ln))
+                continue
+            out.append(ln)
+            continue
+        rewritten = _signed_target(s, force_hls=next_is_playlist)
+        next_is_playlist = False
+        if rewritten:
+            out.append(rewritten)
+    return "\n".join(out)
+
+
 def _normalize_logo(raw: object) -> str:
     txt = str(raw or "").strip()[:500]
     if not txt:
@@ -419,16 +515,17 @@ def resolve_iptv():
                         sources = [{"url": upgraded, "mode": "native"}]
                         break
     has_http_source = any(str(s.get("url") or "").lower().startswith("http://") for s in (sources or []))
-    if offload_ok and https_page and has_http_source and in_iframe and (not is_vod):
-        # /tv embeds /tv-app inside an HTTPS iframe where navigating to http://.../play
-        # is blocked as mixed-content subframe navigation; live TS relays cheaply in-SPA.
-        offload_ok = False
-        offload_reason = "iframe_live_proxy"
-    elif offload_ok and https_page and has_http_source and play_https_upgraded:
-        # Browser already auto-upgrades http://.../play -> https://.../play, which falls
-        # right back to proxy while losing SPA navigation; stay inside MeuTV instead.
-        offload_ok = False
-        offload_reason = "play_https_upgraded"
+    if offload_ok and https_page and has_http_source and is_vod:
+        if play_https_upgraded:
+            # Browser already auto-upgrades http://.../play -> https://.../play, which falls
+            # right back to proxy while losing SPA navigation; stay inside MeuTV instead.
+            offload_ok = False
+            offload_reason = "play_https_upgraded"
+        elif in_iframe:
+            # Keep /tv iframe users inside the SPA (no navigation loss to /play);
+            # compatible MP4 uses Python Range passthrough with zero FFmpeg.
+            offload_ok = False
+            offload_reason = "iframe_vod_proxy"
     if (not offload_ok) or (not chosen) or (not sources):
         reason = offload_reason or ("upstream_unavailable" if not chosen else "unsupported")
         return jsonify({
@@ -520,7 +617,8 @@ def resolve_iptv():
         https_page = _parse_bool(page_https_raw)
     else:
         https_page = _is_https(request)
-    has_http_source = any(str(s.get("url") or "").lower().startswith("http://") for s in sources)
+    client_sources = _make_browser_sources(sources, token, https_page=https_page)
+    has_http_source = any(str(s.get("url") or "").lower().startswith("http://") for s in client_sources)
     needs_play_page = bool(https_page and has_http_source)
     play_url = ""
     if needs_play_page:
@@ -530,6 +628,8 @@ def resolve_iptv():
 
     data = _lease_payload(lease)
     data.update({
+        "sources": client_sources,
+        "mode": (client_sources[0]["mode"] if client_sources else data.get("mode") or "proxy"),
         "offload": True,
         "reason": "",
         "mixed_content": needs_play_page,
@@ -746,3 +846,135 @@ def play_vendor_asset(asset: str):
     if asset not in ("hls.min.js", "mpegts.min.js"):
         return Response("Not found", status=404)
     return _serve_app_file("vendor/" + asset, "application/javascript; charset=utf-8")
+
+
+def _cors_error(msg: str, status: int) -> Response:
+    resp = Response(msg, status=status, mimetype="text/plain; charset=utf-8")
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _authorize_relay_request() -> Tuple[Optional[Dict[str, Any]], str, str, Optional[Response]]:
+    """Validate lt/u/sig parameters, account state, and SSRF target safety."""
+    lt = str(request.args.get("lt") or "").strip()
+    u = str(request.args.get("u") or "").strip()
+    sig = str(request.args.get("sig") or "").strip()
+    rec, target = iptv_offload.verify_relay_url(lt, u, sig)
+    if not rec or not target:
+        return None, "", "", _cors_error("lease_expired", 404)
+    if not _lease_account_active(rec):
+        iptv_offload.release_lease(lt)
+        return None, "", "", _cors_error("access_revoked", 403)
+    safe_u = is_safe_remote_url(target, schemes=("http", "https"))
+    if not safe_u:
+        return None, "", "", _cors_error("unsafe_url", 403)
+    return rec, lt, safe_u, None
+
+
+def _stream_relay_response(safe_u: str, default_mime: str, *, forward_range: bool = False) -> Response:
+    """Stream raw upstream bytes over HTTPS with CORS headers and zero FFmpeg."""
+    hdrs = {"User-Agent": _HLS_UA}
+    if forward_range:
+        rng = (request.headers.get("Range") or "").strip()
+        if rng:
+            hdrs["Range"] = rng
+    req = urllib.request.Request(safe_u, headers=hdrs)
+    try:
+        upstream = safe_urlopen(req, timeout=8.0, context=_RELAY_SSL_CTX)
+    except urllib.error.HTTPError as he:
+        code = int(getattr(he, "code", 502) or 502)
+        try:
+            he.close()
+        except Exception:
+            pass
+        return _cors_error(f"upstream_{code}", code if code in (403, 404, 410, 416) else 502)
+    except Exception:
+        return _cors_error("upstream_error", 502)
+
+    status_code = int(getattr(upstream, "status", 200) or 200)
+    up_ct = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if up_ct and up_ct not in ("text/plain", "text/html", "application/octet-stream"):
+        mimetype = up_ct
+    else:
+        mimetype = default_mime
+
+    def _close_upstream():
+        try:
+            upstream.close()
+        except Exception:
+            pass
+
+    def _gen():
+        try:
+            while True:
+                chunk = upstream.read(32768)
+                if not chunk:
+                    break
+                yield chunk
+        except GeneratorExit:
+            pass
+        finally:
+            _close_upstream()
+
+    resp = Response(_gen(), status=status_code, mimetype=mimetype)
+    resp.call_on_close(_close_upstream)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Accel-Buffering"] = "no"
+    for hdr_name in ("Content-Length", "Content-Range", "Accept-Ranges"):
+        val = upstream.headers.get(hdr_name)
+        if val:
+            resp.headers[hdr_name] = val
+    return resp
+
+
+@play_bp.route("/api/iptv/hls", methods=["GET"])
+def relay_hls_playlist():
+    """Fetch an upstream M3U8 playlist and rewrite entries to signed HTTPS relays."""
+    _, lt, safe_u, err_resp = _authorize_relay_request()
+    if err_resp is not None:
+        return err_resp
+    req = urllib.request.Request(safe_u, headers={"User-Agent": _HLS_UA})
+    try:
+        with safe_urlopen(req, timeout=6.0, context=_RELAY_SSL_CTX) as upstream:
+            final_u = str(upstream.geturl() or safe_u).strip()
+            if not is_safe_remote_url(final_u, schemes=("http", "https")):
+                return _cors_error("unsafe_redirect", 403)
+            raw_bytes = upstream.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as he:
+        code = int(getattr(he, "code", 502) or 502)
+        try:
+            he.close()
+        except Exception:
+            pass
+        return _cors_error(f"upstream_{code}", code if code in (403, 404, 410) else 502)
+    except Exception:
+        return _cors_error("upstream_error", 502)
+
+    txt = raw_bytes.decode("utf-8", errors="ignore")
+    if "#EXTM3U" not in txt[:512]:
+        return _cors_error("invalid_m3u8", 502)
+    rewritten = _rewrite_m3u8_manifest(txt, final_u, lt)
+    resp = Response(rewritten.encode("utf-8"), status=200, mimetype="application/vnd.apple.mpegurl")
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@play_bp.route("/api/iptv/hls_seg", methods=["GET"])
+def relay_hls_segment():
+    """Zero-FFmpeg HLS segment/key passthrough over HTTPS with CORS headers."""
+    _, _, safe_u, err_resp = _authorize_relay_request()
+    if err_resp is not None:
+        return err_resp
+    return _stream_relay_response(safe_u, "video/mp2t", forward_range=True)
+
+
+@play_bp.route("/api/iptv/ts_relay", methods=["GET"])
+def relay_mpegts_stream():
+    """Zero-FFmpeg raw MPEG-TS byte passthrough for mpegts.js inside HTTPS SPA."""
+    _, _, safe_u, err_resp = _authorize_relay_request()
+    if err_resp is not None:
+        return err_resp
+    return _stream_relay_response(safe_u, "video/mp2t", forward_range=False)
