@@ -4340,7 +4340,7 @@ var Main = {
             return;
         }
         if (this.isLiveChannel()) {
-            var liveStallLimit = (this._offloadActive && !this._offloadForcingProxy) ? 8000 : 10000;
+            var liveStallLimit = (this._offloadActive && !this._offloadForcingProxy) ? 8000 : 20000;
             if ((now - this.lastPlaybackProgressTs) < liveStallLimit || this._stallReconnectPending) return;
             this._stallReconnectPending = true;
             if (this._offloadActive && !this._offloadForcingProxy) {
@@ -9070,6 +9070,9 @@ var Main = {
             }
             if (rawCur >= 10) {
                 self.vodRetryCount = 0;
+            }
+            if (rawCur >= 18) {
+                self.liveRetryCount = 0;
             }
             if (rawCur >= 15 && self.stallCount === 0 && !self.reportedOk && self.currentChannelMeta && !self.offlinePromptOpen) {
                 self.reportedOk = true;

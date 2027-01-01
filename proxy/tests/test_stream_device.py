@@ -1632,6 +1632,74 @@ class StreamDeviceTests(unittest.TestCase):
             with stream_mod._duration_lock:
                 stream_mod._codec_cache.pop(vod_url, None)
 
+    def test_feed_hls_loop_paces_long_segments_without_starving_and_stops_cleanly(self):
+        import io
+
+        relay = self._bare_relay()
+        relay.lock = threading.Lock()
+        relay.cond = threading.Condition(relay.lock)
+        relay._stop_flag = False
+        sleep_calls = []
+        relay._sleep_interruptible = lambda s: sleep_calls.append(float(s))
+
+        # 240 TS packets (~45 KB) per segment with TARGETDURATION=10
+        big_seg0 = self._ts_pkt(0x0100, b"0" * 184) * 240
+        big_seg1 = self._ts_pkt(0x0100, b"1" * 184) * 240
+        init_txt = (
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:50\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        # First verify ended playlist does NOT pace even with target_dur=10, then live playlist DOES pace seg 1+.
+        live_txt = (
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:50\n"
+            "/seg_50.ts\n/seg_51.ts\n"
+        )
+        polls = [
+            ("http://cdn.test/live.m3u8", live_txt),
+            ("http://cdn.test/live.m3u8", "#EXTM3U\n#EXT-X-ENDLIST\n"),
+        ]
+
+        class FakeResp:
+            def __init__(self, data):
+                self.status = 200
+                self.headers = {"Content-Length": str(len(data))}
+                self._buf = data
+
+            def read(self, n):
+                out = self._buf[:n]
+                self._buf = self._buf[n:]
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdin.close = lambda: None
+
+            def poll(self):
+                return None
+
+        proc = FakeProc()
+        with mock.patch.object(stream_mod, "_fetch_text_follow_redirect", side_effect=polls), \
+             mock.patch.object(stream_mod, "safe_urlopen", side_effect=lambda req, **kw: FakeResp(big_seg0 if "seg_50" in req.full_url else big_seg1)), \
+             mock.patch.object(stream_mod, "is_safe_remote_url", side_effect=lambda u: u):
+            init_base, init_body = "http://cdn.test/live.m3u8", live_txt
+            # Consume poll 0 via init_body, poll 1 ends loop
+            polls.pop(0)
+            relay._feed_hls_loop("http://cdn.test/live.m3u8", proc, init_base, init_body)
+
+        written = proc.stdin.getvalue()
+        self.assertEqual(len(written), len(big_seg0) + len(big_seg1))
+        self.assertEqual(written[:len(big_seg0)], big_seg0)
+        self.assertEqual(written[len(big_seg0):], big_seg1)
+        # seg_51 (seg_idx >= 1 on TARGETDURATION=10 live stream) triggered bounded sub-second pacing sleeps.
+        self.assertTrue(any(0.01 < s <= 0.45 for s in sleep_calls), f"Expected pacing sleeps, got {sleep_calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

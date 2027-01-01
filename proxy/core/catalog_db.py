@@ -468,6 +468,36 @@ def source_has_active_channels(source_key: str, path: Optional[Path] = None) -> 
         return False
 
 
+def source_is_synced(source_key: str, path: Optional[Path] = None) -> bool:
+    """True when a source already has owned channels OR was cleanly imported into sources.
+
+    Shadowed/duplicate M3U lists can end with owned == 0 while still recording
+    raw_count > 0 in `sources`; checking `sources` avoids an endless re-import loop.
+    """
+    if not source_key or not db_exists(path):
+        return False
+    try:
+        with _connect(path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM channels WHERE source_key=? AND active=1 LIMIT 1",
+                (source_key,),
+            ).fetchone()
+            if row is not None:
+                return True
+            any_row = conn.execute(
+                "SELECT 1 FROM channels WHERE active=1 LIMIT 1"
+            ).fetchone()
+            if any_row is None:
+                return False
+            src_row = conn.execute(
+                "SELECT 1 FROM sources WHERE source_key=? AND raw_count>0 AND COALESCE(last_error,'')='' LIMIT 1",
+                (source_key,),
+            ).fetchone()
+            return src_row is not None
+    except sqlite3.Error:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Parsing / import
 # ---------------------------------------------------------------------------
@@ -1221,6 +1251,8 @@ def import_stream(
                 conn.commit()
                 if progress:
                     progress(imported)
+                if imported % (batch_size * 2) == 0:
+                    time.sleep(0.002)
 
         if batch:
             _batch_upsert(conn, batch)

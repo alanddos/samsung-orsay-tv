@@ -1097,7 +1097,8 @@ class StreamRelay:
         first_poll = True
         err_streak = 0
         cur_base, cur_text = init_base, init_text
-        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=512)
+        chunk_q: "queue.Queue[Optional[Tuple[bytes, float, int]]]" = queue.Queue(maxsize=512)
+        seg_idx = [0]
 
         def _parse_seq_num(key: str) -> Optional[int]:
             if key.startswith("seq:"):
@@ -1117,7 +1118,7 @@ class StreamRelay:
             if snum is not None:
                 highest_seq = snum if highest_seq is None else max(highest_seq, snum)
 
-        def _download_segment(seg_url: str) -> Tuple[bool, bool]:
+        def _download_segment(seg_url: str, seg_pace_sec: float = 0.0) -> Tuple[bool, bool]:
             """Stream TS-aligned chunks to chunk_q. Returns (ok, sent_any_bytes)."""
             safe_seg = is_safe_remote_url(seg_url)
             if not safe_seg:
@@ -1130,6 +1131,12 @@ class StreamRelay:
                 with safe_urlopen(req, timeout=8.0, context=_SSL_CTX) as sresp:
                     if sresp.status != 200:
                         return False, False
+                    hdrs = getattr(sresp, "headers", None)
+                    try:
+                        clen = int(hdrs.get("Content-Length") or 0) if hdrs else 0
+                    except (TypeError, ValueError, AttributeError):
+                        clen = 0
+                    est_bytes = max(clen, 393216) if seg_pace_sec > 0 else 0
                     while not self._stop_flag and proc.poll() is None:
                         chunk = sresp.read(32768)
                         if not chunk:
@@ -1154,7 +1161,7 @@ class StreamRelay:
                         self._upstream_alive_ts = time.time()
                         while not self._stop_flag and proc.poll() is None:
                             try:
-                                chunk_q.put(aligned, timeout=0.5)
+                                chunk_q.put((aligned, seg_pace_sec, est_bytes), timeout=0.5)
                                 break
                             except queue.Full:
                                 continue
@@ -1168,7 +1175,7 @@ class StreamRelay:
                         sent_any = True
                         while not self._stop_flag and proc.poll() is None:
                             try:
-                                chunk_q.put(aligned, timeout=0.5)
+                                chunk_q.put((aligned, seg_pace_sec, 0), timeout=0.5)
                                 break
                             except queue.Full:
                                 continue
@@ -1177,15 +1184,36 @@ class StreamRelay:
                 return False, sent_any
 
         def _stdin_writer() -> None:
+            slice_bytes = (24576 // _TS_PACKET_SIZE) * _TS_PACKET_SIZE
             try:
                 while not self._stop_flag and proc.poll() is None:
                     try:
-                        chunk_data = chunk_q.get(timeout=0.5)
+                        item = chunk_q.get(timeout=0.5)
                     except queue.Empty:
                         continue
-                    if chunk_data is None:
+                    if item is None:
                         break
-                    if proc.stdin:
+                    chunk_data, seg_pace, est_bytes = item
+                    if not proc.stdin:
+                        continue
+                    # Smooth out long-segment HLS bursts (e.g. 10s segments downloading in 0.4s)
+                    # so Samsung TVs never see 9s dead-air TCP gaps after initial startup.
+                    if seg_pace > 0.0 and est_bytes > 0:
+                        qdepth = chunk_q.qsize()
+                        rate_scale = 0.4 if qdepth >= 64 else 1.0
+                        eff_pace = seg_pace * rate_scale
+                        pos = 0
+                        total_c = len(chunk_data)
+                        while pos < total_c and not self._stop_flag and proc.poll() is None:
+                            sub = chunk_data[pos:pos + slice_bytes]
+                            pos += len(sub)
+                            proc.stdin.write(sub)
+                            proc.stdin.flush()
+                            self._upstream_alive_ts = time.time()
+                            wait_dt = eff_pace * (len(sub) / float(max(est_bytes, len(sub))))
+                            if wait_dt >= 0.015 and chunk_q.qsize() < 96:
+                                self._sleep_interruptible(min(0.45, wait_dt))
+                    else:
                         proc.stdin.write(chunk_data)
                         proc.stdin.flush()
             except (BrokenPipeError, OSError, ValueError):
@@ -1247,12 +1275,16 @@ class StreamRelay:
                     if seg_key in seen_set or (snum is not None and highest_seq is not None and snum <= highest_seq):
                         continue
 
-                    ok, sent_any = _download_segment(seg_url)
+                    seg_pace = 0.0
+                    if not ended and target_dur >= 6.0 and seg_idx[0] >= 1:
+                        seg_pace = max(3.5, min(9.2, target_dur * 0.90))
+                    seg_idx[0] += 1
+                    ok, sent_any = _download_segment(seg_url, seg_pace)
 
                     has_newer = idx_s < len(segments) - 1
                     if not ok and not sent_any and not self._stop_flag and proc.poll() is None:
                         self._sleep_interruptible(0.4)
-                        ok, sent_any = _download_segment(seg_url)
+                        ok, sent_any = _download_segment(seg_url, seg_pace)
 
                     if ok:
                         _mark_seen(seg_key, snum)
@@ -1264,7 +1296,10 @@ class StreamRelay:
 
                 if ended:
                     break
-                wait_s = max(1.0, min(3.0, target_dur * 0.3)) if fetched_any else 1.2
+                if target_dur >= 6.0:
+                    wait_s = max(1.0, min(2.0, target_dur * 0.22)) if fetched_any else 1.0
+                else:
+                    wait_s = max(1.0, min(3.0, target_dur * 0.3)) if fetched_any else 1.2
                 self._sleep_interruptible(wait_s)
         finally:
             try:
@@ -2987,7 +3022,17 @@ def stream():
         response.call_on_close(cleanup_mp4)
         response.headers['Content-Disposition'] = 'inline; filename="stream.mp4"'
     else:
-        response = Response(relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview, device_id=device_id), mimetype='video/MP2T')
+        def _ts_aligned_stream():
+            aligner = _LeadingAudioTsAligner(max_probe_bytes=131072)
+            for chunk in relay.iter_chunks(start_seq, on_close=unsub_once, preview=preview, device_id=device_id):
+                aligned = aligner.feed(chunk)
+                if aligned:
+                    yield aligned
+            if getattr(aligner, "_pre_buf", None):
+                yield bytes(aligner._pre_buf)
+                aligner._pre_buf.clear()
+
+        response = Response(_ts_aligned_stream(), mimetype='video/MP2T')
         response.call_on_close(unsub_once)
         response.headers['Content-Disposition'] = 'inline; filename="stream.ts"'
 

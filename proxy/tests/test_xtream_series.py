@@ -1182,6 +1182,67 @@ class XtreamSeriesTests(unittest.TestCase):
             res = xtream_series.expand_stub_url("http://xt.lock.test/series/u1/p1/555.mp4", path=tmp_db)
             self.assertIsNone(res)
 
+    def test_duplicate_source_with_zero_owned_channels_not_reimported_and_sync_defers_while_viewing(self):
+        from core import catalog_db, playlist_sync
+
+        root = Path(self._tmp.name) / "dup_sync"
+        pdir = root / "playlists"
+        cdir = root / "cache"
+        db_path = cdir / "catalog.db"
+        pdir.mkdir(parents=True, exist_ok=True)
+        cdir.mkdir(parents=True, exist_ok=True)
+
+        m3u_dup = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="ESPORTES",ESPN HD',
+            "http://dup.live.test/u/p/598913.ts",
+        ])
+        u1 = "https://raw.githubusercontent.com/Ramys/Iptv-Brasil-2026/master/CanaisBR01.m3u8"
+        u2 = "https://raw.githubusercontent.com/Ramys/Iptv-Brasil-2026/master/Canais.m3u8"
+        catalog_db.import_text(m3u_dup, label="RAMIC BR1", source_key=catalog_db.source_key_for_url(u1), source_url=u1, path=db_path)
+        catalog_db.import_text(m3u_dup, label="RAMIC", source_key=catalog_db.source_key_for_url(u2), source_url=u2, path=db_path)
+
+        # Second list owns 0 channels in `channels`, yet is cleanly synced in `sources`.
+        self.assertFalse(catalog_db.source_has_active_channels(catalog_db.source_key_for_url(u2), path=db_path))
+        self.assertTrue(catalog_db.source_is_synced(catalog_db.source_key_for_url(u2), path=db_path))
+
+        (pdir / "sources.json").write_text(
+            json.dumps([{"name": "RAMIC BR1", "url": u1}, {"name": "RAMIC", "url": u2}]),
+            encoding="utf-8",
+        )
+        (cdir / "playlist_sync.json").write_text(
+            json.dumps({
+                "iptv_org_enabled": False,
+                "auto_sync_enabled": True,
+                "entries": {
+                    f"source:{catalog_db.source_key_for_url(u1).split(':', 1)[1]}": {"sha": "s1", "etag": "e1", "raw_etag": "r1"},
+                    f"source:{catalog_db.source_key_for_url(u2).split(':', 1)[1]}": {"sha": "s2", "etag": "e2", "raw_etag": "r2"},
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        orig_cache_cfg = playlist_sync.CACHE_DIR
+        playlist_sync.CACHE_DIR = cdir
+        try:
+            with mock.patch.dict(os.environ, {"CATALOG_DB": str(db_path), "CACHE_DIR": str(cdir), "PLAYLISTS_DIR": str(pdir), "IPTV_CATALOG_DB": "1"}), \
+                 mock.patch.object(catalog_db, "import_url") as mock_imp, \
+                 mock.patch.object(playlist_sync, "_fetch_latest_commit", return_value=("unchanged", None, "e")) as mock_gh:
+                # 1) Defer while viewer is active: never touches GitHub or imports.
+                with mock.patch.object(playlist_sync, "_active_viewers_streaming", return_value=True):
+                    playlist_sync.sync_playlists_now(force_download=False, defer_if_busy=True)
+                mock_gh.assert_not_called()
+                mock_imp.assert_not_called()
+
+                # 2) Idle 304 unchanged check on shadowed duplicate source: MUST NOT re-import!
+                with mock.patch.object(playlist_sync, "_active_viewers_streaming", return_value=False):
+                    st = playlist_sync.sync_playlists_now(force_download=False, defer_if_busy=True)
+                self.assertEqual(mock_gh.call_count, 2)
+                mock_imp.assert_not_called()
+                self.assertEqual(len(st["entries"]), 2)
+        finally:
+            playlist_sync.CACHE_DIR = orig_cache_cfg
+
 
 if __name__ == "__main__":
     unittest.main()

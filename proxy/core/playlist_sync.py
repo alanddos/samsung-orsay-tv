@@ -40,6 +40,14 @@ _syncing = False
 _scheduler_started = False
 
 
+def _active_viewers_streaming() -> bool:
+    try:
+        from routes.stream import active_viewer_count
+        return active_viewer_count() > 0
+    except Exception:
+        return False
+
+
 def _sync_state_file() -> Path:
     cache_root = Path(os.environ.get("CACHE_DIR", str(CACHE_DIR)))
     return cache_root / "playlist_sync.json"
@@ -320,9 +328,11 @@ def _target_priority(label: str, path: str) -> int:
     return 2 if any(tok in low for tok in ("filme", "serie", "série", "vod")) else 0
 
 
-def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
+def sync_playlists_now(force_download: bool = False, defer_if_busy: bool = False) -> Dict[str, Any]:
     """Check GitHub commits/ETags for all tracked playlists and download updates."""
     global _syncing
+    if defer_if_busy and not force_download and _active_viewers_streaming():
+        return get_sync_status()
     if not _sync_lock.acquire(blocking=False):
         return get_sync_status()
 
@@ -357,7 +367,7 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
             in_catalog = False
             if catalog_mode:
                 for cand_u in (tgt.get("download_url") or "", tgt["raw_url"]):
-                    if cand_u and catalog_db.source_has_active_channels(
+                    if cand_u and catalog_db.source_is_synced(
                         catalog_db.source_key_for_url(cand_u)
                     ):
                         in_catalog = True
@@ -511,6 +521,8 @@ def sync_playlists_now(force_download: bool = False) -> Dict[str, Any]:
                     try:
                         catalog_db.facets()
                         catalog_db.stats()
+                        if _active_viewers_streaming():
+                            return
                         hres = catalog_db.probe_all_hosts()
                         if int(hres.get("hosts_bad") or 0) > 0:
                             health_registry.bump_iptv_version(
@@ -583,15 +595,19 @@ def start_sync_scheduler() -> None:
     def _loop() -> None:
         time.sleep(30)
         while True:
+            deferred = False
             try:
                 with _lock:
                     st = _load_state_locked()
                     enabled = bool(st.get("auto_sync_enabled", True))
                     last_ts = int(st.get("last_check_ts") or 0)
                 if enabled and (time.time() - last_ts) >= MIN_AUTO_CHECK_GAP_SEC:
-                    sync_playlists_now(force_download=False)
+                    if _active_viewers_streaming():
+                        deferred = True
+                    else:
+                        sync_playlists_now(force_download=False, defer_if_busy=True)
             except Exception as exc:
                 print(f"[PlaylistSync] Scheduler error: {exc}")
-            time.sleep(SYNC_INTERVAL_SEC)
+            time.sleep(180 if deferred else SYNC_INTERVAL_SEC)
 
     threading.Thread(target=_loop, daemon=True, name="PlaylistSync-Scheduler").start()

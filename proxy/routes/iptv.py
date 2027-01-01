@@ -2145,11 +2145,15 @@ def _schedule_post_import_warmup(probe_hosts: bool = True) -> None:
                         pass
                     if do_probe:
                         try:
-                            hres = catalog_db.probe_all_hosts()
-                            if int(hres.get("hosts_bad") or 0) > 0:
-                                health_registry.bump_iptv_version(
-                                    f"Servidores testados: {hres.get('hosts_ok', 0)} online, {hres.get('hosts_bad', 0)} offline"
-                                )
+                            from routes.stream import active_viewer_count
+                            if active_viewer_count() > 0:
+                                time.sleep(30)
+                            if active_viewer_count() <= 0:
+                                hres = catalog_db.probe_all_hosts()
+                                if int(hres.get("hosts_bad") or 0) > 0:
+                                    health_registry.bump_iptv_version(
+                                        f"Servidores testados: {hres.get('hosts_ok', 0)} online, {hres.get('hosts_bad', 0)} offline"
+                                    )
                         except Exception:
                             pass
                 with _post_import_lock:
