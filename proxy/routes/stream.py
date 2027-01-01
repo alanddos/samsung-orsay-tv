@@ -1926,12 +1926,16 @@ def _build_direct_vod_fmp4_cmd(
         '-hide_banner',
         '-loglevel', 'warning',
         '-reconnect', '1',
-        '-reconnect_streamed', '1',
+    ]
+    if start_offset <= 0.5:
+        cmd.append('-reconnect_streamed')
+        cmd.append('1')
+    cmd.extend([
         '-reconnect_delay_max', '3',
         '-reconnect_on_http_error', '5xx',
         '-timeout', '8000000',
         '-rw_timeout', '8000000',
-    ]
+    ])
     if start_offset > 0:
         cmd.extend(['-noaccurate_seek', '-ss', str(int(start_offset))])
     cmd.extend([

@@ -4413,7 +4413,12 @@ var Main = {
         var self = this;
         if (!this.hasStartedPlaying) {
             var waitStart = this.playStartTs || 0;
-            if (waitStart > 0 && (now - waitStart) > 15000 && !this._stallReconnectPending) {
+            var isMseOrRemux = !!(this._mseSession || (this.currentStreamUrl && this.currentStreamUrl.indexOf("remux=1") !== -1));
+            if (isMseOrRemux && this._mseSession && !this._mseSession.aborted && (now - (this._mseSession.lastDataTs || 0)) < 8000) {
+                return;
+            }
+            var initTimeoutMs = isMseOrRemux ? 24000 : 15000;
+            if (waitStart > 0 && (now - waitStart) > initTimeoutMs && !this._stallReconnectPending) {
                 this._stallReconnectPending = true;
                 var releaseInitStall = function() {
                     setTimeout(function() { self._stallReconnectPending = false; }, 4000);
@@ -6452,6 +6457,10 @@ var Main = {
                                 triggerFallback("unsupported_" + (mime || "codec"));
                                 return;
                             }
+                            if (ms.readyState !== "open") {
+                                triggerFallback("ms_not_open");
+                                return;
+                            }
                             try {
                                 sess.sb = ms.addSourceBuffer(mime);
                                 mimeChecked = true;
@@ -7095,7 +7104,7 @@ var Main = {
                 }
             };
             var onMseFallback = function(reason) {
-                if (self.view !== "player" || self.videoEl !== vid) return;
+                if (self.view !== "player" || !self.isPlaying || self.videoEl !== vid || pbToken !== self._vodPrebufToken) return;
                 self._vodPrebufPending = false;
                 var r = String(reason || "");
                 // Network / timeout / HTTP failures must try mirror fallback first rather
@@ -8782,6 +8791,13 @@ var Main = {
             this.openSideMenu();
         }
         pickTab();
+    },
+
+    setTrayMode: function(mode) {
+        var next = (mode === "sections") ? "sections" : "cards";
+        this.trayFocusArea = next;
+        if (this.sideMenuOpen) this.renderSideMenu();
+        this.resetSideMenuTimer();
     },
 
     onTraySectionClick: function(idx) {

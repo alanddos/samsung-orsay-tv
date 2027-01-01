@@ -489,6 +489,61 @@ async function runTests() {
         assert.strictEqual(resAfter["id:ep-mid"], undefined, "Outgoing episode must not retain ending-credits resume");
     }
 
+    // 8. Tray drawer setTrayMode / openProvidersTray / selectTraySection & active MSE prebuffer stall grace.
+    {
+        Main.view = "player";
+        Main.isPlaying = true;
+        Main.isPaused = false;
+        Main.castMode = false;
+        Main.sideMenuOpen = true;
+        Main.hasStartedPlaying = false;
+        Main.currentChannelMeta = {
+            id: "ep-tray-1",
+            isVod: true,
+            mediaType: "series",
+            source: "iptv",
+            title: "Vigilantes S02E06",
+            url: "http://dbonline.tech-cdn.top:80/series/u/p/39294.mp4",
+            streamUrl: "/stream.ts?b64=dGVzdA"
+        };
+        Main.currentStreamUrl = Main.currentChannelMeta.streamUrl;
+        Main.episodeMirrors = [
+            { id: "ep-tray-1", title: "Vigilantes S02E06", provider: "dbonline", isCurrent: true, _isMirror: true }
+        ];
+        Main._mirrorsLoaded = true;
+        Main.traySections = [
+            { id: "series_eps", label: "Episódios", kind: "series_eps" },
+            { id: "providers", label: "Servidores", kind: "providers" }
+        ];
+        Main.traySectionIdx = 0;
+
+        assert.strictEqual(typeof Main.setTrayMode, "function", "Main.setTrayMode must be defined");
+        Main.setTrayMode("sections");
+        assert.strictEqual(Main.trayFocusArea, "sections");
+
+        Main.selectTraySection(1, true);
+        assert.strictEqual(Main.traySectionIdx, 1);
+        assert.strictEqual(Main.trayFocusArea, "cards");
+
+        Main.setTrayMode("sections");
+        Main.openProvidersTray();
+        assert.strictEqual(Main.traySectionIdx, 1);
+        assert.strictEqual(Main.trayFocusArea, "cards");
+
+        // Active MSE session receiving bytes must not trigger premature 15s start stall abort.
+        let vodFailures = 0;
+        const origVodFail = Main.handleVodPlaybackFailure;
+        Main.handleVodPlaybackFailure = () => { vodFailures++; return false; };
+        Main.videoEl = { currentTime: 0, buffered: { length: 0 } };
+        Main.playStartTs = Date.now() - 18000;
+        Main._stallReconnectPending = false;
+        Main._mseSession = { aborted: false, lastDataTs: Date.now() - 1000 };
+        Main.checkPlaybackStall();
+        assert.strictEqual(vodFailures, 0, "Active MSE stream still receiving data must not abort at 18s");
+        Main._mseSession = null;
+        Main.handleVodPlaybackFailure = origVodFail;
+    }
+
     console.log("ALL_MSE_NODE_TESTS_OK");
 }
 
@@ -567,6 +622,60 @@ runTests().catch((err) => {
                 self.assertEqual(comp["id:cid-ep5"]["d"], 1420.0)
             finally:
                 iptv_profile.CACHE_DIR = orig_dir
+
+    def test_sanitize_transient_dns_recovery_and_seek_reconnect_flags(self):
+        import socket
+        from unittest import mock
+        from core import sanitize
+        from routes import stream as stream_mod
+
+        url = "http://dbonline.tech-cdn.top:80/series/u/p/39294.mp4"
+        pub_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("178.83.141.184", 0))]
+        loop_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+
+        sanitize._safe_host_cache.clear()
+        try:
+            # 1. Transient first-attempt DNS failure retries and succeeds immediately.
+            with mock.patch("core.sanitize.time.sleep"), \
+                 mock.patch("core.sanitize.socket.getaddrinfo", side_effect=[socket.gaierror("EAI_AGAIN"), pub_info]):
+                self.assertEqual(sanitize.is_safe_remote_url(url), url)
+
+            # 2. Persistent lookup failure fails closed briefly (_SAFE_HOST_ERR_TTL), then recovers once TTL expires.
+            sanitize._safe_host_cache.clear()
+            now_box = [1000.0]
+            with mock.patch("core.sanitize.time.sleep"), \
+                 mock.patch("core.sanitize.time.time", side_effect=lambda: now_box[0]), \
+                 mock.patch("core.sanitize.socket.getaddrinfo", side_effect=[socket.gaierror("fail1"), socket.gaierror("fail2"), pub_info]) as m_dns:
+                self.assertEqual(sanitize.is_safe_remote_url(url), "")
+                cached = sanitize._safe_host_cache.get("dbonline.tech-cdn.top")
+                self.assertIsNotNone(cached)
+                self.assertLessEqual(cached[0] - now_box[0], sanitize._SAFE_HOST_ERR_TTL + 0.01)
+                self.assertEqual(m_dns.call_count, 2)
+
+                # Within 2s TTL: cached rejection avoids hammering DNS.
+                now_box[0] = 1001.0
+                self.assertEqual(sanitize.is_safe_remote_url(url), "")
+                self.assertEqual(m_dns.call_count, 2)
+
+                # After short error TTL expires: recovers without waiting 60s.
+                now_box[0] = 1002.5
+                self.assertEqual(sanitize.is_safe_remote_url(url), url)
+                self.assertEqual(m_dns.call_count, 3)
+
+            # 3. Private/loopback resolved IPs remain blocked.
+            sanitize._safe_host_cache.clear()
+            with mock.patch("core.sanitize.socket.getaddrinfo", return_value=loop_info):
+                self.assertEqual(sanitize.is_safe_remote_url("http://evil-rebind.example/a.mp4"), "")
+        finally:
+            sanitize._safe_host_cache.clear()
+
+        # 4. VOD fMP4 remux omits -reconnect_streamed when seeking (>0.5s) to avoid slow HTTP Range restarts.
+        cmd_start = stream_mod._build_direct_vod_fmp4_cmd("http://cdn.example/ep6.mp4", start_offset=0.0)
+        self.assertIn("-reconnect_streamed", cmd_start)
+        cmd_seek = stream_mod._build_direct_vod_fmp4_cmd("http://cdn.example/ep6.mp4", start_offset=30.0)
+        self.assertNotIn("-reconnect_streamed", cmd_seek)
+        self.assertIn("-noaccurate_seek", cmd_seek)
+        self.assertIn("30", cmd_seek)
 
 
 if __name__ == "__main__":

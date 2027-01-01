@@ -30,6 +30,7 @@ _BAD_EPG_RE = re.compile(
 )
 
 _SAFE_HOST_TTL = 60.0
+_SAFE_HOST_ERR_TTL = 2.0
 _safe_host_cache: dict = {}
 _safe_host_lock = threading.Lock()
 
@@ -92,16 +93,37 @@ def _host_is_private(host: str) -> bool:
     now = time.time()
     with _safe_host_lock:
         hit = _safe_host_cache.get(name)
-        if hit and (now - hit[0]) < _SAFE_HOST_TTL:
+        if hit and now < hit[0]:
             return hit[1]
 
     bad = False
-    try:
-        infos = socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP)
-        if not infos:
-            bad = True
+    lookup_failed = False
+    infos = []
+    for attempt in range(2):
+        try:
+            proto = socket.IPPROTO_TCP if attempt == 0 else 0
+            infos = socket.getaddrinfo(name, None, proto=proto)
+            if infos:
+                lookup_failed = False
+                break
+            lookup_failed = True
+        except Exception:
+            lookup_failed = True
+            if attempt == 0:
+                time.sleep(0.05)
+
+    if lookup_failed or not infos:
+        # Fail closed for safety, but never blackhole the host for 60s on a transient DNS blip.
+        bad = True
+        ttl = _SAFE_HOST_ERR_TTL
+    else:
+        ttl = _SAFE_HOST_TTL
         for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
+            try:
+                ip = ipaddress.ip_address(info[4][0])
+            except Exception:
+                bad = True
+                break
             if (
                 ip.is_private
                 or ip.is_loopback
@@ -112,12 +134,9 @@ def _host_is_private(host: str) -> bool:
             ):
                 bad = True
                 break
-    except Exception:
-        # Do not fetch URLs whose host cannot be resolved/verified.
-        bad = True
 
     with _safe_host_lock:
-        _safe_host_cache[name] = (now, bad)
+        _safe_host_cache[name] = (time.time() + ttl, bad)
     return bad
 
 
