@@ -333,7 +333,9 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
                 // Web simulator (/tv-app/): app.js & ui.js already loaded from HTTP directly.
                 var originUrl = "";
                 try {
-                    originUrl = (window.PROXY_URL || (window.location.protocol + "//" + window.location.host)).replace(/\/+$/, "");
+                    var locOrigin = (window.location && window.location.host) ? (window.location.protocol + "//" + window.location.host) : "";
+                    var hasProxyQs = String((window.location && window.location.search) || "").indexOf("proxy=") !== -1;
+                    originUrl = (hasProxyQs && window.PROXY_URL ? window.PROXY_URL : (locOrigin || window.PROXY_URL || "")).replace(/\/+$/, "");
                 } catch (eo) {}
                 if (originUrl) {
                     xhrText(originUrl + "/api/app/version?_t=" + (new Date().getTime()), 1500, function(st, txt) {

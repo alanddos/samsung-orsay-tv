@@ -27,12 +27,21 @@ try {
         }
     }
 } catch (_previewErr) {}
-if (IS_WEB_PREVIEW && !PREVIEW_PROXY && window.location) {
+if (IS_WEB_PREVIEW && !PREVIEW_PROXY && window.location && window.location.host) {
+    var _webProto = String(window.location.protocol || "http:");
+    var _webHost = String(window.location.host || "");
     var _localHost = String(window.location.hostname || "");
+    var _webOrigin = _webProto + "//" + _webHost;
+    PROXY_URL = _webOrigin;
+    LOG_URL = _webOrigin + "/log";
+    DEFAULT_PROXY_URL = _webOrigin;
+    DEFAULT_LOG_URL = LOG_URL;
     if (_localHost === "localhost" || _localHost === "127.0.0.1") {
-        PREVIEW_PROXY = window.location.protocol + "//" + _localHost + ":7833";
+        PREVIEW_PROXY = _webProto + "//" + _localHost + ":7833";
         PROXY_URL = PREVIEW_PROXY;
         LOG_URL = PREVIEW_PROXY + "/log";
+        DEFAULT_PROXY_URL = PREVIEW_PROXY;
+        DEFAULT_LOG_URL = LOG_URL;
     }
 }
 
@@ -640,6 +649,7 @@ var Main = {
         var next = (cur === "auto") ? "client" : (cur === "client" ? "server" : "auto");
         this.procMode = next;
         this._procModeServerControlled = true;
+        this._procModeLocalTs = (new Date()).getTime();
         try { writePrefKey("meutv_proc_mode", next); } catch (e) {}
         this._hevcOk = null;
         this.showVolToast("Processamento: " + this.getProcModeLabel(next));
@@ -667,6 +677,7 @@ var Main = {
         var m = String(mode || "").toLowerCase();
         var s = String(source || "").toLowerCase();
         if (m !== "auto" && m !== "client" && m !== "server") return;
+        if (this._procModeLocalTs && ((new Date()).getTime() - this._procModeLocalTs) < 4000) return;
         if (s === "device" || s === "account") {
             this._procModeServerControlled = true;
         } else if (!this._procModeServerControlled) {
@@ -2893,6 +2904,42 @@ var Main = {
         if (evtMsg) this.showVolToast(evtMsg);
     },
 
+    _readAppReloadGuard: function() {
+        try {
+            if (typeof sessionStorage === "undefined" || !sessionStorage.getItem) return null;
+            var raw = sessionStorage.getItem("meutv_app_reload_guard");
+            if (!raw) return null;
+            var parts = String(raw).split("|");
+            return {
+                ver: String(parts[0] || ""),
+                ts: parseInt(parts[1] || "0", 10) || 0,
+                cnt: parseInt(parts[2] || "0", 10) || 0
+            };
+        } catch (e) {
+            return null;
+        }
+    },
+
+    _canAutoReloadForVersion: function(ver) {
+        var g = this._readAppReloadGuard();
+        if (!g) return true;
+        var age = (new Date()).getTime() - g.ts;
+        if (age < 0) age = 0;
+        if (g.ver && g.ver === ver && age < 600000) return false;
+        if (age < 60000 && g.cnt >= 2) return false;
+        return true;
+    },
+
+    _markAutoReloadForVersion: function(ver) {
+        try {
+            if (typeof sessionStorage === "undefined" || !sessionStorage.setItem) return;
+            var now = (new Date()).getTime();
+            var g = this._readAppReloadGuard();
+            var cnt = (g && (now - g.ts) < 60000) ? (g.cnt + 1) : 1;
+            sessionStorage.setItem("meutv_app_reload_guard", String(ver || "") + "|" + now + "|" + cnt);
+        } catch (e) {}
+    },
+
     onAppVersionSignal: function(ver, evtMsg) {
         var nextVer = String(ver || "");
         if (!nextVer) return;
@@ -2902,6 +2949,11 @@ var Main = {
         }
         if (nextVer === this.knownAppVersion) return;
         if (this.pendingAppUpdate && this.pendingAppVersion === nextVer) return;
+        if (!this._canAutoReloadForVersion(nextVer)) {
+            this.knownAppVersion = nextVer;
+            this.pendingAppUpdate = false;
+            return;
+        }
         this.pendingAppUpdate = true;
         this.pendingAppVersion = nextVer;
 
@@ -2925,10 +2977,14 @@ var Main = {
     },
 
     applyPendingAppUpdate: function() {
+        var targetVer = String(this.pendingAppVersion || "");
         this.pendingAppUpdate = false;
         if (this._appReloadTimer) {
             clearTimeout(this._appReloadTimer);
             this._appReloadTimer = null;
+        }
+        if (targetVer) {
+            this._markAutoReloadForVersion(targetVer);
         }
         if (typeof window !== "undefined" && window.location && window.location.reload) {
             window.location.reload();
@@ -5345,6 +5401,7 @@ var Main = {
     },
 
     openPlayer: function(badge, title, streamUrl, meta, keepRetries, startOffset) {
+        if (typeof UI !== "undefined" && UI.stopHomeLive) UI.stopHomeLive();
         if (this.liveRetryTimer) {
             clearTimeout(this.liveRetryTimer);
             this.liveRetryTimer = null;
@@ -5991,6 +6048,12 @@ var Main = {
         if (logoIdx > 0 && /^https?:\/\//i.test(rawLogo)) {
             rawLogo = rawLogo.substring(logoIdx);
         }
+        var inIframe = false;
+        try {
+            inIframe = !!(typeof window !== "undefined" && window.top && window.top !== window.self);
+        } catch (ei) {
+            inIframe = true;
+        }
         var payload = {
             url: rawUrl,
             title: title || (meta && meta.title) || "",
@@ -6008,6 +6071,7 @@ var Main = {
             is_vod: !!(meta && meta.isVod),
             is_series: (meta && typeof this.isSeriesEpisode === "function") ? !!this.isSeriesEpisode(meta) : false,
             hevc: this.supportsBrowserHevc(),
+            in_iframe: inIframe,
             page_https: (typeof window !== "undefined" && window.location && window.location.protocol === "https:") ? true : false
         };
         this.xhrPost(PROXY_URL + "/api/iptv/resolve", payload, function(st, txt) {
@@ -6026,7 +6090,15 @@ var Main = {
                 self._offloadLeaseToken = res.lease_token || "";
                 self._offloadActive = false;
                 logToPC("offload_play_page=" + String(res.play_url).split("#")[0]);
-                try { window.location.href = res.play_url; } catch (e) {}
+                try {
+                    if (inIframe && typeof window !== "undefined" && window.top && window.top.location) {
+                        window.top.location.href = res.play_url;
+                    } else {
+                        window.location.href = res.play_url;
+                    }
+                } catch (e) {
+                    try { window.location.href = res.play_url; } catch (e2) {}
+                }
                 return;
             }
             var proxyUrl = streamUrl;
@@ -6105,6 +6177,7 @@ var Main = {
             if (!self._offloadActive || self._offloadForcingProxy) return;
             self._handleOffloadDirectError(reason);
         };
+        var wdMs = lease.is_vod ? 10000 : (index > 0 ? 5000 : 7000);
         var startWatchdog = function(ms) {
             self._clearOffloadWatchdog();
             self._offloadWatchdogTimer = setTimeout(function() {
@@ -6116,7 +6189,7 @@ var Main = {
                 if (v && isFinite(v.currentTime) && v.currentTime > 0.15) return;
                 logToPC("offload_source_timeout mode=" + mode + " idx=" + index);
                 fail("source_timeout");
-            }, ms || 12000);
+            }, ms || wdMs);
         };
         if (mode === "native") {
             try {
@@ -6124,7 +6197,7 @@ var Main = {
                 this.videoEl.load();
                 try { var pr = this.videoEl.play(); if (pr && pr.catch) pr.catch(function() {}); } catch (ep) {}
             } catch (en) { fail("native_error"); return; }
-            startWatchdog(12000);
+            startWatchdog(wdMs);
             return;
         }
         if (mode === "hls") {
@@ -6168,7 +6241,7 @@ var Main = {
                         });
                         hls.loadSource(url);
                         hls.attachMedia(v);
-                        startWatchdog(12000);
+                        startWatchdog(wdMs);
                     } catch (eh) { fail("hls_init"); }
                     return;
                 }
@@ -6177,7 +6250,7 @@ var Main = {
                         v.src = url;
                         v.load();
                         try { var np = v.play(); if (np && np.catch) np.catch(function() {}); } catch (enp) {}
-                        startWatchdog(12000);
+                        startWatchdog(wdMs);
                     } else {
                         fail("hls_unsupported");
                     }
@@ -6235,7 +6308,7 @@ var Main = {
                     } else {
                         beginPlay();
                     }
-                    startWatchdog(12000);
+                    startWatchdog(wdMs);
                 } catch (em) { fail("mpegts_init"); }
             };
             if (window.mpegts) startMpegts();

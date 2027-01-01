@@ -1095,6 +1095,46 @@ class IptvOffloadTests(unittest.TestCase):
         self.assertEqual(r_pub_server["mode"], "proxy")
         self.assertEqual(r_pub_server["reason"], "server_mode")
 
+    def test_in_iframe_https_live_uses_proxy_and_stops_previews(self):
+        fam_pub = self._login_client(self.family_res, PUBLIC_BASE)
+        with mock.patch.object(stream_mod, "stop_preview_relays", return_value=1) as stop_prev:
+            r_live = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={
+                    "url": TS_URL,
+                    "title": "HBO",
+                    "device_id": "web-iframe-1",
+                    "page_https": True,
+                    "in_iframe": True,
+                    "is_vod": False,
+                },
+            ).get_json()
+            self.assertTrue(stop_prev.called)
+            self.assertFalse(r_live["offload"])
+            self.assertEqual(r_live["mode"], "proxy")
+            self.assertEqual(r_live["reason"], "iframe_live_proxy")
+            self.assertEqual(r_live["play_url"], "")
+
+            # VOD with explicit client mode in iframe still returns play_url (SPA navigates top window).
+            r_vod = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={
+                    "url": MP4_URL,
+                    "title": "Odisseia 4K",
+                    "device_id": "web-iframe-1",
+                    "page_https": True,
+                    "in_iframe": True,
+                    "is_vod": True,
+                    "hevc": True,
+                    "proc_mode": "client",
+                },
+            ).get_json()
+            self.assertTrue(r_vod["offload"])
+            self.assertTrue(r_vod["mixed_content"])
+            self.assertTrue(r_vod["play_url"].startswith("http://tv.agilsystem.com.br/play#"))
+
 
 if __name__ == "__main__":
     unittest.main()

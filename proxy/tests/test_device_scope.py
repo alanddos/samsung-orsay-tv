@@ -235,6 +235,20 @@ class DeviceScopeTests(unittest.TestCase):
             self.assertEqual(tv_dev["proc_mode"], "server")
             self.assertEqual(tv_dev["effective_proc_mode"], "server")
 
+            # Patching a device seen on an account before it is written to devices.json
+            # must auto-create the record cleanly instead of returning 404.
+            r_unseen = client.patch(
+                "/api/devices/web-unseen-99",
+                base_url="http://127.0.0.1:7833",
+                json={"proc_mode": "client"},
+            )
+            self.assertEqual(r_unseen.status_code, 200)
+            self.assertEqual(r_unseen.get_json()["device"]["proc_mode"], "client")
+            r_st2 = client.get("/status?device=web-unseen-99", base_url="http://127.0.0.1:7833")
+            self.assertEqual(r_st2.status_code, 200)
+            self.assertEqual(r_st2.get_json().get("proc_mode"), "client")
+            self.assertEqual(r_st2.get_json().get("proc_mode_source"), "device")
+
 
 if __name__ == "__main__":
     unittest.main()

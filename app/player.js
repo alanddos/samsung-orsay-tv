@@ -350,6 +350,7 @@
 
     function showDirectWatchdog(attempt, mode, idx, total) {
         clearWatchdog();
+        var waitMs = !st.isVod ? (idx > 0 ? 5000 : 7000) : 10000;
         st.watchdogTimer = setTimeout(function() {
             st.watchdogTimer = null;
             if (attempt !== st.attempt || st.usingProxy || st.forcingProxy) return;
@@ -359,7 +360,7 @@
             if (st.playGateShown && v.paused) return;
             if (isFinite(v.currentTime) && v.currentTime > 0.15) return;
             directFailed("watchdog_" + mode + "_" + idx + "_" + total);
-        }, 12000);
+        }, waitMs);
     }
 
     function bufferedAhead(v) {

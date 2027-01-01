@@ -1702,6 +1702,21 @@ def stop_idle_relays() -> int:
     return len(idle)
 
 
+def stop_preview_relays() -> int:
+    """Stop relays serving only muted Home previews so real playback frees single-slot Xtream lines immediately."""
+    preview_relays: List[StreamRelay] = []
+    with _relays_lock:
+        for url, relay in list(_active_relays.items()):
+            with relay.lock:
+                real_subs = int(getattr(relay, "real_subscribers", 0) or 0)
+            if real_subs <= 0:
+                _active_relays.pop(url, None)
+                preview_relays.append(relay)
+    for r in preview_relays:
+        r.force_stop()
+    return len(preview_relays)
+
+
 def _get_or_create_relay(
     url: str,
     name: str = "",

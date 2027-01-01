@@ -712,18 +712,20 @@ html, body {
 .mc-panel-action.focused { border-color: #FFFFFF; box-shadow: 0 0 0 2px rgba(248,250,252,0.3); }
 .mc-panel-action.ghost { background-color: #1E2534; color: #E2E8F0; }
 
-.mc-cfg-grid { height: 352px; }
+.mc-cfg-grid { height: auto; margin-bottom: 4px; }
 .mc-cfg-tile {
     display: inline-block;
     width: 264px;
-    height: 64px;
-    margin: 0 8px 8px 0;
-    padding: 9px 11px;
+    height: 54px;
+    margin: 0 8px 6px 0;
+    padding: 7px 10px;
     border: 1px solid #232B3B;
     border-radius: 9px;
     background-color: #161B26;
     vertical-align: top;
 }
+.mc-cfg-tile.clickable { cursor: pointer; }
+.mc-cfg-tile.clickable:hover { border-color: #60A5FA; background-color: #1B2231; }
 .mc-cfg-tile.alt { margin-right: 0; }
 .mc-cfg-tile.focused { border: 2px solid #F8FAFC; box-shadow: 0 0 0 2px rgba(248,250,252,0.18); }
 .mc-cfg-tile-label { color: #E2E8F0; font-size: 11px; font-weight: 600; }

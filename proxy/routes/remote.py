@@ -356,6 +356,8 @@ var _sysSnapshot = null;
 var _reconnecting = false;
 var _accountsCache = [];
 var _accInFlight = false;
+var _accPatchBusy = 0;
+var _accPatchUntil = 0;
 var _m3uInFlight = false;
 var _sysInFlight = false;
 var _lastKpiSummaryTs = 0;
@@ -558,20 +560,58 @@ function renameDevice(devId, oldName) {
   }).then(function(){ loadAccountsDashboard(); });
 }
 
+function _isEditingAccounts() {
+  if (_accPatchBusy > 0 || Date.now() < _accPatchUntil) return true;
+  try {
+    var ae = document.activeElement;
+    var box = document.getElementById('accountsList');
+    if (ae && box && box.contains(ae) && (ae.tagName === 'SELECT' || ae.tagName === 'INPUT')) {
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
 function setAccountProcMode(tid, mode) {
+  _accPatchBusy++;
+  _accPatchUntil = Date.now() + 3000;
   fetch('/api/access/tokens/' + encodeURIComponent(tid), {
     method: 'PATCH',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({proc_mode: mode || 'auto'})
-  }).then(function(){ loadAccountsDashboard(); });
+  }).then(function(r){
+    if (!r.ok) return r.text().then(function(t){ throw new Error('HTTP ' + r.status + ': ' + t); });
+    return r.json();
+  }).then(function(){
+    _accPatchUntil = Date.now() + 1000;
+    loadAccountsDashboard(true);
+  }).catch(function(err){
+    alert('Não foi possível salvar configuração da conta: ' + (err && err.message ? err.message : err));
+    loadAccountsDashboard(true);
+  }).finally(function(){
+    _accPatchBusy = Math.max(0, _accPatchBusy - 1);
+  });
 }
 
 function setDeviceProcMode(devId, mode) {
+  _accPatchBusy++;
+  _accPatchUntil = Date.now() + 3000;
   fetch('/api/devices/' + encodeURIComponent(devId), {
     method: 'PATCH',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({proc_mode: mode || ''})
-  }).then(function(){ loadAccountsDashboard(); });
+  }).then(function(r){
+    if (!r.ok) return r.text().then(function(t){ throw new Error('HTTP ' + r.status + ': ' + t); });
+    return r.json();
+  }).then(function(){
+    _accPatchUntil = Date.now() + 1000;
+    loadAccountsDashboard(true);
+  }).catch(function(err){
+    alert('Não foi possível salvar configuração do dispositivo: ' + (err && err.message ? err.message : err));
+    loadAccountsDashboard(true);
+  }).finally(function(){
+    _accPatchBusy = Math.max(0, _accPatchBusy - 1);
+  });
 }
 
 function unlinkDevice(tid, devId) {
@@ -656,7 +696,11 @@ function loadKpiChannelsTotal(force) {
 }
 
 function loadAccountsDashboard(forceSummary) {
-  if (_accInFlight && !forceSummary) return;
+  if (!forceSummary && (_accInFlight || _isEditingAccounts())) return;
+  if (_accInFlight && forceSummary) {
+    setTimeout(function(){ loadAccountsDashboard(true); }, 250);
+    return;
+  }
   _accInFlight = true;
   fetch('/api/access/accounts').then(function(r){ return r.json(); }).then(function(d){
     if (!d || !d.ok) return;

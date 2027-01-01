@@ -3482,13 +3482,13 @@ var UI = {
         if (!this.isAdminUser()) {
             var htmlFam = this.panelHead("Preferências de Reprodução", "Qualidade padrão, áudio, modo noturno e estabilidade", this.ic("refresh") + "Atualizar", "cfgAct-refreshIptv");
             htmlFam += '<div class="mc-cfg-grid">' +
-                this.tile("Qualidade preferida", "Filtro ao abrir IPTV", qualLabel, "blue") +
-                this.tile("Áudio / Legenda", "Preferência de idioma", audioLabel, "blue", true) +
-                this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "") +
-                this.tile("Processamento / Buffer", procSub, procLabel, procColor, true) +
-                this.tile("Codec HEVC (H.265)", "Compatibilidade TV", noHevc ? "Ocultar H.265" : "Permitir todos", noHevc ? "green" : "") +
-                this.tile("Canais lentos", "Evitar links instáveis", hideUnst ? "Ocultados" : "Mostrar todos", hideUnst ? "green" : "", true) +
-                this.tile("Catálogo ativo", "Canais, filmes e séries", total !== "—" ? this.fmtNum(total) : "—", "blue") +
+                this.tile("Qualidade preferida", "Toque para alternar filtro", qualLabel, "blue", false, "cfgAct-cycleQuality") +
+                this.tile("Áudio / Legenda", "Toque para alternar idioma", audioLabel, "blue", true, "cfgAct-cycleAudio") +
+                this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "", false, "cfgAct-toggleNight") +
+                this.tile("Processamento / Buffer", procSub, procLabel, procColor, true, "cfgAct-cycleProcMode") +
+                this.tile("Codec HEVC (H.265)", "Compatibilidade TV", noHevc ? "Ocultar H.265" : "Permitir todos", noHevc ? "green" : "", false, "cfgAct-toggleHevc") +
+                this.tile("Canais lentos", "Evitar links instáveis", hideUnst ? "Ocultados" : "Mostrar todos", hideUnst ? "green" : "", true, "cfgAct-toggleUnstable") +
+                this.tile("Catálogo ativo", "Toque para atualizar status", total !== "—" ? this.fmtNum(total) : "—", "blue", false, "cfgAct-refreshIptv") +
                 '</div>';
             htmlFam += '<div class="mc-cfg-btnrow">' +
                 '<span id="cfgAct-cycleQuality" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleQuality\');">Qualidade: ' + this.esc(qualLabel) + '</span>' +
@@ -3509,13 +3509,13 @@ var UI = {
         var st = this.settings.status || {};
         var hostLabel = st.local_ip ? (st.local_ip + ":" + (st.port || 7833)) : "Proxy conectado";
         html += '<div class="mc-cfg-grid">' +
-            this.tile("Canais disponíveis", chanSub, total, "blue") +
-            this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "", true) +
-            this.tile("Processamento / Buffer", procSub, procLabel, procColor) +
-            this.tile("Qualidade / Áudio", audioLabel + " • " + (noHevc ? "Sem H.265" : "H.265 OK"), qualLabel, "blue", true) +
-            this.tile("Canais instáveis", "Filtro automático", hideUnst ? "Ocultados" : "Visíveis", hideUnst ? "green" : "") +
-            this.tile("Proxy de mídia", hostLabel, this.proxyReady ? "ATIVADO" : "OFFLINE", this.proxyReady ? "green" : "red", true) +
-            this.tile("Favoritos / EPG", (s.epg && s.epg.channels_cached) ? (s.epg.channels_cached + " canais EPG") : "EPG automático", fav, "green") +
+            this.tile("Canais disponíveis", chanSub, total, "blue", false, "cfgAct-refreshIptv") +
+            this.tile("Modo Noturno", "Nivela falas e explosões", nightOn ? "Ativado" : "Desativado", nightOn ? "blue" : "", true, "cfgAct-toggleNight") +
+            this.tile("Processamento / Buffer", procSub, procLabel, procColor, false, "cfgAct-cycleProcMode") +
+            this.tile("Qualidade / Áudio", audioLabel + " • " + (noHevc ? "Sem H.265" : "H.265 OK"), qualLabel, "blue", true, "cfgAct-cycleQuality") +
+            this.tile("Canais instáveis", "Filtro automático", hideUnst ? "Ocultados" : "Visíveis", hideUnst ? "green" : "", false, "cfgAct-toggleUnstable") +
+            this.tile("Proxy de mídia", hostLabel, this.proxyReady ? "ATIVADO" : "OFFLINE", this.proxyReady ? "green" : "red", true, "cfgAct-refreshIptv") +
+            this.tile("Favoritos / EPG", (s.epg && s.epg.channels_cached) ? (s.epg.channels_cached + " canais EPG") : "EPG automático", fav, "green", false, "cfgAct-epg") +
             '</div>';
         html += '<div class="mc-cfg-btnrow">' +
             '<span id="cfgAct-cycleQuality" class="mc-cfg-btn" onclick="UI.settingsActionById(\'cfgAct-cycleQuality\');">Qualidade: ' + this.esc(qualLabel) + '</span>' +
@@ -3532,8 +3532,9 @@ var UI = {
         return html;
     },
 
-    tile: function(label, sub, val, color, alt) {
-        return '<div class="mc-cfg-tile' + (alt ? " alt" : "") + '">' +
+    tile: function(label, sub, val, color, alt, actionId) {
+        var clickAttr = actionId ? (' onclick="UI.settingsActionById(\'' + actionId + '\');"') : "";
+        return '<div class="mc-cfg-tile' + (alt ? " alt" : "") + (actionId ? " clickable" : "") + '"' + clickAttr + '>' +
             '<div class="mc-cfg-tile-label">' + this.esc(label) + '<span class="mc-cfg-tile-val ' + (color || "") + '">' + this.esc(val) + '</span></div>' +
             '<div class="mc-cfg-tile-sub">' + this.esc(sub) + '</div></div>';
     },

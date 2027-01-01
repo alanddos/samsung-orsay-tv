@@ -280,6 +280,14 @@ def resolve_iptv():
     name = clean_text(payload.get("name") or title, 140, title)
 
     from core import xtream_series
+    from routes import stream as stream_mod
+
+    # Free any muted Home hover preview relays immediately before starting real
+    # playback resolution so single-connection IPTV lines are not blocked.
+    try:
+        stream_mod.stop_preview_relays()
+    except Exception:
+        pass
 
     resolved_ep = xtream_series.resolve_playable_series_url(url, name=name)
     if resolved_ep:
@@ -295,6 +303,7 @@ def resolve_iptv():
     start_sec = _parse_float(payload.get("start_sec"), 0.0, 0.0, 86400.0)
 
     payload_is_vod = _parse_bool(payload.get("is_vod"))
+    in_iframe = _parse_bool(payload.get("in_iframe"))
     hint_pm = clean_text(payload.get("proc_mode") or "auto", 16, "auto").lower()
     if hint_pm not in ("auto", "client", "server"):
         hint_pm = "auto"
@@ -315,6 +324,19 @@ def resolve_iptv():
     if not is_vod:
         start_sec = 0.0
     offload_ok, offload_reason = _offload_enabled_for_request(request, proc_mode=proc_mode)
+    page_https_raw = payload.get("page_https")
+    if isinstance(page_https_raw, bool):
+        https_page = page_https_raw
+    elif page_https_raw is not None:
+        https_page = _parse_bool(page_https_raw)
+    else:
+        https_page = _is_https(request)
+    has_http_source = any(str(s.get("url") or "").lower().startswith("http://") for s in (sources or []))
+    if offload_ok and https_page and has_http_source and in_iframe and (not is_vod):
+        # /tv embeds /tv-app inside an HTTPS iframe where navigating to http://.../play
+        # is blocked as mixed-content subframe navigation; live TS relays cheaply in-SPA.
+        offload_ok = False
+        offload_reason = "iframe_live_proxy"
     if (not offload_ok) or (not chosen) or (not sources):
         reason = offload_reason or ("upstream_unavailable" if not chosen else "unsupported")
         return jsonify({

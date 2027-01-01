@@ -315,9 +315,19 @@ def set_device_meta(
         return None
     with _lock:
         reg = _load_registry_locked()
-        rec = (reg.get("devices") or {}).get(dev)
+        devices_map = reg.setdefault("devices", {})
+        rec = devices_map.get(dev)
         if not isinstance(rec, dict):
-            return None
+            now_i = int(time.time())
+            client = "tv" if dev.startswith("tv-") else "web"
+            rec = {
+                "id": dev,
+                "name": _default_name(client),
+                "client": client,
+                "created_at": now_i,
+                "last_seen": 0,
+            }
+            devices_map[dev] = rec
         if name is not None:
             clean = str(name).strip()[:MAX_DEVICE_NAME_LEN]
             if clean:
