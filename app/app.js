@@ -5514,6 +5514,32 @@ var Main = {
         return null;
     },
 
+    cardProgressInfo: function(it, siblingList, disp, insideShow) {
+        if (!it || it.isShow) return null;
+        var prog = this.getItemWatchProgress(it, siblingList);
+        if (!prog || !(prog.pct > 0)) return null;
+        var badgeHtml = prog.finished
+            ? '<span class="mc-card-badge dur watched">&#10003; VISTO</span>'
+            : '';
+        var barHtml = '<div class="mc-card-prog"><div class="mc-card-prog-fill' + (prog.finished ? ' done' : '') + '" style="width:' + Math.min(100, prog.pct) + '%;"></div></div>';
+        var baseSub = (disp && disp.sub) ? disp.sub : "";
+        var subText = baseSub;
+        var epCode = (disp && disp.ep && disp.ep.code) ? (disp.ep.code + " · ") : "";
+        if (!prog.finished && prog.pos > 5 && typeof this.fmtTime === "function") {
+            var pTxt = this.fmtTime(prog.pos) + (prog.dur > 0 ? (" / " + this.fmtTime(prog.dur) + " (" + prog.pct + "%)") : (" · " + prog.label));
+            subText = insideShow ? (epCode + pTxt) : (baseSub ? (baseSub + " · " + pTxt) : pTxt);
+        } else if (prog.finished && insideShow) {
+            subText = epCode + (it.duration ? (it.duration + " · Concluído") : "Concluído");
+        }
+        return {
+            cls: " has-prog",
+            prog: prog,
+            badgeHtml: badgeHtml,
+            barHtml: barHtml,
+            subText: subText
+        };
+    },
+
     syncResumesFromServer: function() {
         var self = this;
         this.xhrGet(PROXY_URL + "/api/iptv/resume?_t=" + (new Date().getTime()), function(st, txt) {
@@ -9044,6 +9070,10 @@ var Main = {
 
                 var inSeriesSec = !!(activeSec && activeSec.kind === "series_eps");
                 var disp = this.formatCardDisplay(it, inSeriesSec);
+                var pInfo = (!it.isQueue && !it.castVideoId && (inSeriesSec || it.isVod || it.mediaType === "series" || it.mediaType === "movie"))
+                    ? this.cardProgressInfo(it, inSeriesSec ? list : null, disp, inSeriesSec)
+                    : null;
+                if (pInfo) cls += pInfo.cls;
                 var badges = "";
                 if (isCur) {
                     badges += '<span class="mc-card-badge playing">&#9654; NO AR</span>';
@@ -9063,7 +9093,9 @@ var Main = {
                     badges += '<span class="mc-card-badge live">AO VIVO</span>';
                 }
 
-                if (it.watchLabel) {
+                if (pInfo && pInfo.badgeHtml && !isCur) {
+                    badges += pInfo.badgeHtml;
+                } else if (it.watchLabel) {
                     badges += '<span class="mc-card-badge fav">&#9733; ' + this.esc(it.watchLabel) + '</span>';
                 } else if (it.duration) {
                     badges += '<span class="mc-card-badge dur">' + this.esc(it.duration) + '</span>';
@@ -9071,13 +9103,13 @@ var Main = {
                     badges += '<span class="mc-card-badge dur">' + this.esc(it.quality) + '</span>';
                 }
 
-                var subTxt = it.nowProgram ? ("Agora: " + it.nowProgram) : disp.sub;
+                var subTxt = it.nowProgram ? ("Agora: " + it.nowProgram) : (pInfo ? pInfo.subText : disp.sub);
                 html += '<div class="' + cls + '" onclick="Main.selectSideItem(' + i + ');">' +
                     media + badges +
                     '<div class="mc-card-text">' +
                     '<div class="mc-card-title">' + this.esc(disp.title || "Sem titulo") + '</div>' +
                     '<div class="mc-card-sub">' + this.esc(subTxt) + '</div>' +
-                    '</div></div>';
+                    '</div>' + (pInfo ? pInfo.barHtml : '') + '</div>';
             }
             html += '</div>';
         }

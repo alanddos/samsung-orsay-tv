@@ -3171,24 +3171,17 @@ var UI = {
         var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
         var inEpisodes = (this.app && this.app.catSubView === "episodes");
         var disp = this.cardDisplay(it, inEpisodes);
-        var prog = (!it.isShow && window.Main && Main.getItemWatchProgress && (inEpisodes || it.isVod || it.mediaType === "series" || it.mediaType === "movie"))
-            ? Main.getItemWatchProgress(it, inEpisodes ? (this.app.catEpisodes || []) : null)
+        var pInfo = (!it.isShow && typeof Main !== "undefined" && Main && Main.cardProgressInfo && (inEpisodes || it.isVod || it.mediaType === "series" || it.mediaType === "movie"))
+            ? Main.cardProgressInfo(it, inEpisodes ? (this.app.catEpisodes || []) : null, disp, inEpisodes)
             : null;
-        var cornerBadge = (prog && prog.finished)
-            ? '<span class="mc-card-badge dur watched">&#10003; VISTO</span>'
+        if (pInfo) cls += pInfo.cls;
+        var cornerBadge = (pInfo && pInfo.badgeHtml)
+            ? pInfo.badgeHtml
             : this.rightCornerBadgeHtml(it);
         var badge = this.iptvBadgeHtml(it, disp) + cornerBadge;
         var title = disp.title || "Sem título";
-        var sub = disp.sub || "";
-        if (prog && !prog.finished && prog.pos > 5 && window.Main && Main.fmtTime) {
-            var pTxt = Main.fmtTime(prog.pos) + (prog.dur > 0 ? (" / " + Main.fmtTime(prog.dur) + " (" + prog.pct + "%)") : (" · " + prog.label));
-            sub = inEpisodes ? ((disp.ep ? disp.ep.code + " · " : "") + pTxt) : (sub ? (sub + " · " + pTxt) : pTxt);
-        } else if (prog && prog.finished && inEpisodes) {
-            sub = (disp.ep ? (disp.ep.code + " · ") : "") + (it.duration ? (it.duration + " · Concluído") : "Concluído");
-        }
-        var progHtml = (prog && prog.pct > 0)
-            ? ('<div class="mc-card-prog"><div class="mc-card-prog-fill' + (prog.finished ? ' done' : '') + '" style="width:' + Math.min(100, prog.pct) + '%;"></div></div>')
-            : "";
+        var sub = (pInfo && pInfo.subText) ? pInfo.subText : (disp.sub || "");
+        var progHtml = (pInfo && pInfo.barHtml) ? pInfo.barHtml : "";
         var click = ' onclick="UI.catGridActivate(' + idx + ');" onmouseenter="UI.hoverCategoryCard(' + idx + ');"';
         if (it.thumb || it.fallbackThumb) {
             var mediaHtml = '<div class="mc-card-iconbg"></div>';
@@ -4742,11 +4735,17 @@ var UI = {
             } else {
                 img = '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic(r.icon) + '</div>';
             }
-            var rCorner = (r.type === "IPTV" && r.item) ? this.rightCornerBadgeHtml(r.item) : "";
-            html += '<div id="searchRes-' + i + '" class="mc-sr-card' + last + '" onclick="UI.playSearchResult(' + i + ');" onmouseenter="UI.hoverSearchCard(' + i + ');">' +
+            var srProg = (r.type === "IPTV" && r.item && typeof Main !== "undefined" && Main && Main.cardProgressInfo && (r.item.isVod || r.item.mediaType === "series" || r.item.mediaType === "movie"))
+                ? Main.cardProgressInfo(r.item, null, rDisp, false)
+                : null;
+            var rCorner = (srProg && srProg.badgeHtml)
+                ? srProg.badgeHtml
+                : ((r.type === "IPTV" && r.item) ? this.rightCornerBadgeHtml(r.item) : "");
+            if (srProg && srProg.subText) rSub = srProg.subText;
+            html += '<div id="searchRes-' + i + '" class="mc-sr-card' + last + (srProg ? srProg.cls : '') + '" onclick="UI.playSearchResult(' + i + ');" onmouseenter="UI.hoverSearchCard(' + i + ');">' +
                 img + this.searchBadge(r, rDisp) + rCorner +
                 '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(rTitle) + '</div>' +
-                '<div class="mc-card-sub">' + this.esc(rSub) + '</div></div></div>';
+                '<div class="mc-card-sub">' + this.esc(rSub) + '</div></div>' + (srProg ? srProg.barHtml : '') + '</div>';
         }
         if (this.canShowSearchLoadMore()) {
             html += '<div id="searchLoadMore" class="mc-search-load" onclick="UI.loadMoreSearchIptv();">' +

@@ -429,19 +429,27 @@ html, body {
 .mc-card-badge.dur.watched { background-color: #16A34A; color: #FFFFFF; font-weight: 700; }
 .mc-card-prog {
     position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 3px;
-    background-color: rgba(255,255,255,0.22);
-    z-index: 3;
+    left: 10px;
+    right: 10px;
+    bottom: 5px;
+    height: 4px;
+    border-radius: 2px;
+    background-color: rgba(255,255,255,0.24);
+    overflow: hidden;
+    z-index: 4;
 }
 .mc-card-prog-fill {
     height: 100%;
+    border-radius: 2px;
     background-color: #3B82F6;
 }
 .mc-card-prog-fill.done {
     background-color: #22C55E;
+}
+.mc-card.has-prog .mc-card-text,
+.mc-tray-card.has-prog .mc-card-text,
+.mc-sr-card.has-prog .mc-card-text {
+    bottom: 13px;
 }
 .mc-card-iconbg {
     position: absolute;

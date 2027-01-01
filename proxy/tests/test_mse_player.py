@@ -115,6 +115,7 @@ const sandbox = {
     },
     document: {
         getElementById: (id) => mkEl(id),
+        querySelectorAll: () => [],
         addEventListener: () => {},
         createElement: () => ({ style: {} })
     },
@@ -155,8 +156,10 @@ sandbox.fetch = (...args) => sandbox.window.fetch(...args);
 
 vm.createContext(sandbox);
 const src = fs.readFileSync(path.join(appRoot, "app.js"), "utf8");
-vm.runInContext(src + "\nthis.__Main = Main;", sandbox);
+const uiSrc = fs.readFileSync(path.join(appRoot, "ui.js"), "utf8");
+vm.runInContext(src + "\n" + uiSrc + "\nthis.__Main = Main; this.__UI = UI;", sandbox);
 const Main = sandbox.__Main;
+const UI = sandbox.__UI;
 
 // Build minimal valid ftyp + moov containing avc1/avcC and mp4a so _findMoovEndOffset & _extractFmp4Mime pass.
 function buildInitSegment() {
@@ -407,6 +410,36 @@ async function runTests() {
         const prog2 = Main.getItemWatchProgress(ep2, [ep1, ep2]);
         assert.strictEqual(prog2.finished, false);
         assert.strictEqual(prog2.pct, 50);
+
+        // Verify episode progress bar & badge render in ALL 3 card surfaces:
+        // (a) Category Episode Grid (UI.catGridCardHtml)
+        UI.app.catSubView = "episodes";
+        UI.app.catEpisodes = [ep1, ep2];
+        const card1 = UI.catGridCardHtml(ep1, 0, false);
+        const card2 = UI.catGridCardHtml(ep2, 1, false);
+        assert.ok(card1.indexOf("has-prog") !== -1 && card1.indexOf("mc-card-prog-fill done") !== -1 && card1.indexOf("VISTO") !== -1, "Grid card completed bar missing");
+        assert.ok(card2.indexOf("has-prog") !== -1 && card2.indexOf("width:50%;") !== -1, "Grid card 50% bar missing");
+
+        // (b) In-player Episode Tray Drawer (Main.renderSideMenu)
+        Main.isLiveChannel = () => false;
+        Main.isSeriesEpisode = () => true;
+        Main.seriesEpisodes = [ep1, ep2];
+        Main.currentChannelMeta = ep2;
+        Main.traySections = [{ id: "series_eps", label: "Episódios", kind: "series_eps" }];
+        Main.traySectionIdx = 0;
+        Main.sideMenuIdx = 0;
+        Main.renderSideMenu();
+        const trayHtml = mkEl("trayCards").innerHTML;
+        assert.ok(trayHtml.indexOf("mc-card-prog-fill done") !== -1 && trayHtml.indexOf("width:50%;") !== -1, "In-player tray cards must show progress bars");
+
+        // (c) Search results (UI.renderSearch)
+        UI.search.results = [
+            { type: "IPTV", title: ep2.title, sub: "Séries", icon: "tv", item: ep2 }
+        ];
+        UI.search.loading = false;
+        UI.screen = "search";
+        UI.renderSearchResults();
+        assert.ok(mkEl("searchResults").innerHTML.indexOf("width:50%;") !== -1, "Search result card must show progress bar");
     }
 
     console.log("ALL_MSE_NODE_TESTS_OK");
