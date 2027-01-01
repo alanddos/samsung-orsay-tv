@@ -3477,9 +3477,14 @@ def _search_channels(
         qr = qual_rank_map.get(str(r["quality"] or "Auto"), 5)
         all_in_name = all(t in name_n for t in tokens)
 
-        if name_n == q_norm:
+        name_n_nopfx = _strip_mirror_prefix(name_n)
+        show_k = series_show_key(name)
+        is_ep = bool(show_k and norm_text(show_k) != name_n)
+        mtype = str(r["media_type"] or kind) if "media_type" in r.keys() else kind
+
+        if name_n == q_norm or name_n_nopfx == q_norm:
             match_tier = 0
-        elif name_n.startswith(q_norm + " ") or name_n.startswith(q_norm):
+        elif name_n.startswith(q_norm + " ") or name_n.startswith(q_norm) or name_n_nopfx.startswith(q_norm + " ") or name_n_nopfx.startswith(q_norm):
             match_tier = 1
         elif all_in_name and (" " + q_norm + " " in " " + name_n + " "):
             match_tier = 2
@@ -3488,16 +3493,18 @@ def _search_channels(
         else:
             match_tier = 4
 
-        show_k = series_show_key(name)
-        is_ep = bool(show_k and norm_text(show_k) != name_n)
-        mtype = str(r["media_type"] or kind) if "media_type" in r.keys() else kind
+        core_key = _mirror_core_key(name, is_episode=is_ep, is_live=(mtype == "live"))
+        core_no_year = " ".join(_VOD_YEAR_RE.sub(" ", core_key).split())
+        q_clean = _SEARCH_NON_ALNUM_RE.sub(" ", q_norm).strip()
+        exact_core_rank = 0 if (core_key == q_clean or core_no_year == q_clean) else 1
+
         kind_tier = (
             0 if mtype == "live"
             else (1 if mtype == "movie" else (2 if (mtype == "series" and not is_ep) else (3 if mtype == "series" else 4)))
         )
         ep_tuple = _episode_sort_tuple(name) if is_ep else (0, 0)
         yr = -(int(r["year"] or 0)) if "year" in r.keys() else 0
-        return (match_tier, -round(fuzzy_scores.get(str(r["id"] or ""), 0.0), 3), kind_tier, hr, prio, qr, yr, ep_tuple, name.lower())
+        return (match_tier, exact_core_rank, -round(fuzzy_scores.get(str(r["id"] or ""), 0.0), 3), kind_tier, hr, prio, qr, yr, ep_tuple, name.lower())
 
     # Sort preliminarily before deduplication so best quality/health survives.
     filtered_rows.sort(key=_base_score)
@@ -4837,10 +4844,11 @@ _GENERIC_PROVIDER_LABEL_RE = re.compile(
 )
 _IPV4_HOST_RE = re.compile(r"^\d+(?:\.\d+){3}$")
 _MIRROR_TAG_RE = re.compile(
-    r"(?:\s*\[(?:l|leg|dub|dual|legendado|dublado|4k|fhd|hd|sd)\]|\s*\((?:l|leg|dub|dual|legendado|dublado)\))",
+    r"(?:^|\s*)(?:\[(?:l|leg|dub|dual|legendado|dublado|4k|uhd|fhd|hd|sd|dv|hdr|hdr10|dolby|atmos|h265|hevc|3d|cam|ts|hdts|cine|cinema|lancamento|pedidos)\]|\((?:l|leg|dub|dual|legendado|dublado|4k|uhd|fhd|hd|sd|dv|hdr|hdr10|h265|hevc|3d|cam|ts|hdts|cine|cinema|lancamento|pedidos)\))",
     re.IGNORECASE,
 )
 _LIVE_QUAL_TOKEN_RE = re.compile(r"\b(?:uhd|fhd|hd|sd|4k|h265|hevc|60fps)\b", re.IGNORECASE)
+_VOD_QUAL_TOKEN_RE = re.compile(r"\b(?:uhd|fhd|4k|hdr10?|dv|dolby|atmos|h265|hevc|3d)\b", re.IGNORECASE)
 _VOD_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 
@@ -4868,9 +4876,14 @@ def _mirror_core_key(name: str, is_episode: bool, is_live: bool) -> str:
     raw = (series_show_key(name) or name) if is_episode else name
     clean = _strip_mirror_prefix(norm_text(raw or ""))
     clean = _MIRROR_TAG_RE.sub(" ", clean)
+    clean_alnum = _SEARCH_NON_ALNUM_RE.sub(" ", clean).strip()
     if is_live:
-        clean = _LIVE_QUAL_TOKEN_RE.sub(" ", clean)
-    return _SEARCH_NON_ALNUM_RE.sub(" ", clean).strip()
+        stripped = _LIVE_QUAL_TOKEN_RE.sub(" ", clean_alnum)
+        clean_alnum = " ".join(stripped.split()) or clean_alnum
+    elif not is_episode:
+        stripped = _VOD_QUAL_TOKEN_RE.sub(" ", clean_alnum)
+        clean_alnum = " ".join(stripped.split()) or clean_alnum
+    return clean_alnum
 
 
 def find_item_mirrors(
@@ -4897,16 +4910,19 @@ def find_item_mirrors(
     raw_title = (title or "").strip()
     req_kind = (kind or "").strip().lower()
 
-    if not raw_title and (cur_cid or cur_url):
+    seed_row: Optional[Dict[str, Any]] = None
+    if cur_cid or cur_url:
         seed = (
             get_channels_by_cids([cur_cid], include_fallbacks=False, path=path)
             if cur_cid
             else get_channels_by_urls([cur_url], path=path)
         )
         if seed:
-            raw_title = str(seed[0].get("name") or "").strip()
+            seed_row = seed[0]
+            if not raw_title:
+                raw_title = str(seed_row.get("name") or "").strip()
             if not req_kind:
-                req_kind = str(seed[0].get("kind") or "").strip().lower()
+                req_kind = str(seed_row.get("kind") or "").strip().lower()
     if not raw_title:
         return []
 
@@ -4933,6 +4949,24 @@ def find_item_mirrors(
     search_prefixes = sorted(
         {p for bp in base_prefixes_set for p in (bp, f"- {bp}", f"+ {bp}") if p}
     )
+
+    # Exact + punctuation/tag prefix probes avoid LIMIT 300 starvation when a common
+    # prefix like "a noiva" precedes hundreds of unrelated "a noiva do ..." rows
+    # (note '!' ASCII 33 sorts after ' ' ASCII 32 in SQLite index ranges).
+    tight_bases: set = set()
+    if target_no_year:
+        tight_bases.add(target_no_year)
+    if target_key and target_key != target_no_year:
+        tight_bases.add(target_key)
+    lead_prefixes = ("", "- ", "+ ", "[4k] ", "[l] ")
+    exact_names = sorted({f"{ld}{tb}" for ld in lead_prefixes for tb in tight_bases if tb})
+    tight_ranges: set = set()
+    for tb in tight_bases:
+        if not tb:
+            continue
+        for ld in lead_prefixes:
+            for suf in ("!", ":", "?", ".", " (", " [", " 4k", " uhd", " fhd", " hd", " dub", " leg", " 19", " 20"):
+                tight_ranges.add(f"{ld}{tb}{suf}")
 
     dead_hosts = get_dead_hosts(path)
     dead_vod_hosts = get_dead_vod_hosts_by_scope(path)
@@ -4970,6 +5004,40 @@ def find_item_mirrors(
 
     rows_by_id: Dict[str, sqlite3.Row] = {}
     with _connect(path) as conn:
+        if exact_names:
+            placeholders = ",".join("?" for _ in exact_names)
+            ex_rows = conn.execute(
+                f"""
+                {sel_sql}
+                WHERE {where_base}
+                  AND c.name_norm IN ({placeholders})
+                LIMIT 100
+                """,
+                base_params + exact_names,
+            ).fetchall()
+            for r in ex_rows:
+                rid = str(r["id"] or "")
+                if rid and rid not in rows_by_id:
+                    rows_by_id[rid] = r
+
+        for tpref in sorted(tight_ranges):
+            thi = _prefix_upper_bound(tpref)
+            if not thi:
+                continue
+            trows = conn.execute(
+                f"""
+                {sel_sql}
+                WHERE {where_base}
+                  AND c.name_norm >= ? AND c.name_norm < ?
+                LIMIT 80
+                """,
+                base_params + [tpref, thi],
+            ).fetchall()
+            for r in trows:
+                rid = str(r["id"] or "")
+                if rid and rid not in rows_by_id:
+                    rows_by_id[rid] = r
+
         for pref in search_prefixes:
             hi = _prefix_upper_bound(pref)
             if not hi:
@@ -4993,9 +5061,11 @@ def find_item_mirrors(
     if not rows_by_id:
         return []
 
-    target_no_year = _VOD_YEAR_RE.sub(" ", target_key)
-    target_no_year = " ".join(target_no_year.split())
     target_years = _VOD_YEAR_RE.findall(target_key)
+    seed_year = int((seed_row or {}).get("year") or 0) or (int(target_years[-1]) if target_years else 0)
+    seed_qual = str((seed_row or {}).get("quality") or "").upper()
+    if not seed_qual and "4k" in norm_text(raw_title):
+        seed_qual = "4K"
 
     def _matches_row(row: sqlite3.Row) -> bool:
         cname = str(row["name"] or "")
@@ -5026,7 +5096,7 @@ def find_item_mirrors(
         return True
 
     health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
-    buckets: Dict[Tuple[str, str], Tuple[Tuple[int, int, int, int, str], sqlite3.Row]] = {}
+    buckets: Dict[Tuple[str, str], Tuple[Tuple[int, int, int, int, int, int, str], sqlite3.Row]] = {}
     for row in rows_by_id.values():
         if not _matches_row(row):
             continue
@@ -5037,9 +5107,18 @@ def find_item_mirrors(
         is_cur = bool((cur_cid and r_cid == cur_cid) or (cur_url and r_url == cur_url))
         r_name = str(row["name"] or "")
         has_tag = 1 if _MIRROR_TAG_RE.search(r_name) else 0
+        r_qual = str(row["quality"] or "").upper()
+        qual_mismatch = 0 if (not seed_qual or r_qual == seed_qual) else 1
+        r_year = int(row["year"] or 0) if "year" in row.keys() else 0
+        if not r_year:
+            ry = _VOD_YEAR_RE.findall(norm_text(r_name))
+            r_year = int(ry[-1]) if ry else 0
+        year_mismatch = 0 if (not seed_year or not r_year or r_year == seed_year) else 1
         rank = (
             0 if is_cur else 1,
             health_rank.get(str(row["health"] or "unknown").lower(), 1),
+            year_mismatch,
+            qual_mismatch,
             has_tag,
             int(row["priority"] or 0),
             r_name.lower(),
@@ -5059,6 +5138,8 @@ def find_item_mirrors(
             item[0][1],
             item[0][2],
             item[0][3],
+            item[0][4],
+            item[0][5],
             provider_label(str(item[1]["url"] or "")),
             str(item[1]["group_name"] or "").lower(),
         ),

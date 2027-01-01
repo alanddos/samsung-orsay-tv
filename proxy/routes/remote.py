@@ -1735,9 +1735,45 @@ function isEditableTarget(el) {
   var tag = String(el.tagName || '').toUpperCase();
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
+var lastSideBackAt = 0;
+function armHistoryTrap() {
+  try {
+    if (!window.history || !window.history.pushState) return;
+    if (window.history.state && window.history.state.meutvGuard) return;
+    window.history.pushState({ meutvGuard: 1 }, '', window.location.href);
+  } catch (e) {}
+}
+armHistoryTrap();
+window.addEventListener('popstate', function() {
+  armHistoryTrap();
+  sendTvKey(27);
+});
+function onBrowserMouseBack(ev) {
+  armHistoryTrap();
+  var b = ev ? ev.button : -1;
+  if (b !== 3 && b !== 4) return;
+  if (ev.preventDefault) ev.preventDefault();
+  if (ev.stopPropagation) ev.stopPropagation();
+  if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+  if (b === 3 && ev.type !== 'mousedown') {
+    var now = Date.now();
+    if (now - lastSideBackAt > 180) {
+      lastSideBackAt = now;
+      sendTvKey(27);
+    }
+  }
+}
+window.addEventListener('pointerdown', armHistoryTrap, true);
+window.addEventListener('mousedown', onBrowserMouseBack, true);
+window.addEventListener('mouseup', onBrowserMouseBack, true);
+window.addEventListener('auxclick', onBrowserMouseBack, true);
 function onFrameKeyCapture(ev) {
+  armHistoryTrap();
   var code = ev.keyCode || ev.which || 0;
   wheelGridHold.y = null;
+  if (code === 8 && !isEditableTarget(ev.target)) {
+    ev.preventDefault();
+  }
   if (ev.altKey && code === 13) {
     ev.preventDefault();
     ev.stopPropagation();
@@ -1982,6 +2018,10 @@ function attachFrameHooks() {
   if (!doc || tvFrame.getAttribute('data-hooks') === '1') return;
   try {
     doc.addEventListener('keydown', onFrameKeyCapture, true);
+    doc.addEventListener('pointerdown', armHistoryTrap, true);
+    doc.addEventListener('mousedown', onBrowserMouseBack, true);
+    doc.addEventListener('mouseup', onBrowserMouseBack, true);
+    doc.addEventListener('auxclick', onBrowserMouseBack, true);
     var wheelOpts = { passive: false, capture: true };
     try { doc.addEventListener('wheel', onFrameWheel, wheelOpts); }
     catch (e) { doc.addEventListener('wheel', onFrameWheel, false); }

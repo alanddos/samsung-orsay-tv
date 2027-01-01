@@ -819,6 +819,81 @@ class CatalogSearchTests(unittest.TestCase):
             ]
         self.assertTrue(any("idx_channels_priority_name_nocase" in p for p in plan), plan)
 
+    def test_find_item_mirrors_strips_hdr_dv_tags_and_avoids_limit_300_starvation(self):
+        mirror_db = Path(self.tmp.name) / "mirror_starvation.db"
+        lines = ["#EXTM3U"]
+        # Over 320 alphabetically earlier "A Noiva <word>" titles (space < '!' in ASCII)
+        for i in range(340):
+            lines.append(f'#EXTINF:-1 group-title="FILMES / DRAMA",A Noiva Extra {i:03d}')
+            lines.append(f"http://cdn1.example.org/movie/extra_{i}.mp4")
+        lines.extend([
+            '#EXTINF:-1 group-title="FILMES / 4K",A Noiva! 4K [DV][HDR]',
+            "http://encontreaquix.example.org/movie/noiva_4k.mp4",
+            '#EXTINF:-1 group-title="FILMES / 4K",A Noiva! 4K [DV][HDR]',
+            "http://feliznatalxp.example.org/movie/noiva_4k.mp4",
+            '#EXTINF:-1 group-title="FILMES | 4K UHD",A Noiva! 4K [HDR]',
+            "http://dbonline.example.org/movie/noiva_hdr.mp4",
+            '#EXTINF:-1 group-title="Filmes | CinemaPLUS",+ A Noiva! (2026)',
+            "http://dorencdn.example.org/movie/noiva_cine.mp4",
+            '#EXTINF:-1 group-title="Filmes | UHD 4KPLUS",- A Noiva! (2026)',
+            "http://dorencdn.example.org/movie/noiva_uhd.mp4",
+        ])
+        catalog_db.import_text(
+            "\n".join(lines),
+            label="Starve",
+            source_key="test:starve",
+            path=mirror_db,
+        )
+        mirrors = catalog_db.find_item_mirrors(
+            "A Noiva! 4K [DV][HDR]",
+            url="http://encontreaquix.example.org/movie/noiva_4k.mp4",
+            kind="vod",
+            path=mirror_db,
+        )
+        urls = {m["url"] for m in mirrors}
+        self.assertIn("http://encontreaquix.example.org/movie/noiva_4k.mp4", urls)
+        self.assertIn("http://feliznatalxp.example.org/movie/noiva_4k.mp4", urls)
+        self.assertIn("http://dbonline.example.org/movie/noiva_hdr.mp4", urls)
+        self.assertIn("http://dorencdn.example.org/movie/noiva_cine.mp4", urls)
+        self.assertIn("http://dorencdn.example.org/movie/noiva_uhd.mp4", urls)
+
+        # Prefix '+'/'-' titles matching exact core beat unrelated word suffixes in search
+        sres = catalog_db.list_channels(query="a noiva", media_type="movie", limit=15, path=mirror_db)
+        top_names = [c["name"] for c in sres["channels"]]
+        self.assertIn("+ A Noiva! (2026)", top_names[:8])
+        self.assertIn("A Noiva! 4K [DV][HDR]", top_names[:8])
+
+    def test_tv_preview_guards_history_and_spa_has_no_dead_tray_or_row_bugs(self):
+        with tempfile.TemporaryDirectory() as auth_tmp:
+            prev = os.environ.get("CACHE_DIR")
+            os.environ["CACHE_DIR"] = auth_tmp
+            try:
+                client = app.test_client()
+                resp = client.get("/tv", base_url="http://127.0.0.1:7833")
+                self.assertEqual(resp.status_code, 200)
+                html = resp.get_data(as_text=True)
+                self.assertIn("armHistoryTrap", html)
+                self.assertIn("popstate", html)
+                self.assertIn("onBrowserMouseBack", html)
+                self.assertIn("if (code === 8 && !isEditableTarget(ev.target))", html)
+            finally:
+                if prev is None:
+                    os.environ.pop("CACHE_DIR", None)
+                else:
+                    os.environ["CACHE_DIR"] = prev
+
+        from routes.remote import APP_DIR
+        app_js = (APP_DIR / "app.js").read_text(encoding="utf-8")
+        ui_js = (APP_DIR / "ui.js").read_text(encoding="utf-8")
+        self.assertNotIn("updateTrayFocus", app_js)
+        self.assertIn("loadMoreSearchIptv", ui_js)
+        self.assertIn("hoverSearchCard", ui_js)
+        for fn in ("activateAppGridCard", "activateCategoryCard"):
+            start = ui_js.index(f"{fn}:")
+            block = ui_js[start : start + 550]
+            self.assertNotIn("row.kind", block)
+            self.assertNotIn("row.items", block)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3153,7 +3153,6 @@ var Main = {
                     var actSec = self.getActiveTraySection();
                     self.buildTraySections(actSec ? actSec.id : "");
                     self.renderSideMenu();
-                    self.updateTrayFocus();
                 }
             } catch (e) {}
         });
@@ -8150,13 +8149,17 @@ var Main = {
                 } else {
                     self.episodeMirrors = self.fallbackProviderList();
                 }
-                self.updateOsdMeta(self.currentChannelMeta);
                 if (self.sideMenuOpen) {
                     var activeSec = self.getActiveTraySection();
                     var activeId = activeSec ? activeSec.id : "";
                     self.buildTraySections(activeId);
+                    if (activeSec && activeSec.kind === "providers") {
+                        var updList = self.getSideItems();
+                        for (var ui = 0; ui < updList.length; ui++) {
+                            if (updList[ui] && updList[ui].isCurrent) { self.sideMenuIdx = ui; break; }
+                        }
+                    }
                     self.renderSideMenu();
-                    self.updateTrayFocus();
                 }
             } catch (e) {}
         });
@@ -8211,8 +8214,8 @@ var Main = {
                 if (mList[mi] && mList[mi].isCurrent) { this.sideMenuIdx = mi; break; }
             }
             this.renderSideMenu();
-            this.updateTrayFocus();
             if (dropToCards) this.setTrayMode("cards");
+            this.resetSideMenuTimer();
             if (!this._mirrorsLoaded && this.currentChannelMeta && !this.castMode) {
                 this.fetchEpisodeMirrors(this.currentChannelMeta, true);
             }
@@ -9521,8 +9524,10 @@ var Main = {
         var isRight = (code === KEY_RIGHT || code === 39 || code === 5);
         var isUp = (code === KEY_UP || code === 38 || code === 29460);
         var isDown = (code === KEY_DOWN || code === 40 || code === 29461);
+        var kbTarget = e ? (e.target || e.srcElement) : null;
+        var kbEditable = !!(kbTarget && (kbTarget.tagName === "INPUT" || kbTarget.tagName === "TEXTAREA" || kbTarget.tagName === "SELECT"));
         var isEnter = (code === KEY_ENTER || code === 13 || code === 29443);
-        var isReturn = (code === KEY_RETURN || code === 88 || code === 10009 || (!tvKey && code === 27));
+        var isReturn = (code === KEY_RETURN || code === 88 || code === 10009 || (!tvKey && (code === 27 || (code === 8 && !this.kbOpen && !kbEditable))));
         var isExit = (code === KEY_EXIT || code === 45 || code === 10182);
         var isRed = (code === KEY_RED || code === 403 || code === 108 || (!tvKey && code === 112));
         var isGreen = (code === KEY_GREEN || code === 404 || code === 20 || (!tvKey && code === 113));

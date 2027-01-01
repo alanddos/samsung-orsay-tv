@@ -951,6 +951,20 @@ html, body {
 .mc-sr-card .mc-sr-badge.music { color: #EAB308; }
 .mc-sr-card .mc-sr-badge.vod { color: #C084FC; }
 .mc-sr-card .mc-sr-badge.files { color: #38BDF8; }
+.mc-search-load {
+    height: 36px;
+    line-height: 34px;
+    margin: 2px 0 8px 0;
+    text-align: center;
+    border: 1px solid #232B3B;
+    border-radius: 10px;
+    background-color: #161B26;
+    color: #94A3B8;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.mc-search-load:hover { background-color: #1E2534; border-color: #F8FAFC; color: #F8FAFC; }
 .mc-search-empty { padding-top: 80px; color: #64748B; font-size: 12px; text-align: center; }
 
 /* ---------- KEYBOARD THEME ---------- */

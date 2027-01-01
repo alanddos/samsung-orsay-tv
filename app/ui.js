@@ -2624,8 +2624,7 @@ var UI = {
         this.app.cardIdx = idx;
         this.playItem(it, "app");
         if (window.Main && Main.seedPlaybackQueue) {
-            var grp = (row.kind === "iptv_cat" && row.query) ? row.query : (it.group || "");
-            Main.seedPlaybackQueue(it, row.items || [], { group: grp, useAppFilters: (row.kind === "iptv_cat") });
+            Main.seedPlaybackQueue(it, this.app.items || [], { group: it.group || "", useAppFilters: false });
         }
     },
 
@@ -3205,8 +3204,9 @@ var UI = {
         Main.cardIdx = idx;
         this.playItem(it, "app");
         if (window.Main && Main.seedPlaybackQueue) {
-            var grp = (row.kind === "iptv_cat" && row.query) ? row.query : (it.group || "");
-            Main.seedPlaybackQueue(it, row.items || [], { group: grp, useAppFilters: (row.kind === "iptv_cat") });
+            var inEps = (this.app.catSubView === "episodes");
+            var grp = (!inEps && this.app.catName) ? this.app.catName : (it.group || "");
+            Main.seedPlaybackQueue(it, items, { group: grp, useAppFilters: !inEps });
         }
     },
 
@@ -4238,7 +4238,7 @@ var UI = {
         });
     },
 
-    searchIptvQueryUrl: function(q) {
+    searchIptvQueryUrl: function(q, offset) {
         var f = this.search.filter || "all";
         var typeParam = (f.indexOf("iptv:") === 0) ? f.substring(5) : "";
         var metaQs = (window.Main && Main.buildIptvFilterQuery)
@@ -4252,7 +4252,8 @@ var UI = {
                 skipEpg: true
             })
             : "";
-        return PROXY_URL + "/api/iptv/channels?compact=1&limit=60&q=" + encodeURIComponent(q) + metaQs + "&_t=" + new Date().getTime();
+        var off = parseInt(offset, 10) || 0;
+        return PROXY_URL + "/api/iptv/channels?compact=1&limit=60" + (off > 0 ? ("&offset=" + off) : "") + "&q=" + encodeURIComponent(q) + metaQs + "&_t=" + new Date().getTime();
     },
 
     parseSearchIptvPayload: function(txt) {
@@ -4302,6 +4303,7 @@ var UI = {
         this.search.sourceLoaded = { IPTV: false, YouTube: false, Arquivos: false };
         this.search.iptvTotal = 0;
         this.search.iptvHasMore = false;
+        this.search.iptvLoadingMore = false;
         this.search.scrollY = 0;
         this.search.loaded = false;
         this.renderSearchResults("Buscando...");
@@ -4586,12 +4588,78 @@ var UI = {
         this.refreshFocus();
     },
 
+    canShowSearchLoadMore: function() {
+        var f = this.search.filter || "all";
+        return !!(this.search.iptvHasMore && (f === "all" || f === "IPTV" || f.indexOf("iptv:") === 0));
+    },
+
+    loadMoreSearchIptv: function() {
+        var q = String(this.search.query || "").replace(/^\s+|\s+$/g, "");
+        if (!q || !this.search.iptvHasMore || this.search.iptvLoadingMore) return;
+        var self = this;
+        var seq = this.search.seq;
+        var curIptv = (this.search.bySource && this.search.bySource.IPTV) ? this.search.bySource.IPTV : [];
+        var prevLen = curIptv.length;
+        var savedScroll = Number(this.search.scrollY) || 0;
+        var savedFocus = this.search.focusIdx || 0;
+        this.search.iptvLoadingMore = true;
+        var moreBtn = document.getElementById("searchLoadMore");
+        if (moreBtn) moreBtn.innerHTML = "Carregando mais...";
+        Main.xhrGet(this.searchIptvQueryUrl(q, prevLen), function(st, txt) {
+            if (seq !== self.search.seq) return;
+            self.search.iptvLoadingMore = false;
+            if (st === 200) {
+                var parsed = self.parseSearchIptvPayload(txt);
+                var seenIds = {};
+                var merged = [];
+                var i, it;
+                for (i = 0; i < curIptv.length; i++) {
+                    it = curIptv[i];
+                    merged.push(it);
+                    if (it && it.item && it.item.id) seenIds[it.item.id] = true;
+                }
+                for (i = 0; i < (parsed.list || []).length; i++) {
+                    it = parsed.list[i];
+                    var mid = (it && it.item && it.item.id) ? it.item.id : "";
+                    if (mid && seenIds[mid]) continue;
+                    if (mid) seenIds[mid] = true;
+                    merged.push(it);
+                }
+                self.search.bySource.IPTV = merged;
+                self.search.iptvTotal = parsed.total || merged.length;
+                self.search.iptvHasMore = !!parsed.hasMore && (parsed.list || []).length > 0;
+            }
+            self.applySearchResults();
+            self.search.focusIdx = Math.min(Math.max(0, savedFocus), Math.max(0, (self.search.results || []).length - 1));
+            self.search.scrollY = savedScroll;
+            self.updateSearchScroll();
+            self.refreshFocus();
+        });
+    },
+
+    hoverSearchCard: function(idx) {
+        if (this.screen !== "search") return;
+        var results = this.search.results || [];
+        if (idx < 0 || idx >= results.length) return;
+        if (this.search.focusIdx === idx && this.focusArea === "searchResults") return;
+        this.search.focusIdx = idx;
+        this.focusArea = "searchResults";
+        this.clearFocus();
+        this.addFocus("searchRes-" + idx);
+    },
+
+    searchResultsContentH: function() {
+        var n = (this.search.results || []).length;
+        var totalRows = n > 0 ? Math.ceil(n / 3) : 0;
+        var base = totalRows > 0 ? (totalRows * 124 - 16) : 0;
+        if (base > 0 && this.canShowSearchLoadMore()) base += 48;
+        return base;
+    },
+
     updateSearchScroll: function() {
         var scrollEl = document.getElementById("searchResultsScroll");
         if (!scrollEl) return;
-        var n = (this.search.results || []).length;
-        var totalRows = n > 0 ? Math.ceil(n / 3) : 0;
-        var contentH = totalRows > 0 ? (totalRows * 124 - 16) : 0;
+        var contentH = this.searchResultsContentH();
         var maxScroll = Math.max(0, contentH - 310);
         var y = Math.max(0, Math.min(maxScroll, Number(this.search.scrollY) || 0));
         this.search.scrollY = y;
@@ -4612,13 +4680,14 @@ var UI = {
     },
 
     scrollSearchBy: function(dy) {
-        var n = (this.search.results || []).length;
-        var totalRows = n > 0 ? Math.ceil(n / 3) : 0;
-        var maxScroll = Math.max(0, (totalRows * 124 - 16) - 310);
+        var maxScroll = Math.max(0, this.searchResultsContentH() - 310);
         if (maxScroll <= 0) return false;
         var nextY = Math.max(0, Math.min(maxScroll, (Number(this.search.scrollY) || 0) + dy * 0.85));
         this.search.scrollY = nextY;
         this.updateSearchScroll();
+        if (dy > 0 && nextY >= maxScroll - 40 && this.canShowSearchLoadMore()) {
+            this.loadMoreSearchIptv();
+        }
         return true;
     },
 
@@ -4659,10 +4728,14 @@ var UI = {
                 img = '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic(r.icon) + '</div>';
             }
             var rCorner = (r.type === "IPTV" && r.item) ? this.rightCornerBadgeHtml(r.item) : "";
-            html += '<div id="searchRes-' + i + '" class="mc-sr-card' + last + '" onclick="UI.playSearchResult(' + i + ');">' +
+            html += '<div id="searchRes-' + i + '" class="mc-sr-card' + last + '" onclick="UI.playSearchResult(' + i + ');" onmouseenter="UI.hoverSearchCard(' + i + ');">' +
                 img + this.searchBadge(r, rDisp) + rCorner +
                 '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(rTitle) + '</div>' +
                 '<div class="mc-card-sub">' + this.esc(rSub) + '</div></div></div>';
+        }
+        if (this.canShowSearchLoadMore()) {
+            html += '<div id="searchLoadMore" class="mc-search-load" onclick="UI.loadMoreSearchIptv();">' +
+                (this.search.iptvLoadingMore ? "Carregando mais..." : "Carregar mais resultados") + '</div>';
         }
         html += '</div>';
         box.innerHTML = html;
@@ -4850,7 +4923,7 @@ var UI = {
         var isDown = (code === KEY_DOWN || code === 40 || code === 29461);
         var isEnter = (code === KEY_ENTER || code === 13 || code === 29443);
         // Never treat typing 'x'/'a'/'d' on a physical keyboard as TV remote keys.
-        var isReturn = ((tvKey && code === KEY_RETURN) || (!isPrintableKey && code === 88) || code === 10009 || (!tvKey && code === 27));
+        var isReturn = ((tvKey && code === KEY_RETURN) || (!isPrintableKey && code === 88) || code === 10009 || (!tvKey && (code === 27 || (code === 8 && !inSearchInput && this.screen !== "search" && this.screen !== "access" && !(window.Main && Main.kbOpen) && !hasMod))));
         var isExit = ((tvKey && code === KEY_EXIT) || (!isPrintableKey && code === 45) || code === 10182);
         var isRed = (code === KEY_RED || code === 403 || code === 108 || (!tvKey && code === 112));
         var isGreen = (code === KEY_GREEN || code === 404 || code === 20 || (!tvKey && code === 113));
@@ -4886,9 +4959,11 @@ var UI = {
     handleHomeKey: function(l, r, u, d, enter, ret, chUp, chDown, exit, red, blue) {
         var a = this.focusArea;
         if (ret || exit) {
-            if (exit && widgetAPI && widgetAPI.sendExitEvent) widgetAPI.sendExitEvent();
-            else if (widgetAPI && widgetAPI.sendReturnEvent) widgetAPI.sendReturnEvent();
-            else if (window.Main && Main.exitTvApp && Main.isTizenTv && Main.isTizenTv()) Main.exitTvApp();
+            if ((typeof tvKey !== "undefined" && tvKey) || (window.Main && Main.isTizenTv && Main.isTizenTv())) {
+                if (exit && widgetAPI && widgetAPI.sendExitEvent) widgetAPI.sendExitEvent();
+                else if (widgetAPI && widgetAPI.sendReturnEvent) widgetAPI.sendReturnEvent();
+                else if (window.Main && Main.exitTvApp && Main.isTizenTv && Main.isTizenTv()) Main.exitTvApp();
+            }
             return false;
         }
         if (red && this.proxyReady) { this.loadHome(true); return false; }
@@ -5304,6 +5379,14 @@ var UI = {
                 this.refreshFocus();
                 return false;
             }
+            if (r && (this.search.results || []).length && (!inp || typeof inp.selectionStart !== "number" || inp.selectionStart >= (inp.value || "").length)) {
+                if (inp && inp.blur) { try { inp.blur(); } catch (eR) {} }
+                this.focusArea = "searchResults";
+                this.search.focusIdx = 0;
+                this.ensureSearchCardVisible(0);
+                this.refreshFocus();
+                return false;
+            }
             if (enter) {
                 if (inp && inp.blur) { try { inp.blur(); } catch (e3) {} }
                 if (String(this.search.query || "").replace(/^\s+|\s+$/g, "")) {
@@ -5470,6 +5553,7 @@ var UI = {
             else if (u && curRow > 0) this.search.focusIdx -= 3;
             else if (u) this.focusArea = "searchMetaFilters";
             else if (d && curRow < lastRow) this.search.focusIdx = Math.min(n - 1, this.search.focusIdx + 3);
+            else if (d && curRow >= lastRow && this.canShowSearchLoadMore()) this.loadMoreSearchIptv();
             else if (enter) this.playSearchResult(this.search.focusIdx);
             if (this.focusArea === "searchResults") this.ensureSearchCardVisible(this.search.focusIdx);
             this.refreshFocus(); return false;
