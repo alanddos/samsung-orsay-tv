@@ -3171,9 +3171,24 @@ var UI = {
         var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
         var inEpisodes = (this.app && this.app.catSubView === "episodes");
         var disp = this.cardDisplay(it, inEpisodes);
-        var badge = this.iptvBadgeHtml(it, disp) + this.rightCornerBadgeHtml(it);
+        var prog = (!it.isShow && window.Main && Main.getItemWatchProgress && (inEpisodes || it.isVod || it.mediaType === "series" || it.mediaType === "movie"))
+            ? Main.getItemWatchProgress(it, inEpisodes ? (this.app.catEpisodes || []) : null)
+            : null;
+        var cornerBadge = (prog && prog.finished)
+            ? '<span class="mc-card-badge dur watched">&#10003; VISTO</span>'
+            : this.rightCornerBadgeHtml(it);
+        var badge = this.iptvBadgeHtml(it, disp) + cornerBadge;
         var title = disp.title || "Sem título";
         var sub = disp.sub || "";
+        if (prog && !prog.finished && prog.pos > 5 && window.Main && Main.fmtTime) {
+            var pTxt = Main.fmtTime(prog.pos) + (prog.dur > 0 ? (" / " + Main.fmtTime(prog.dur) + " (" + prog.pct + "%)") : (" · " + prog.label));
+            sub = inEpisodes ? ((disp.ep ? disp.ep.code + " · " : "") + pTxt) : (sub ? (sub + " · " + pTxt) : pTxt);
+        } else if (prog && prog.finished && inEpisodes) {
+            sub = (disp.ep ? (disp.ep.code + " · ") : "") + (it.duration ? (it.duration + " · Concluído") : "Concluído");
+        }
+        var progHtml = (prog && prog.pct > 0)
+            ? ('<div class="mc-card-prog"><div class="mc-card-prog-fill' + (prog.finished ? ' done' : '') + '" style="width:' + Math.min(100, prog.pct) + '%;"></div></div>')
+            : "";
         var click = ' onclick="UI.catGridActivate(' + idx + ');" onmouseenter="UI.hoverCategoryCard(' + idx + ');"';
         if (it.thumb || it.fallbackThumb) {
             var mediaHtml = '<div class="mc-card-iconbg"></div>';
@@ -3186,12 +3201,12 @@ var UI = {
             mediaHtml += '<div class="mc-card-shade"></div>';
             return '<div id="catGridCard-' + idx + '" class="' + cls + '"' + click + '>' + mediaHtml +
                 badge + '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
-                '<div class="mc-card-sub">' + this.esc(sub) + '</div></div></div>';
+                '<div class="mc-card-sub">' + this.esc(sub) + '</div></div>' + progHtml + '</div>';
         }
         return '<div id="catGridCard-' + idx + '" class="' + cls + ' mc-card-textonly"' + click + '>' +
             '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic("tv") + '</div>' +
             badge + '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
-            '<div class="mc-card-sub">' + this.esc(sub) + '</div></div></div>';
+            '<div class="mc-card-sub">' + this.esc(sub) + '</div></div>' + progHtml + '</div>';
     },
 
     activateCategoryCard: function(idx) {
@@ -5589,6 +5604,8 @@ var UI = {
                 }, 420);
             }
             this.startViewerPoll();
+        } else if (which === "app" && this.app && this.app.tab === 1 && this.app.iptvView === "cat" && this.renderCategoryGrid) {
+            this.renderCategoryGrid();
         }
         this.refreshFocus();
     },

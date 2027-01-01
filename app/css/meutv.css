@@ -426,6 +426,7 @@ html, body {
 .mc-card-badge.yt { background-color: #F8FAFC; color: #0B0E14; }
 .mc-card-badge.dur { left: auto; right: 8px; }
 .mc-card-badge.dur.rating { background-color: rgba(250,204,21,0.94); color: #111827; font-weight: 700; }
+.mc-card-badge.dur.watched { background-color: #16A34A; color: #FFFFFF; font-weight: 700; }
 .mc-card-prog {
     position: absolute;
     left: 0;
@@ -438,6 +439,9 @@ html, body {
 .mc-card-prog-fill {
     height: 100%;
     background-color: #3B82F6;
+}
+.mc-card-prog-fill.done {
+    background-color: #22C55E;
 }
 .mc-card-iconbg {
     position: absolute;

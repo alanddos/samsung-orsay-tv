@@ -740,6 +740,86 @@ def get_resumes(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Dict[str, Any]]
         return out
 
 
+def get_completed(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Dict[str, Any]]:
+    """Return completed VOD/episode keys and duration hints for this device/account."""
+    with _lock:
+        data = _load_profile_locked(device_id)
+        comp = data.get("completed") or {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, v in comp.items():
+            if isinstance(v, dict):
+                out[str(k)] = dict(v)
+        return out
+
+
+def get_watched_progress(device_id: str = DEFAULT_DEVICE_ID) -> Dict[str, Dict[str, Any]]:
+    """Return lightweight watched-duration hints derived from watched channels/episodes."""
+    with _lock:
+        data = _load_profile_locked(device_id)
+        out: Dict[str, Dict[str, Any]] = {}
+        for cid, ch in (data.get("channels") or {}).items():
+            if not isinstance(ch, dict):
+                continue
+            wsec = float(ch.get("watch_sec") or 0.0)
+            if wsec < 45.0:
+                continue
+            cname = clean_text(ch.get("name"), 120)
+            cgroup = clean_text(ch.get("group"), 60)
+            curl = sanitize_url(ch.get("url"))
+            mt, _, _ = _classify_vod_entry(cname, cgroup, curl)
+            if mt not in ("series", "movie"):
+                continue
+            rec = {
+                "w": round(wsec, 1),
+                "u": int(ch.get("last_watched") or 0),
+                "t": cname,
+            }
+            if cid:
+                out[f"id:{cid}"] = dict(rec)
+            epk = _series_ep_canon_key(cname) if mt == "series" else ""
+            if epk:
+                key_ep = f"ep:{epk}"
+                prev = out.get(key_ep)
+                if not prev or rec["w"] > prev["w"]:
+                    out[key_ep] = dict(rec)
+        return out
+
+
+def _record_completed_locked(
+    data: Dict[str, Any],
+    keys: List[str],
+    duration: float = 0.0,
+) -> None:
+    comp = data.setdefault("completed", {})
+    now_ms = int(time.time() * 1000)
+    try:
+        dur_val = round(float(duration or 0.0), 1)
+    except (TypeError, ValueError):
+        dur_val = 0.0
+    entry: Dict[str, Any] = {"u": now_ms, "f": 1}
+    if dur_val > 0:
+        entry["d"] = dur_val
+    for raw_k in (keys or [])[:8]:
+        k = str(raw_k).strip()[:240]
+        if k:
+            comp[k] = dict(entry)
+    if len(comp) > 400:
+        ordered = sorted(comp.items(), key=lambda kv: int((kv[1] or {}).get("u") or 0), reverse=True)
+        trimmed = dict(ordered[:400])
+        comp.clear()
+        comp.update(trimmed)
+
+
+def _clear_completed_locked(data: Dict[str, Any], keys: List[str]) -> None:
+    comp = data.get("completed")
+    if not isinstance(comp, dict) or not comp:
+        return
+    for raw_k in (keys or []):
+        k = str(raw_k).strip()[:240]
+        if k in comp:
+            comp.pop(k, None)
+
+
 def save_resume(
     keys: List[str],
     pos: float,
@@ -786,6 +866,8 @@ def save_resume(
         resumes = data.setdefault("resumes", {})
         for k in clean_keys[:6]:
             resumes[k] = dict(entry)
+        if dur_val > 0 and pos_sec < dur_val * 0.85:
+            _clear_completed_locked(data, clean_keys)
         _trim_resumes_locked(resumes)
         if clean_title or url:
             _upsert_continue_locked(
@@ -872,6 +954,17 @@ def mark_continue_watching(
                     ep_canon=_series_ep_canon_key(res.get("ep_title") or title),
                     show_norm=_norm_basic(res.get("show_title") or "") if res.get("media_type") == "movie" else "",
                 )
+                comp_keys: List[str] = []
+                rcid = str(res.get("cid") or "").strip()
+                if rcid:
+                    comp_keys.append(f"id:{rcid}")
+                rep_canon = _series_ep_canon_key(res.get("ep_title") or title)
+                if rep_canon:
+                    comp_keys.append(f"ep:{rep_canon}")
+                ep_n = _norm_basic(res.get("ep_title") or title)
+                if ep_n:
+                    comp_keys.append(f"vod:{ep_n}")
+                _record_completed_locked(data, comp_keys, duration=duration or float(res.get("duration") or 0.0))
             _save_profile_locked(data, device_id)
         return dict(res) if res else None
 
@@ -1190,9 +1283,11 @@ def clear_resumes(device_id: str = DEFAULT_DEVICE_ID) -> bool:
     with _lock:
         data = _load_profile_locked(device_id)
         resumes = data.get("resumes") or {}
-        if not resumes:
+        comp = data.get("completed") or {}
+        if not resumes and not comp:
             return False
         data["resumes"] = {}
+        data["completed"] = {}
         _save_profile_locked(data, device_id)
         return True
 

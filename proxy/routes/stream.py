@@ -1835,13 +1835,18 @@ def media_duration():
     url = is_safe_remote_url(url, schemes=("http", "https", "rtsp"))
     if not url:
         return jsonify({"duration": 0}), 200
+    probe_target = _get_cached_vod_final_url(url) or url
     now = time.time()
     wait_ev: Optional[threading.Event] = None
+    own_ev: Optional[threading.Event] = None
     with _duration_lock:
         cached = _duration_cache.get(url)
         if cached and (now - cached[1]) < 6 * 3600:
             return jsonify({"duration": cached[0]}), 200
         wait_ev = _probe_inflight.get(url)
+        if wait_ev is None:
+            own_ev = threading.Event()
+            _probe_inflight[url] = own_ev
     if wait_ev is not None:
         wait_ev.wait(timeout=10.5)
         now2 = time.time()
@@ -1849,32 +1854,43 @@ def media_duration():
             cached2 = _duration_cache.get(url)
         if cached2 and (now2 - cached2[1]) < 6 * 3600:
             return jsonify({"duration": cached2[0]}), 200
+        return jsonify({"duration": 0}), 200
 
     duration = 0.0
-    for attempt in range(2):
-        try:
-            out = subprocess.check_output(
-                [
-                    "ffprobe", "-v", "error",
-                    "-user_agent", _VOD_BROWSER_UA,
-                    "-rw_timeout", "8000000",
-                    "-probesize", "1200000",
-                    "-analyzeduration", "1500000",
-                    "-show_entries", "format=duration",
-                    "-of", "default=nw=1:nk=1",
-                    url,
-                ],
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            ).decode("utf-8", errors="ignore").strip()
-            value = float((out.splitlines() or ["0"])[0])
-            if 0 < value < 24 * 3600:
-                duration = round(value, 1)
-                break
-        except Exception:
-            duration = 0.0
-        if attempt == 0:
-            _sleep(0.8)
+    try:
+        for attempt in range(2):
+            cur_input = probe_target if attempt == 0 else url
+            try:
+                out = subprocess.check_output(
+                    [
+                        "ffprobe", "-v", "error",
+                        "-user_agent", _VOD_BROWSER_UA,
+                        "-rw_timeout", "8000000",
+                        "-probesize", "1200000",
+                        "-analyzeduration", "1500000",
+                        "-show_entries", "format=duration",
+                        "-of", "default=nw=1:nk=1",
+                        cur_input,
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                ).decode("utf-8", errors="ignore").strip()
+                value = float((out.splitlines() or ["0"])[0])
+                if 0 < value < 24 * 3600:
+                    duration = round(value, 1)
+                    break
+            except Exception:
+                if probe_target != url and attempt == 0:
+                    _forget_vod_final_url(url, probe_target)
+                duration = 0.0
+            if attempt == 0:
+                _sleep(0.8)
+    finally:
+        if own_ev is not None:
+            with _duration_lock:
+                if _probe_inflight.get(url) is own_ev:
+                    _probe_inflight.pop(url, None)
+            own_ev.set()
     if duration > 0:
         now_done = time.time()
         with _duration_lock:
@@ -2526,6 +2542,9 @@ def _stream_vod_passthrough(
                     pass
                 if code in (404, 410, 416):
                     stop_trying = True
+                elif code in (429, 503):
+                    # Back off so parallel Range workers don't trip Xtream rate limits.
+                    delay = max(1.0, min(3.0, delay * 2.5))
             except Exception:
                 pass
             if stop_trying:
@@ -2694,11 +2713,15 @@ def _stream_vod_fmp4(
     allow_hevc: bool = False,
 ) -> Response:
     """Single-stage direct VOD -> fragmented MP4 remux (for seek/MKV/codec fallback)."""
-    v_codec, a_codec = _probe_vod_codecs(url, timeout=10.0)
-    v_w, v_h = _cached_vod_dims(url)
+    # Reuse cached CDN redirect target when available so ffprobe/ffmpeg don't
+    # hammer rate-limited Xtream panels twice (avoiding HTTP 429).
+    cached_cdn = _get_cached_vod_final_url(url)
+    stream_input = cached_cdn or url
+    v_codec, a_codec = _probe_vod_codecs(stream_input, timeout=10.0)
+    v_w, v_h = _cached_vod_dims(stream_input)
 
     cmd = _build_direct_vod_fmp4_cmd(
-        url,
+        stream_input,
         start_offset=start_sec,
         v_codec=v_codec,
         a_codec=a_codec,
@@ -2797,6 +2820,8 @@ def _stream_vod_fmp4(
             vod_released[0] = True
             _track_vod_host_exit(vod_host)
         if bytes_sent[0] == 0:
+            if cached_cdn:
+                _forget_vod_final_url(url, cached_cdn)
             if err_lines:
                 print(f"[IPTV Direct fMP4 Error] {url[:80]} -> {' | '.join(err_lines)}")
             catalog_db.note_host_probe(url, ok=False)

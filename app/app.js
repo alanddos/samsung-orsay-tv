@@ -672,6 +672,85 @@ var Main = {
         return this.isNightModeAvailable() && !!this.nightMode;
     },
 
+    canUseClientNightAudio: function() {
+        var isTizenDev = (typeof IS_TIZEN !== "undefined" && IS_TIZEN);
+        if (!IS_WEB_PREVIEW || isTizenDev || typeof window === "undefined") return false;
+        return !!(window.AudioContext || window.webkitAudioContext);
+    },
+
+    isServerNightMode: function() {
+        return this.isNightModeActive() && !this.canUseClientNightAudio();
+    },
+
+    _isSameOriginMediaUrl: function(url) {
+        var s = String(url || "");
+        if (!s) return false;
+        if (s.indexOf("blob:") === 0 || s.charAt(0) === "/") return true;
+        try {
+            if (typeof window !== "undefined" && window.location && window.location.origin) {
+                return s.indexOf(window.location.origin + "/") === 0 || s === window.location.origin;
+            }
+        } catch (eo) {}
+        return false;
+    },
+
+    _syncWebAudioNightState: function(urlHint) {
+        if (!this.canUseClientNightAudio() || !this.videoEl) return;
+        var v = this.videoEl;
+        var curSrc = String(urlHint || (v.currentSrc || v.src || ""));
+        var wa = this._webAudioNight;
+        var wantActive = !!this.isNightModeActive();
+        if (!wa) {
+            // Never attach MediaElementSource on cross-origin URLs lacking CORS or while Night Mode is off.
+            if (!wantActive || !this._isSameOriginMediaUrl(curSrc)) return;
+            try {
+                var Ctx = window.AudioContext || window.webkitAudioContext;
+                var ctx = new Ctx();
+                var srcNode = ctx.createMediaElementSource(v);
+                var bypassGain = ctx.createGain();
+                var compGain = ctx.createGain();
+                var hp = ctx.createBiquadFilter();
+                hp.type = "highpass";
+                hp.frequency.value = 85;
+                var comp = ctx.createDynamicsCompressor();
+                comp.threshold.value = -24;
+                comp.knee.value = 12;
+                comp.ratio.value = 6;
+                comp.attack.value = 0.003;
+                comp.release.value = 0.22;
+                var outGain = ctx.createGain();
+                outGain.gain.value = 1.35;
+
+                srcNode.connect(bypassGain);
+                bypassGain.connect(ctx.destination);
+
+                srcNode.connect(hp);
+                hp.connect(comp);
+                comp.connect(outGain);
+                outGain.connect(compGain);
+                compGain.connect(ctx.destination);
+
+                wa = {
+                    ctx: ctx,
+                    video: v,
+                    bypassGain: bypassGain,
+                    compGain: compGain
+                };
+                this._webAudioNight = wa;
+            } catch (ewa) {
+                return;
+            }
+        }
+        try {
+            if (wa.ctx && wa.ctx.state === "suspended" && typeof wa.ctx.resume === "function") {
+                wa.ctx.resume();
+            }
+            var useComp = wantActive && (!curSrc || this._isSameOriginMediaUrl(curSrc));
+            if (wa.bypassGain && wa.bypassGain.gain) wa.bypassGain.gain.value = useComp ? 0 : 1;
+            if (wa.compGain && wa.compGain.gain) wa.compGain.gain.value = useComp ? 1 : 0;
+        } catch (ewb) {}
+    },
+
     loadNightMode: function() {
         var saved = "";
         try { saved = readPrefKey("meutv_night_mode"); } catch (e) {}
@@ -689,7 +768,9 @@ var Main = {
             if (String(btn.className || "").indexOf("focused") !== -1) cls += " focused";
             if (btn.className !== cls) btn.className = cls;
             btn.title = active
-                ? "Modo Noturno ativado: falas equilibradas e explosões reduzidas no proxy (N)"
+                ? (this.canUseClientNightAudio()
+                    ? "Modo Noturno ativado no áudio do navegador (N)"
+                    : "Modo Noturno ativado: falas equilibradas e explosões reduzidas no proxy (N)")
                 : "Modo Noturno desativado (N)";
         }
         var lbl = document.getElementById("osdNightLabel");
@@ -714,7 +795,9 @@ var Main = {
             if (this.nightMode) this._fallbackOffloadToProxy("night_mode");
             return;
         }
-        if (!!this.nightMode !== !!this._serverNightActive) {
+        this._syncWebAudioNightState();
+        var wantServerNight = !!this.isServerNightMode();
+        if (wantServerNight !== !!this._serverNightActive) {
             var pos = this.isLiveChannel() ? 0 : this.getVodResumePosition();
             this.openPlayer(
                 this.currentStreamBadge,
@@ -2119,12 +2202,14 @@ var Main = {
 
     episodeSortKey: function(title) {
         var t = String(title || "");
-        var m = t.match(/S(\d{1,2})\s*E(\d{1,3})/i);
+        var m = t.match(/\b[ST](\d{1,2})\s*E(\d{1,4})\b/i);
         if (m) return [parseInt(m[1], 10), parseInt(m[2], 10)];
-        m = t.match(/(\d{1,2})\s*x\s*(\d{1,3})/i);
+        m = t.match(/\b(\d{1,2})\s*x\s*(\d{1,4})\b/i);
         if (m) return [parseInt(m[1], 10), parseInt(m[2], 10)];
-        m = t.match(/(?:ep\.?|epis[oó]dio)\s*(\d+)/i);
-        if (m) return [1, parseInt(m[1], 10)];
+        var sMatch = t.match(/(?:\b(?:season|temporada|temp\.?)\s*(\d{1,2})\b|\b(\d{1,2})\s*[ªaº]?\s*temp(?:orada)?\b)/i);
+        var expS = sMatch ? parseInt(sMatch[1] || sMatch[2], 10) : 0;
+        m = t.match(/(?:ep\.?|epis[oó]dio)\s*(\d{1,4})/i);
+        if (m) return [expS > 0 ? expS : 1, parseInt(m[1], 10)];
         return [99, 9999];
     },
 
@@ -2254,11 +2339,16 @@ var Main = {
                 prefix = clean.slice(0, m.index);
                 rest = clean.slice(m.index + m[0].length);
             } else {
+                var sMatch = clean.match(/(?:\b(?:season|temporada|temp\.?)\s*(\d{1,2})\b|\b(\d{1,2})\s*[ªaº]?\s*temp(?:orada)?\b)/i);
+                var expSeason = sMatch ? parseInt(sMatch[1] || sMatch[2], 10) : 0;
                 m = clean.match(/\b(?:ep\.?|epis[oó]dio)\s*(\d{1,4})\b/i);
                 if (m) {
-                    season = 0;
+                    season = expSeason;
                     episode = parseInt(m[1], 10);
                     prefix = clean.slice(0, m.index);
+                    if (sMatch && sMatch.index < m.index) {
+                        prefix = clean.slice(0, sMatch.index);
+                    }
                     rest = clean.slice(m.index + m[0].length);
                 }
             }
@@ -5123,7 +5213,7 @@ var Main = {
 
     isDirectBrowserVodStream: function(streamUrl, meta) {
         if (this.castMode || !meta) return false;
-        if (this.isNightModeActive()) return false;
+        if (this.isServerNightMode()) return false;
         if (meta.source === "files") return false;
         var su = String(streamUrl || "");
         if (su.indexOf("/stream.ts") === -1 && su.indexOf("/stream.mp4") === -1) return false;
@@ -5259,12 +5349,19 @@ var Main = {
         var prev = map[primary] || {};
         var now = new Date().getTime();
         if (!force && prev.u && (now - parseInt(prev.u, 10)) < 4500) return;
-        var entry = { p: Math.round(pos), u: now };
+        var entry = {
+            p: Math.round(pos),
+            u: now,
+            d: (this.mediaDuration > 0 && isFinite(this.mediaDuration)) ? (Math.round(this.mediaDuration * 10) / 10) : (prev.d || 0)
+        };
         map[primary] = entry;
         for (var i = 1; i < keys.length; i++) {
             if (keys[i].indexOf("vod:") === 0 || keys[i].indexOf("id:") === 0 || keys[i].indexOf("ep:") === 0) {
                 map[keys[i]] = entry;
             }
+        }
+        if (entry.d > 0 && pos < entry.d * 0.85) {
+            this._removeCompletedKeys(keys);
         }
         var allKeys = [];
         for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k)) allKeys.push(k);
@@ -5276,6 +5373,145 @@ var Main = {
         }
         try { writePrefKey("meutv_resume_v1", JSON.stringify(map)); } catch (e) {}
         this.syncSaveResumeToServer(keys, pos, meta, !!force);
+    },
+
+    loadCompletedMap: function() {
+        var raw = "";
+        try { raw = readPrefKey("meutv_completed_v1"); } catch (e) {}
+        if (!raw) return {};
+        try {
+            var obj = JSON.parse(raw);
+            if (obj && typeof obj === "object") return obj;
+        } catch (e2) {}
+        return {};
+    },
+
+    _saveCompletedKeys: function(keys, durationSec) {
+        if (!keys || !keys.length) return;
+        var comp = this.loadCompletedMap();
+        var now = new Date().getTime();
+        var durVal = (durationSec > 0 && isFinite(durationSec)) ? (Math.round(durationSec * 10) / 10) : 0;
+        var rec = { u: now, f: 1 };
+        if (durVal > 0) rec.d = durVal;
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (!k) continue;
+            if (i === 0 || k.indexOf("id:") === 0 || k.indexOf("ep:") === 0 || k.indexOf("vod:") === 0) {
+                comp[k] = rec;
+            }
+        }
+        try { writePrefKey("meutv_completed_v1", JSON.stringify(comp)); } catch (e) {}
+    },
+
+    _removeCompletedKeys: function(keys) {
+        if (!keys || !keys.length) return;
+        var comp = this.loadCompletedMap();
+        var changed = false;
+        for (var i = 0; i < keys.length; i++) {
+            if (comp[keys[i]]) {
+                delete comp[keys[i]];
+                changed = true;
+            }
+        }
+        if (changed) {
+            try { writePrefKey("meutv_completed_v1", JSON.stringify(comp)); } catch (e) {}
+        }
+    },
+
+    parseDurationSeconds: function(val) {
+        if (typeof val === "number") return (isFinite(val) && val > 0) ? val : 0;
+        var s = String(val || "").replace(/^\s+|\s+$/g, "");
+        if (!s) return 0;
+        var hm = s.match(/(\d+)\s*h(?:\s*(\d+)\s*m)?/i);
+        if (hm) return parseInt(hm[1], 10) * 3600 + (hm[2] ? parseInt(hm[2], 10) * 60 : 0);
+        var mm = s.match(/^(\d+)\s*m(?:in)?$/i);
+        if (mm) return parseInt(mm[1], 10) * 60;
+        var col = s.match(/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/);
+        if (col) {
+            if (col[3]) return parseInt(col[1], 10) * 3600 + parseInt(col[2], 10) * 60 + parseInt(col[3], 10);
+            return parseInt(col[1], 10) * 60 + parseInt(col[2], 10);
+        }
+        var num = parseFloat(s);
+        return (isFinite(num) && num > 15) ? num : 0;
+    },
+
+    getItemWatchProgress: function(it, siblingList) {
+        if (!it || it.isShow) return null;
+        var exactKeys = this.resumeKeysFor(it, it.streamUrl, true);
+        var allKeys = this.resumeKeysFor(it, it.streamUrl, false);
+        var rmap = this.loadResumeMap();
+        var cmap = this.loadCompletedMap();
+        var wmap = this._watchedServerMap || {};
+        var now = new Date().getTime();
+
+        function findBest(map, keyList, needPos) {
+            var best = null;
+            var bestTs = -1;
+            var bestIdx = 9999;
+            for (var i = 0; i < keyList.length; i++) {
+                var e = map[keyList[i]];
+                if (!e || typeof e !== "object") continue;
+                var ts = parseInt(e.u || 0, 10) || 0;
+                if (needPos) {
+                    var pv = parseFloat(e.p || 0);
+                    if (!(pv > 5) || !isFinite(pv)) continue;
+                    if (ts > 0 && (now - ts) > 30 * 24 * 3600 * 1000) continue;
+                }
+                if (!best || ts > bestTs + 2000 || (Math.abs(ts - bestTs) <= 2000 && i < bestIdx)) {
+                    best = e;
+                    bestTs = ts;
+                    bestIdx = i;
+                }
+            }
+            return best;
+        }
+
+        var resEntry = findBest(rmap, exactKeys, true) || findBest(rmap, allKeys, true);
+        var compEntry = findBest(cmap, exactKeys, false) || findBest(cmap, allKeys, false);
+        var watchHint = 0;
+        if (it.watchSec > 0) watchHint = parseFloat(it.watchSec) || 0;
+        for (var wi = 0; wi < allKeys.length && !(watchHint > 0); wi++) {
+            var we = wmap[allKeys[wi]];
+            if (we && we.w > 0) watchHint = parseFloat(we.w) || 0;
+        }
+
+        var dur = (resEntry && parseFloat(resEntry.d || 0) > 0) ? parseFloat(resEntry.d)
+            : ((compEntry && parseFloat(compEntry.d || 0) > 0) ? parseFloat(compEntry.d)
+            : (parseFloat(it.durationSecs || 0) || this.parseDurationSeconds(it.duration) || 0));
+        if (!(dur > 0) && siblingList && siblingList.length && this.isSeriesEpisode(it)) {
+            for (var si = 0; si < siblingList.length; si++) {
+                var sib = siblingList[si];
+                if (!sib) continue;
+                var sd = parseFloat(sib.durationSecs || 0) || this.parseDurationSeconds(sib.duration) || 0;
+                if (sd > 60) { dur = sd; break; }
+            }
+        }
+
+        var pos = resEntry ? (parseFloat(resEntry.p || 0) || 0) : 0;
+        if (compEntry && !(pos > 5 && dur > 0 && pos < dur * 0.85)) {
+            return { pct: 100, pos: dur, dur: dur, finished: true, label: "VISTO" };
+        }
+        if (pos > 5) {
+            if (dur > 0) {
+                var pct = Math.max(4, Math.min(100, Math.round((pos / dur) * 100)));
+                if (pct >= 93) {
+                    return { pct: 100, pos: pos, dur: dur, finished: true, label: "VISTO" };
+                }
+                return { pct: pct, pos: pos, dur: dur, finished: false, label: pct + "%" };
+            }
+            return { pct: 25, pos: pos, dur: 0, finished: false, label: this.fmtTime(pos) };
+        }
+        if (watchHint >= 45) {
+            var baseDur = dur > 0 ? dur : (this.isSeriesEpisode(it) ? 1440 : 0);
+            if (baseDur > 0) {
+                var wpct = Math.max(5, Math.min(100, Math.round((watchHint / baseDur) * 100)));
+                if (wpct >= 88) {
+                    return { pct: 100, pos: baseDur, dur: dur, finished: true, label: "VISTO" };
+                }
+                return { pct: wpct, pos: watchHint, dur: dur, finished: false, label: wpct + "%" };
+            }
+        }
+        return null;
     },
 
     syncResumesFromServer: function() {
@@ -5294,13 +5530,40 @@ var Main = {
                     var le = local[k];
                     var sTs = parseInt(se.u || 0, 10);
                     var lTs = (le && le.u) ? parseInt(le.u, 10) : 0;
-                    if (!le || sTs > lTs) {
-                        local[k] = { p: Math.round(parseFloat(se.p)), u: sTs || (new Date().getTime()) };
+                    var sDur = parseFloat(se.d || 0) || 0;
+                    var lDur = (le && le.d) ? (parseFloat(le.d) || 0) : 0;
+                    if (!le || sTs > lTs || (sDur > 0 && !(lDur > 0))) {
+                        local[k] = { p: Math.round(parseFloat(se.p)), u: sTs || (new Date().getTime()), d: sDur || lDur };
                         changed = true;
                     }
                 }
                 if (changed) {
                     try { writePrefKey("meutv_resume_v1", JSON.stringify(local)); } catch (e2) {}
+                }
+                var srvComp = d.completed || {};
+                var localComp = self.loadCompletedMap();
+                var compChanged = false;
+                for (var ck in srvComp) {
+                    if (!Object.prototype.hasOwnProperty.call(srvComp, ck)) continue;
+                    var ce = srvComp[ck];
+                    if (!ce || typeof ce !== "object") continue;
+                    var lc = localComp[ck];
+                    var cTs = parseInt(ce.u || 0, 10);
+                    var lcTs = (lc && lc.u) ? parseInt(lc.u, 10) : 0;
+                    if (!lc || cTs > lcTs) {
+                        localComp[ck] = ce;
+                        compChanged = true;
+                    }
+                }
+                if (compChanged) {
+                    try { writePrefKey("meutv_completed_v1", JSON.stringify(localComp)); } catch (ec) {}
+                }
+                if (d.watched && typeof d.watched === "object") {
+                    self._watchedServerMap = d.watched;
+                }
+                if (typeof UI !== "undefined" && UI.screen === "app" && UI.app && UI.app.tab === 1 && UI.app.iptvView === "cat" && UI.renderCategoryGrid) {
+                    UI.renderCategoryGrid();
+                    if (UI.refreshFocus) UI.refreshFocus();
                 }
             } catch (e) {}
         });
@@ -5413,6 +5676,7 @@ var Main = {
             try { writePrefKey("meutv_resume_v1", JSON.stringify(map)); } catch (e) {}
         }
         if (markFinished && useMeta && !this.castMode && useMeta.source !== "files") {
+            this._saveCompletedKeys(keys, this.mediaDuration || 0);
             this.notifyContinueWatching(useMeta, useUrl, true, 0);
             return;
         }
@@ -6478,7 +6742,7 @@ var Main = {
             if (!self._offloadActive || self._offloadForcingProxy) return;
             self._handleOffloadDirectError(reason);
         };
-        var wdMs = lease.is_vod ? 10000 : (mode === "hls" ? 11000 : (index > 0 ? 6000 : 7500));
+        var wdMs = lease.is_vod ? 10000 : (mode === "hls" ? 15000 : (index > 0 ? 6000 : 8500));
         var startWatchdog = function(ms) {
             self._clearOffloadWatchdog();
             self._offloadWatchdogTimer = setTimeout(function() {
@@ -6511,12 +6775,12 @@ var Main = {
                         var hls = new HlsCtor({
                             enableWorker: true,
                             lowLatencyMode: false,
-                            maxBufferLength: 35,
-                            maxMaxBufferLength: 60,
+                            maxBufferLength: 45,
+                            maxMaxBufferLength: 75,
                             backBufferLength: 20,
                             manifestLoadingMaxRetry: 3,
                             levelLoadingMaxRetry: 3,
-                            fragLoadingMaxRetry: 5,
+                            fragLoadingMaxRetry: 6,
                             fragLoadingRetryDelay: 700
                         });
                         var lastHlsRecoverTs = 0;
@@ -6585,6 +6849,8 @@ var Main = {
                     }, {
                         enableWorker: false,
                         lazyLoad: false,
+                        enableStashBuffer: true,
+                        stashInitialSize: 512,
                         autoCleanupSourceBuffer: true
                     });
                     self._offloadEngine = { kind: "mpegts", inst: player };
@@ -6606,7 +6872,7 @@ var Main = {
                             var ahead = self._getVideoBufferedAhead(v);
                             var ready = (v.readyState || 0);
                             var elapsed = (new Date()).getTime() - prebufStart;
-                            if ((ahead >= 2.2 && ready >= 2) || (elapsed >= 2800 && ahead > 0.1 && ready >= 2) || elapsed >= 4500) {
+                            if ((ahead >= 3.2 && ready >= 2) || (elapsed >= 4500 && ahead >= 1.2 && ready >= 2) || elapsed >= 6000) {
                                 if (!self.isPaused) beginPlay();
                                 return;
                             }
@@ -6725,7 +6991,7 @@ var Main = {
         if ((IS_WEB_PREVIEW || isTizenDev || nativeDirectVod) && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=mp4";
         }
-        var useServerNight = !!this.isNightModeActive();
+        var useServerNight = !!this.isServerNightMode();
         if (useServerNight && playUrl.indexOf("night=1") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/stream.mp4") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "night=1";
         }
@@ -6738,6 +7004,7 @@ var Main = {
         var sep = (playUrl.indexOf("?") === -1) ? "?_t=" : "&_t=";
         var fullUrl = this.withSessionUrl(playUrl + sep + (new Date().getTime()));
         logToPC("play_url=" + fullUrl);
+        this._syncWebAudioNightState(fullUrl);
         if (this.videoEl) {
             this._vodPrebufToken = (this._vodPrebufToken || 0) + 1;
             var pbToken = this._vodPrebufToken;
@@ -9043,16 +9310,43 @@ var Main = {
             self.streamEnded = false;
             self.isPaused = false;
             self._vodNaturallyEnded = false;
+            self._syncWebAudioNightState();
             self.hideLoadingPanel();
             document.getElementById("osdState").innerHTML = "REPRODUZINDO";
             if (firstStart && !self.sideMenuOpen && !self.epgGuideOpen && !self.offlinePromptOpen) {
                 self.showOsd();
             }
         });
+        function trackOffloadChronicStall(isStalledEvent) {
+            if (!self._offloadActive || self._offloadForcingProxy || !self.hasStartedPlaying || self.isPaused) return false;
+            var now = (new Date()).getTime();
+            if (!self.playStartTs || (now - self.playStartTs) <= 4000) return false;
+            if (!self._liveStallTimes) self._liveStallTimes = [];
+            if (isStalledEvent && self._liveStallTimes.length && (now - self._liveStallTimes[self._liveStallTimes.length - 1]) < 2500) {
+                return false;
+            }
+            self._liveStallTimes.push(now);
+            var isLive = self.isLiveChannel();
+            var limit = isLive ? 3 : 2;
+            var cutoff = now - 45000;
+            var recent = [];
+            for (var li = 0; li < self._liveStallTimes.length; li++) {
+                if (self._liveStallTimes[li] >= cutoff) recent.push(self._liveStallTimes[li]);
+            }
+            self._liveStallTimes = recent;
+            if (recent.length >= limit && !self._stallReconnectPending) {
+                self._stallReconnectPending = true;
+                self._handleOffloadDirectError(isLive ? "live_chronic_stall" : "vod_chronic_stall");
+                setTimeout(function() { self._stallReconnectPending = false; }, 4000);
+                return true;
+            }
+            return false;
+        }
         this.videoEl.addEventListener("stalled", function() {
             logToPC("video_stalled");
             if (self.serverReconnecting) return;
             if (self._mseSession && self._mseSession.streamDropped) self._kickMsePump();
+            if (trackOffloadChronicStall(true)) return;
             if (self.isPlaying && !self.isPaused) {
                 document.getElementById("osdState").innerHTML = "AGUARDANDO DADOS...";
             }
@@ -9069,18 +9363,8 @@ var Main = {
                     if (self.view !== "player" || self.serverReconnecting || self.isPaused || !self.hasStartedPlaying) return;
                     var v = self.videoEl;
                     if (!v || v.paused || v.ended || (v.readyState || 0) >= 3) return;
-                    var now = (new Date()).getTime();
                     self.stallCount++;
-                    if (self.isLiveChannel() && self._offloadActive && !self._offloadForcingProxy && self.playStartTs && (now - self.playStartTs) > 4000) {
-                        if (!self._liveStallTimes) self._liveStallTimes = [];
-                        self._liveStallTimes.push(now);
-                        if (self._shouldFallbackChronicLiveStall(now) && !self._stallReconnectPending) {
-                            self._stallReconnectPending = true;
-                            self._handleOffloadDirectError("live_chronic_stall");
-                            setTimeout(function() { self._stallReconnectPending = false; }, 4000);
-                            return;
-                        }
-                    }
+                    if (trackOffloadChronicStall(false)) return;
                     self.showLoadingPanel(
                         document.getElementById("loadBadge").innerHTML,
                         document.getElementById("osdTitle").innerHTML,

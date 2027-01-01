@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import os
+import queue
 import re
 import ssl
 import threading
@@ -69,17 +70,26 @@ def _resolve_https_direct_vod_url(url: str) -> str:
             if host.endswith(".workers.dev"):
                 cand = "https://" + final_url[len("http://"):]
                 ctx = ssl.create_default_context()
+                probe_len = 131072
                 req2 = urllib.request.Request(
                     cand,
                     headers={
                         "User-Agent": _BROWSER_UA,
                         "Origin": "https://tv.agilsystem.com.br",
-                        "Range": "bytes=0-0",
+                        "Range": f"bytes=0-{probe_len - 1}",
                     },
                 )
-                with urllib.request.urlopen(req2, timeout=2.0, context=ctx) as r2:
+                t_start = time.time()
+                with urllib.request.urlopen(req2, timeout=2.2, context=ctx) as r2:
                     if r2.status in (200, 206):
-                        https_target = cand
+                        sample = r2.read(probe_len)
+                        elapsed = max(0.05, time.time() - t_start)
+                        # Throttled single-connection Workers (~1.6 Mbps) stutter in native
+                        # direct <video>; fall back cleanly to 3-worker proxy passthrough.
+                        if len(sample) >= 32768 and (len(sample) / elapsed) < 240000:
+                            https_target = ""
+                        else:
+                            https_target = cand
     except Exception:
         return ""
     if not https_target:
@@ -872,16 +882,53 @@ def _authorize_relay_request() -> Tuple[Optional[Dict[str, Any]], str, str, Opti
     return rec, lt, safe_u, None
 
 
-def _stream_relay_response(safe_u: str, default_mime: str, *, forward_range: bool = False) -> Response:
+def _open_relay_upstream(safe_u: str, hdrs: Dict[str, str], timeout: float = 10.0):
+    """Open upstream relay URL with one fast retry on transient 429/5xx/network hiccups."""
+    last_he = None
+    last_exc = None
+    for attempt in range(2):
+        if attempt > 0:
+            time.sleep(0.35)
+        req = urllib.request.Request(safe_u, headers=hdrs)
+        try:
+            return safe_urlopen(req, timeout=timeout, context=_RELAY_SSL_CTX)
+        except urllib.error.HTTPError as he:
+            code = int(getattr(he, "code", 502) or 502)
+            last_he = he
+            if code in (429, 500, 502, 503, 504) and attempt == 0:
+                try:
+                    he.close()
+                except Exception:
+                    pass
+                continue
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                continue
+            raise
+    if last_he is not None:
+        raise last_he
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("upstream_error")
+
+
+def _stream_relay_response(
+    safe_u: str,
+    default_mime: str,
+    *,
+    forward_range: bool = False,
+    buffered_stream: bool = False,
+) -> Response:
     """Stream raw upstream bytes over HTTPS with CORS headers and zero FFmpeg."""
     hdrs = {"User-Agent": _HLS_UA}
     if forward_range:
         rng = (request.headers.get("Range") or "").strip()
         if rng:
             hdrs["Range"] = rng
-    req = urllib.request.Request(safe_u, headers=hdrs)
     try:
-        upstream = safe_urlopen(req, timeout=8.0, context=_RELAY_SSL_CTX)
+        upstream = _open_relay_upstream(safe_u, hdrs, timeout=10.0)
     except urllib.error.HTTPError as he:
         code = int(getattr(he, "code", 502) or 502)
         try:
@@ -899,19 +946,67 @@ def _stream_relay_response(safe_u: str, default_mime: str, *, forward_range: boo
     else:
         mimetype = default_mime
 
+    closed_flag = [False]
+    read_q: Optional["queue.Queue[Optional[bytes]]"] = queue.Queue(maxsize=48) if buffered_stream else None
+
     def _close_upstream():
+        if closed_flag[0]:
+            return
+        closed_flag[0] = True
         try:
             upstream.close()
         except Exception:
             pass
+        if read_q is not None:
+            while not read_q.empty():
+                try:
+                    read_q.get_nowait()
+                except Exception:
+                    break
+            try:
+                read_q.put_nowait(None)
+            except Exception:
+                pass
+
+    if read_q is not None:
+        def _reader_worker():
+            try:
+                while not closed_flag[0]:
+                    chunk = upstream.read(32768)
+                    if not chunk:
+                        break
+                    while not closed_flag[0]:
+                        try:
+                            read_q.put(chunk, timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
+            except Exception:
+                pass
+            finally:
+                while not closed_flag[0]:
+                    try:
+                        read_q.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+
+        threading.Thread(target=_reader_worker, daemon=True).start()
 
     def _gen():
         try:
-            while True:
-                chunk = upstream.read(32768)
-                if not chunk:
-                    break
-                yield chunk
+            if read_q is not None:
+                while not closed_flag[0]:
+                    chunk = read_q.get()
+                    if chunk is None:
+                        break
+                    yield chunk
+            else:
+                while not closed_flag[0]:
+                    chunk = upstream.read(32768)
+                    if not chunk:
+                        break
+                    yield chunk
         except GeneratorExit:
             pass
         finally:
@@ -935,9 +1030,8 @@ def relay_hls_playlist():
     _, lt, safe_u, err_resp = _authorize_relay_request()
     if err_resp is not None:
         return err_resp
-    req = urllib.request.Request(safe_u, headers={"User-Agent": _HLS_UA})
     try:
-        with safe_urlopen(req, timeout=6.0, context=_RELAY_SSL_CTX) as upstream:
+        with _open_relay_upstream(safe_u, {"User-Agent": _HLS_UA}, timeout=9.0) as upstream:
             final_u = str(upstream.geturl() or safe_u).strip()
             if not is_safe_remote_url(final_u, schemes=("http", "https")):
                 return _cors_error("unsafe_redirect", 403)
@@ -977,4 +1071,4 @@ def relay_mpegts_stream():
     _, _, safe_u, err_resp = _authorize_relay_request()
     if err_resp is not None:
         return err_resp
-    return _stream_relay_response(safe_u, "video/mp2t", forward_range=False)
+    return _stream_relay_response(safe_u, "video/mp2t", forward_range=False, buffered_stream=True)

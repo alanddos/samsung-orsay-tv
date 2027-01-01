@@ -366,6 +366,49 @@ async function runTests() {
         assert.ok(calls.some((c) => c.u && c.u.indexOf("remux=1") !== -1), "Second failure must switch to remux=1");
     }
 
+    // 5. Web Audio Night Mode allows native direct passthrough on desktop browser instead of forcing 1-conn FFmpeg.
+    {
+        sandbox.window.AudioContext = function() {};
+        Main.procMode = "auto";
+        Main.nightMode = true;
+        Main.castMode = false;
+        assert.strictEqual(Main.canUseClientNightAudio(), true);
+        assert.strictEqual(Main.isNightModeActive(), true);
+        assert.strictEqual(Main.isServerNightMode(), false);
+        assert.strictEqual(
+            Main.isDirectBrowserVodStream("/stream.ts?b64=abc&fmt=mp4", { isVod: true, url: "http://cdn/ep.mp4" }),
+            true
+        );
+    }
+
+    // 6. Episode progress tracking (in-progress, completed badge, and Season 2 "Temp 2 Ep 01" sorting).
+    {
+        assert.deepStrictEqual(Array.from(Main.episodeSortKey("Anime Teste 2ª Temporada Ep 03")), [2, 3]);
+        assert.deepStrictEqual(Array.from(Main.episodeSortKey("Anime Teste Season 2 Ep 04")), [2, 4]);
+        const epP = Main.parseEpisodeTitle("Anime Teste Temp 2 Ep 03 - Virada");
+        assert.strictEqual(epP.season, 2);
+        assert.strictEqual(epP.episode, 3);
+        assert.strictEqual(Main.parseDurationSeconds("24m"), 1440);
+
+        const ep1 = { id: "ep1-id", isVod: true, mediaType: "series", title: "Vigilantes S01E01", url: "http://cdn/s1e1.mp4", durationSecs: 1400 };
+        const ep2 = { id: "ep2-id", isVod: true, mediaType: "series", title: "Vigilantes S02E01", url: "http://cdn/s2e1.mp4" };
+        storage["meutv_resume_v1"] = JSON.stringify({
+            "id:ep2-id": { p: 710, d: 1420, u: Date.now() }
+        });
+        storage["meutv_completed_v1"] = JSON.stringify({
+            "id:ep1-id": { f: 1, d: 1400, u: Date.now() }
+        });
+
+        const prog1 = Main.getItemWatchProgress(ep1, [ep1, ep2]);
+        assert.strictEqual(prog1.finished, true);
+        assert.strictEqual(prog1.pct, 100);
+        assert.strictEqual(prog1.label, "VISTO");
+
+        const prog2 = Main.getItemWatchProgress(ep2, [ep1, ep2]);
+        assert.strictEqual(prog2.finished, false);
+        assert.strictEqual(prog2.pct, 50);
+    }
+
     console.log("ALL_MSE_NODE_TESTS_OK");
 }
 
@@ -387,6 +430,63 @@ runTests().catch((err) => {
             f"Node MSE test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("ALL_MSE_NODE_TESTS_OK", proc.stdout)
+
+    def test_workers_dev_slow_bypass_and_completed_progress_api(self):
+        import io
+        from unittest import mock
+        import tempfile
+        from core import iptv_profile
+        from routes import play as play_mod
+
+        class _FakeResp:
+            def __init__(self, final_url, status=206, payload=b""):
+                self._url = final_url
+                self.status = status
+                self._buf = io.BytesIO(payload)
+            def geturl(self):
+                return self._url
+            def read(self, n=-1):
+                return self._buf.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        # 1. Slow workers.dev single connection (< 240 KB/s) -> returns "" so multi-worker passthrough handles it.
+        src_slow = "http://feliznatalxp.live:80/series/u/p/slow1.mp4"
+        play_mod._https_vod_cache.clear()
+        calls = [0]
+        def _fake_slow(req, *args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                return _FakeResp("http://slow-edge.75rp5jqwro87.workers.dev/t/1798900000.sig/slow1.mp4", 206, b"x")
+            return _FakeResp("https://slow-edge.75rp5jqwro87.workers.dev/t/1798900000.sig/slow1.mp4", 206, b"x" * 65536)
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_slow), \
+             mock.patch("routes.play.time.time", side_effect=[100.0, 100.0, 101.0, 102.0]):
+            self.assertEqual(play_mod._resolve_https_direct_vod_url(src_slow), "")
+
+        # 2. Completed episode tracking persists across mark_continue_watching(finished=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_dir = iptv_profile.CACHE_DIR
+            try:
+                iptv_profile.CACHE_DIR = Path(tmp)
+                dev = "web-comp-test"
+                iptv_profile.mark_continue_watching(
+                    title="Vigilantes S01E05",
+                    url="http://cdn/ep5.mp4",
+                    cid="cid-ep5",
+                    duration=1420.0,
+                    finished=True,
+                    media_type="series",
+                    device_id=dev,
+                )
+                comp = iptv_profile.get_completed(dev)
+                self.assertIn("id:cid-ep5", comp)
+                self.assertEqual(comp["id:cid-ep5"]["f"], 1)
+                self.assertEqual(comp["id:cid-ep5"]["d"], 1420.0)
+            finally:
+                iptv_profile.CACHE_DIR = orig_dir
 
 
 if __name__ == "__main__":

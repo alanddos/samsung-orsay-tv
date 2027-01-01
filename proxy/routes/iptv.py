@@ -44,11 +44,13 @@ from core.iptv_profile import (
     delete_resume,
     fmt_watch_time,
     get_category_scores,
+    get_completed,
     get_continue_watching,
     get_favorites_summary,
     get_hidden_cids,
     get_resumes,
     get_watch_map,
+    get_watched_progress,
     hide_channel,
     is_favorite_channel,
     mark_continue_watching,
@@ -1735,7 +1737,12 @@ def iptv_resume():
     """Get, save, or delete VOD resume positions for the active device/account."""
     device_id = device_from_request(request)
     if request.method == "GET":
-        return jsonify({"ok": True, "resumes": get_resumes(device_id)}), 200
+        return jsonify({
+            "ok": True,
+            "resumes": get_resumes(device_id),
+            "completed": get_completed(device_id),
+            "watched": get_watched_progress(device_id),
+        }), 200
     payload: Dict[str, Any] = request.get_json(silent=True) or {}
     keys = payload.get("keys")
     if not isinstance(keys, list):
