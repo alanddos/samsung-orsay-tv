@@ -582,6 +582,14 @@ var Main = {
         }
     },
 
+    isNightModeAvailable: function() {
+        return String(this.procMode || "auto").toLowerCase() !== "client";
+    },
+
+    isNightModeActive: function() {
+        return this.isNightModeAvailable() && !!this.nightMode;
+    },
+
     loadNightMode: function() {
         var saved = "";
         try { saved = readPrefKey("meutv_night_mode"); } catch (e) {}
@@ -590,22 +598,29 @@ var Main = {
     },
 
     syncNightModeUI: function() {
+        var avail = this.isNightModeAvailable();
+        var active = this.isNightModeActive();
         var btn = document.getElementById("osdNightBtn");
         if (btn) {
-            var cls = "mc-po-ctl" + (this.nightMode ? " night-on" : "");
+            btn.style.display = avail ? "inline-block" : "none";
+            var cls = "mc-po-ctl" + (active ? " night-on" : "");
             if (String(btn.className || "").indexOf("focused") !== -1) cls += " focused";
             if (btn.className !== cls) btn.className = cls;
-            btn.title = this.nightMode
+            btn.title = active
                 ? "Modo Noturno ativado: falas equilibradas e explosões reduzidas no proxy (N)"
                 : "Modo Noturno desativado (N)";
         }
         var lbl = document.getElementById("osdNightLabel");
         if (lbl) {
-            lbl.innerHTML = this.nightMode ? "Noturno ON" : "Noturno";
+            lbl.innerHTML = active ? "Noturno ON" : "Noturno";
         }
     },
 
     toggleNightMode: function() {
+        if (!this.isNightModeAvailable()) {
+            this.showVolToast("Modo Noturno indisponível no modo Cliente");
+            return;
+        }
         this.nightMode = !this.nightMode;
         try { writePrefKey("meutv_night_mode", this.nightMode ? "1" : "0"); } catch (e) {}
         this.syncNightModeUI();
@@ -635,6 +650,7 @@ var Main = {
         try { saved = String(readPrefKey("meutv_proc_mode") || "").toLowerCase(); } catch (e) {}
         if (saved !== "auto" && saved !== "client" && saved !== "server") saved = "auto";
         this.procMode = saved;
+        this.syncNightModeUI();
     },
 
     getProcModeLabel: function(mode) {
@@ -652,6 +668,8 @@ var Main = {
         this._procModeLocalTs = (new Date()).getTime();
         try { writePrefKey("meutv_proc_mode", next); } catch (e) {}
         this._hevcOk = null;
+        this.syncNightModeUI();
+        if (this.view === "player") this.updateOsdFocusUI();
         this.showVolToast("Processamento: " + this.getProcModeLabel(next));
         logToPC("proc_mode=" + next);
         this.xhrPost(PROXY_URL + "/api/device/register", {
@@ -691,6 +709,8 @@ var Main = {
         this.procMode = m;
         this._hevcOk = null;
         try { writePrefKey("meutv_proc_mode", m); } catch (e) {}
+        this.syncNightModeUI();
+        if (this.view === "player") this.updateOsdFocusUI();
         logToPC("proc_mode_sync=" + m + " src=" + s);
         if (typeof UI !== "undefined" && UI.screen === "settings" && UI.settings && UI.settings.tab === "iptv" && UI.renderSettingsPanel) {
             UI.renderSettingsPanel();
@@ -4314,13 +4334,16 @@ var Main = {
     },
 
     osdBottomIds: function() {
+        var ids = ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdFullscreenBtn"];
+        if (this.isNightModeAvailable()) ids.push("osdNightBtn");
         if (this.isLiveChannel()) {
-            return ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdFullscreenBtn", "osdNightBtn", "osdEpgBtn", "osdFavBtn"];
+            ids.push("osdEpgBtn", "osdFavBtn");
+            return ids;
         }
         if (!this.castMode && this.currentChannelMeta && this.currentChannelMeta.source === "iptv") {
-            return ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdFullscreenBtn", "osdNightBtn", "osdEpgBtn"];
+            ids.push("osdEpgBtn");
         }
-        return ["osdChPrevBtn", "osdPauseBtn", "osdChNextBtn", "osdFullscreenBtn", "osdNightBtn"];
+        return ids;
     },
 
     isPlayerFullscreen: function() {
@@ -4471,7 +4494,7 @@ var Main = {
             if (!el) continue;
             var base = String(el.className || "").replace(/\s*focused/g, "").replace(/\s*fav-on/g, "").replace(/\s*night-on/g, "").replace(/\s*fs-on/g, "");
             if (allBottom[i] === "osdFavBtn" && isFav) base += " fav-on";
-            if (allBottom[i] === "osdNightBtn" && this.nightMode) base += " night-on";
+            if (allBottom[i] === "osdNightBtn" && this.isNightModeActive()) base += " night-on";
             if (allBottom[i] === "osdFullscreenBtn" && this.isPlayerFullscreen()) base += " fs-on";
             if (this.osdFocusRow === "bottom" && ids[this.osdFocusIdx] === allBottom[i]) {
                 base += " focused";
@@ -4927,7 +4950,7 @@ var Main = {
 
     isDirectBrowserVodStream: function(streamUrl, meta) {
         if (!IS_WEB_PREVIEW || this.castMode || !meta) return false;
-        if (this.nightMode) return false;
+        if (this.isNightModeActive()) return false;
         if (meta.source === "files") return false;
         var su = String(streamUrl || "");
         if (su.indexOf("/stream.ts") === -1 && su.indexOf("/stream.mp4") === -1) return false;
@@ -6020,7 +6043,7 @@ var Main = {
         var isTizenDev = (typeof IS_TIZEN !== "undefined" && IS_TIZEN);
         if (!IS_WEB_PREVIEW && !(pm === "client" && isTizenDev)) return false;
         if (this.castMode || !meta) return false;
-        if (this.nightMode) return false;
+        if (this.isNightModeActive()) return false;
         if (this._disableOffloadForCurrent) return false;
         if (meta.source === "files") return false;
         var su = String(streamUrl || "");
@@ -6417,7 +6440,7 @@ var Main = {
         if (IS_WEB_PREVIEW && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=mp4";
         }
-        var useServerNight = !!this.nightMode;
+        var useServerNight = !!this.isNightModeActive();
         if (useServerNight && playUrl.indexOf("night=1") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/stream.mp4") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "night=1";
         }
@@ -9744,7 +9767,7 @@ var Main = {
                 return false;
             }
             if (code === 78 && !e.ctrlKey && !e.altKey && !e.metaKey) {
-                this.toggleNightMode();
+                if (this.isNightModeAvailable()) this.toggleNightMode();
                 return false;
             }
             if (code === 70 && !e.ctrlKey && !e.altKey && !e.metaKey) {
