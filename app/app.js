@@ -3981,7 +3981,13 @@ var Main = {
             this.saveResumePosition(true);
         }
         var isErrCode = (code === 3 || code === 4);
-        if (!this.castMode && isErrCode && !this._triedRemuxFallback && this.currentStreamUrl.indexOf("remux=1") === -1 && !this._offloadActive) {
+        var canRetryDirectFirst = (
+            this.vodRetryCount === 0 &&
+            this.hasStartedPlaying &&
+            errPos > 15 &&
+            this.isDirectBrowserVodStream(this.currentStreamUrl, this.currentChannelMeta)
+        );
+        if (!this.castMode && isErrCode && !canRetryDirectFirst && !this._triedRemuxFallback && this.currentStreamUrl.indexOf("remux=1") === -1 && !this._offloadActive) {
             this._triedRemuxFallback = true;
             var remuxUrl = this.currentStreamUrl + (this.currentStreamUrl.indexOf("?") === -1 ? "?" : "&") + "remux=1";
             logToPC("vod_remux_fallback code=" + code + " pos=" + Math.round(errPos));
@@ -5552,7 +5558,7 @@ var Main = {
             }
         } catch (e) {}
         ranges.sort(function(a, b) { return a[0] - b[0]; });
-        var gapTol = 0.6;
+        var gapTol = 2.5;
         var merged = [];
         for (var ri = 0; ri < ranges.length; ri++) {
             var rg = ranges[ri];
@@ -5617,6 +5623,7 @@ var Main = {
         this._castLastProgressTs = new Date().getTime();
         this._castPlayingSince = 0;
         this._stallReconnectPending = false;
+        this._mseRecoverPending = false;
         if (this.directSeekTimer) {
             clearTimeout(this.directSeekTimer);
             this.directSeekTimer = null;
@@ -5801,14 +5808,76 @@ var Main = {
 
     _kickMsePump: function() {
         var s = this._mseSession;
-        if (!s || s.aborted || !s.pausedPump || s.reading || typeof s.pump !== "function") return;
+        if (!s || s.aborted) return;
+        if (s.streamDropped) {
+            this._checkMseDroppedDrain(s);
+            return;
+        }
+        if (!s.pausedPump || s.reading || typeof s.pump !== "function") return;
         var v = this.videoEl;
         var ahead = v ? this._getVideoBufferedAhead(v) : 0;
-        var resumeLim = this.isPaused ? 200 : 90;
+        var resumeLim = this.isPaused ? 78 : 52;
         if (ahead < resumeLim) {
             s.pausedPump = false;
             s.pump();
         }
+    },
+
+    _checkMseDroppedDrain: function(s) {
+        if (!s || s.aborted || this._mseSession !== s || !s.streamDropped) return;
+        if (this.view !== "player" || !this.isPlaying || this.serverReconnecting || this.vodErrorOpen) return;
+        var v = this.videoEl;
+        if (!v || v.error) return;
+        var ahead = this._getVideoBufferedAhead(v);
+        var dur = this.getTotalSeekDuration();
+        var baseOff = this.castMode ? (this.castSeekOffset || 0) : (this.directSeekOffset || 0);
+        var bufEndLocal = 0;
+        try {
+            if (v.buffered && v.buffered.length) {
+                bufEndLocal = v.buffered.end(v.buffered.length - 1) || 0;
+            }
+        } catch (ebEnd) {}
+        var nearNaturalEnd = (dur > 0 && isFinite(dur)) ? ((baseOff + bufEndLocal) >= dur - 8) : false;
+        if (nearNaturalEnd && s.dropIsEof) {
+            try {
+                if (s.ms && s.ms.readyState === "open" && (!s.sb || !s.sb.updating)) {
+                    s.ms.endOfStream();
+                }
+            } catch (eeof) {}
+            return;
+        }
+        // Keep playing already-buffered frames silently; only reconnect when buffer
+        // nearly drains (<= 2.5s) while actively playing, preserving #osdBuffer until then.
+        if (ahead > 2.5 || this.isPaused || this._mseRecoverPending) return;
+        this._mseRecoverPending = true;
+        var rawPlayed = isFinite(v.currentTime) ? (v.currentTime || 0) : 0;
+        var resumePos = baseOff + rawPlayed;
+        if (!(resumePos > 3) || !isFinite(resumePos)) resumePos = baseOff;
+        logToPC("mse_drain_recover pos=" + Math.round(resumePos) + " ahead=" + ahead.toFixed(1));
+        this._teardownMseSession();
+        var self = this;
+        setTimeout(function() {
+            self._mseRecoverPending = false;
+            if (self.view !== "player" || !self.isPlaying || self.isPaused || self.serverReconnecting || self.vodErrorOpen) return;
+            if (self.castMode) {
+                self.streamEnded = false;
+                if (resumePos > 0.5) self.castLastPosition = resumePos;
+                self.recoverCastStream("mse_drain", false, false);
+                return;
+            }
+            if (!self.hasStartedPlaying || rawPlayed < 10) {
+                if (self.handleVodPlaybackFailure("Conexao interrompida no stream", 2)) return;
+            }
+            if (resumePos > 3) self.vodResumeAt = resumePos;
+            self.openPlayer(
+                self.currentStreamBadge || "VIDEO",
+                self.currentStreamTitle || "Video",
+                self.currentStreamUrl,
+                self.currentChannelMeta,
+                true,
+                resumePos
+            );
+        }, 50);
     },
 
     _extractFmp4Mime: function(b, moovEnd) {
@@ -5900,6 +5969,8 @@ var Main = {
             lastDataTs: (new Date()).getTime(),
             pausedPump: false,
             reading: false,
+            streamDropped: false,
+            dropIsEof: false,
             pump: null
         };
         this._mseSession = sess;
@@ -5993,10 +6064,10 @@ var Main = {
                 }
 
                 function pump() {
-                    if (sess.aborted || self._mseSession !== sess || sess.reading) return;
+                    if (sess.aborted || self._mseSession !== sess || sess.reading || sess.streamDropped) return;
                     if (mimeChecked) {
                         var ahead = self._getVideoBufferedAhead(v);
-                        var maxAhead = self.isPaused ? 240 : 120;
+                        var maxAhead = self.isPaused ? 100 : 70;
                         if (ahead > maxAhead) {
                             sess.pausedPump = true;
                             return;
@@ -6011,9 +6082,26 @@ var Main = {
                                 triggerFallback("empty_stream");
                                 return;
                             }
-                            if (ms.readyState === "open" && sess.sb && !sess.sb.updating) {
-                                try { ms.endOfStream(); } catch (ee1) {}
+                            var baseOff = self.castMode ? (self.castSeekOffset || 0) : (self.directSeekOffset || 0);
+                            var dur = self.getTotalSeekDuration();
+                            var bufEndLocal = 0;
+                            try {
+                                if (v.buffered && v.buffered.length) {
+                                    bufEndLocal = v.buffered.end(v.buffered.length - 1) || 0;
+                                }
+                            } catch (eeBuf) {}
+                            var nearEof = (dur > 0 && isFinite(dur)) ? ((baseOff + bufEndLocal) >= dur - 8) : (bufEndLocal >= 15);
+                            if (nearEof) {
+                                if (ms.readyState === "open" && (!sess.sb || !sess.sb.updating)) {
+                                    try { ms.endOfStream(); } catch (ee1) {}
+                                }
+                                return;
                             }
+                            sess.streamDropped = true;
+                            sess.dropIsEof = true;
+                            sess.pausedPump = true;
+                            logToPC("mse_early_eof end=" + Math.round(baseOff + bufEndLocal) + "/" + Math.round(dur || 0));
+                            self._checkMseDroppedDrain(sess);
                             return;
                         }
                         var chunk = res.value;
@@ -6062,8 +6150,13 @@ var Main = {
                         if (sess.aborted || self._mseSession !== sess) return;
                         if (!mimeChecked) {
                             triggerFallback("read_err");
-                        } else if (ms.readyState === "open" && sess.sb && !sess.sb.updating) {
-                            try { ms.endOfStream("network"); } catch (ee2) {}
+                        } else {
+                            sess.streamDropped = true;
+                            sess.dropIsEof = false;
+                            sess.pausedPump = true;
+                            var remAhead = self._getVideoBufferedAhead(v);
+                            logToPC("mse_read_drop ahead=" + remAhead.toFixed(1));
+                            self._checkMseDroppedDrain(sess);
                         }
                     });
                 }
@@ -6740,9 +6833,9 @@ var Main = {
         var readySince = 0;
         var is4kVod = (String(qual || "").toUpperCase().indexOf("4K") !== -1) ||
             /4K|UHD|2160/i.test(String(title || this.currentStreamTitle || ""));
-        var targetSec = is4kVod ? (this._mseSession ? 9.5 : 8.5) : (this._mseSession ? 6.0 : 4.5);
-        var maxWaitMs = is4kVod ? 15000 : (this._mseSession ? 9000 : 5200);
-        var maxTotalMs = Math.max(14000, maxWaitMs + 5000);
+        var targetSec = is4kVod ? (this._mseSession ? 9.5 : 8.5) : (this._mseSession ? 6.5 : 4.5);
+        var maxWaitMs = is4kVod ? 16000 : (this._mseSession ? 11000 : 5200);
+        var maxTotalMs = Math.max(18000, maxWaitMs + 7000);
         this._vodPrebufPending = true;
         function step() {
             var vid = self.videoEl;
@@ -6763,7 +6856,6 @@ var Main = {
                 setTimeout(step, 140);
                 return;
             }
-            if (!readySince) readySince = nowTs;
             var ahead = 0;
             try {
                 var b = vid.buffered;
@@ -6779,7 +6871,8 @@ var Main = {
                 }
             } catch (eb) {}
             var ready = (vid.readyState || 0);
-            var readyElapsed = nowTs - readySince;
+            if (!readySince && (ready >= 1 || ahead > 0.1)) readySince = nowTs;
+            var readyElapsed = readySince ? (nowTs - readySince) : 0;
             if ((ready >= 2 && ahead >= targetSec) || (!self._mseSession && ready >= 4) || readyElapsed >= maxWaitMs || totalElapsed >= maxTotalMs) {
                 self._vodPrebufPending = false;
                 if (self.isPaused) {
@@ -8959,12 +9052,14 @@ var Main = {
         this.videoEl.addEventListener("stalled", function() {
             logToPC("video_stalled");
             if (self.serverReconnecting) return;
+            if (self._mseSession && self._mseSession.streamDropped) self._kickMsePump();
             if (self.isPlaying && !self.isPaused) {
                 document.getElementById("osdState").innerHTML = "AGUARDANDO DADOS...";
             }
         });
         this.videoEl.addEventListener("waiting", function() {
             if (self.serverReconnecting || self._resettingVideo) return;
+            if (self._mseSession && self._mseSession.streamDropped) self._kickMsePump();
             document.getElementById("osdState").innerHTML = "BUFFERING...";
             if (self.hasStartedPlaying && !self.isPaused) {
                 if (!self._liveStallSince) self._liveStallSince = (new Date()).getTime();
