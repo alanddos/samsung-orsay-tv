@@ -869,6 +869,9 @@ def guard():
     req = request
     path = req.path or "/"
 
+    if req.method == "OPTIONS":
+        return None
+
     if _is_public_request(path, req.method):
         return None
 

@@ -54,7 +54,7 @@ function _loadOrsayPrefs() {
         if (typeof FileSystem !== "undefined" && typeof curWidget !== "undefined" && curWidget && curWidget.id) {
             var fs = new FileSystem();
             var dir = String(curWidget.id || "");
-            if (dir) {
+            if (dir && (!fs.isValidCommonPath || fs.isValidCommonPath(dir))) {
                 var f = fs.openCommonFile(dir + "/meutv_prefs.json", "r");
                 if (f) {
                     var raw = f.readAll();
@@ -4293,11 +4293,35 @@ var Main = {
             return;
         }
         if (this.serverReconnecting || this.offlinePromptOpen || this.liveRetryTimer) return;
-        if (!this.videoEl || !this.hasStartedPlaying) return;
-        var cur = this.videoEl.currentTime;
-        if (!isFinite(cur)) return;
+        if (!this.videoEl) return;
         var now = new Date().getTime();
         var self = this;
+        if (!this.hasStartedPlaying) {
+            var waitStart = this.playStartTs || 0;
+            if (waitStart > 0 && (now - waitStart) > 15000 && !this._stallReconnectPending) {
+                this._stallReconnectPending = true;
+                var releaseInitStall = function() {
+                    setTimeout(function() { self._stallReconnectPending = false; }, 4000);
+                };
+                if (this._offloadActive && !this._offloadForcingProxy) {
+                    this._handleOffloadDirectError(this.isLiveChannel() ? "live_start_timeout" : "vod_start_timeout");
+                } else if (!this.proxyOnline || this.pollFailCount >= 2) {
+                    this.enterServerReconnect();
+                } else if (this.isLiveChannel()) {
+                    if (!this.handleLiveInterruption("Sinal sem video; reconectando...")) {
+                        if (!this.playFallback()) this.showOfflinePrompt("Canal sem resposta.");
+                    }
+                } else if (this.isResumableItem(this.currentChannelMeta)) {
+                    if (!this.handleVodPlaybackFailure("SEM RESPOSTA DO STREAM", 4)) {
+                        if (!this.playFallback()) this.showVodError("Stream indisponivel ou sem resposta.");
+                    }
+                }
+                releaseInitStall();
+            }
+            return;
+        }
+        var cur = this.videoEl.currentTime;
+        if (!isFinite(cur)) return;
         if (this.isLiveChannel() && this._offloadActive && !this._offloadForcingProxy && !this._stallReconnectPending) {
             if (this._shouldFallbackChronicLiveStall(now)) {
                 this._stallReconnectPending = true;
@@ -8899,12 +8923,16 @@ var Main = {
             self._clearOffloadWatchdog();
             self._clearStallWaitTimer();
             if (!self.isLiveChannel()) self.updateVodTimeDisplay();
-            if (IS_WEB_PREVIEW && !self.castMode && !self.isPaused && self.isPlaying && self.view === "player" &&
+            if (!self.castMode && !self.isPaused && self.isPlaying && self.view === "player" &&
                 !self._pauseBufferBusy && !self._vodPrebufPending && self.videoEl && self.videoEl.paused &&
                 !self.videoEl.ended && !self.videoEl.seeking) {
                 self._playVideoSafe(self.videoEl, self._vodPrebufToken);
-            } else if (!self._vodPrebufPending) {
+            }
+            if (!self._vodPrebufPending && (self.hasStartedPlaying || (self.videoEl && (self.videoEl.currentTime || 0) > 0.2))) {
                 self.hideLoadingPanel();
+            } else if (!self._vodPrebufPending) {
+                var stCan = document.getElementById("loadState");
+                if (stCan) stCan.innerHTML = "INICIANDO VIDEO...";
             }
         });
         this.videoEl.addEventListener("playing", function() {
@@ -10290,4 +10318,15 @@ window.onShow = function() {
     try {
         if (widgetAPI && widgetAPI.sendReadyEvent) widgetAPI.sendReadyEvent();
     } catch (e) {}
+    try {
+        if (typeof Main !== "undefined" && Main && Main.view === "player" && Main.isPlaying && !Main.isPaused) {
+            if (Main.videoEl && Main.videoEl.paused) {
+                Main._playVideoSafe(Main.videoEl, Main._vodPrebufToken);
+            }
+            var staleMs = (new Date().getTime()) - (Main.lastPlaybackProgressTs || Main.playStartTs || 0);
+            if (!Main.hasStartedPlaying || staleMs > 6000) {
+                Main.checkPlaybackStall();
+            }
+        }
+    } catch (es) {}
 };

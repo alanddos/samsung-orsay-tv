@@ -15,7 +15,7 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
             if (typeof FileSystem !== "undefined" && typeof curWidget !== "undefined" && curWidget && curWidget.id) {
                 var fs = new FileSystem();
                 var dir = String(curWidget.id || "");
-                if (dir) {
+                if (dir && (!fs.isValidCommonPath || fs.isValidCommonPath(dir))) {
                     var f = fs.openCommonFile(dir + "/meutv_prefs.json", "r");
                     if (f) {
                         var raw = f.readAll();
