@@ -1,5 +1,6 @@
 """Tests for fast, relevance-ranked IPTV catalog search and /tv web preview framing."""
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -893,6 +894,132 @@ class CatalogSearchTests(unittest.TestCase):
             block = ui_js[start : start + 550]
             self.assertNotIn("row.kind", block)
             self.assertNotIn("row.items", block)
+
+    def test_sports_genre_normalization_and_v2_to_v3_fast_upgrade(self):
+        sports_db = Path(self.tmp.name) / "sports_v3.db"
+        m3u = "\n".join([
+            "#EXTM3U",
+            '#EXTINF:-1 group-title="ESPN",ESPN Brasil HD',
+            "http://s1.example.net/live/u/p/101.ts",
+            '#EXTINF:-1 group-title="SPORTV",SporTV HD',
+            "http://s1.example.net/live/u/p/102.ts",
+            '#EXTINF:-1 group-title="PREMIERE",Premiere Clubes',
+            "http://s1.example.net/live/u/p/103.ts",
+            '#EXTINF:-1 group-title="NBA / PPV",NBA League Pass 1',
+            "http://s1.example.net/live/u/p/104.ts",
+            '#EXTINF:-1 group-title="UFC FIGHT",UFC Fight Pass',
+            "http://s1.example.net/live/u/p/105.ts",
+            '#EXTINF:-1 group-title="JOGOS DE HOJE",Jogo Ao Vivo 1',
+            "http://s1.example.net/live/u/p/106.ts",
+            '#EXTINF:-1 group-title="Esportes;Sports",Canal Sport Intl',
+            "http://s1.example.net/live/u/p/107.ts",
+            '#EXTINF:-1 group-title="Esportes;Outdoor",Outdoor TV',
+            "http://s1.example.net/live/u/p/108.ts",
+        ])
+        catalog_db.import_text(m3u, label="Sports", source_key="test:sports", path=sports_db)
+        # Simulate an already-indexed v2 DB whose genres were still fragmented.
+        conn = sqlite3.connect(str(sports_db))
+        try:
+            conn.execute("UPDATE channels SET genre='Espn' WHERE group_name='ESPN'")
+            conn.execute("UPDATE channels SET genre='Sportv' WHERE group_name='SPORTV'")
+            conn.execute("UPDATE channels SET genre='Premiere' WHERE group_name='PREMIERE'")
+            conn.execute("UPDATE channels SET genre='Nba Ppv' WHERE group_name='NBA / PPV'")
+            conn.execute("UPDATE channels SET genre='Sports' WHERE name='Canal Sport Intl'")
+            conn.execute("UPDATE channels SET genre='Outdoor' WHERE name='Outdoor TV'")
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES('metadata_version','v2') "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            )
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES('base_facets_v5','{\"stale\":1}') "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        catalog_db._SCHEMA_READY.discard(str(sports_db))
+        catalog_db.ensure_schema(sports_db)
+        conn2 = sqlite3.connect(str(sports_db))
+        try:
+            ver = conn2.execute("SELECT value FROM meta WHERE key='metadata_version'").fetchone()
+            self.assertEqual(ver[0], "v3")
+            stale = conn2.execute("SELECT value FROM meta WHERE key='base_facets_v5'").fetchone()
+            self.assertIsNone(stale)
+        finally:
+            conn2.close()
+        res = catalog_db.list_channels(genre="Esportes", media_type="live", limit=50, path=sports_db)
+        self.assertEqual(res["total"], 8)
+        cats = catalog_db.filtered_category_counts(
+            media_type="live", genre="Esportes", path=sports_db
+        )
+        cat_names = {k for k, v in cats.items() if v > 0}
+        self.assertEqual(
+            cat_names,
+            {"ESPN", "SPORTV", "PREMIERE", "NBA / PPV", "UFC FIGHT", "JOGOS DE HOJE", "Esportes"},
+        )
+
+    def test_find_item_mirrors_separates_homonymous_movies_by_year_bang_and_poster(self):
+        homonym_db = Path(self.tmp.name) / "homonym_noiva.db"
+        poster_2000 = "https://image.tmdb.org/t/p/w600_and_h900_bestv2/fVz0Uc1x0kixfpPo0pHZSGPXD6a.jpg"
+        poster_2026_a = "https://image.tmdb.org/t/p/w400/vcdnSEcm0f0shJohkJnrOBcCq1m.jpg"
+        poster_2026_b = "https://image.tmdb.org/t/p/w600_and_h900_bestv2/vZyvkXrfGJddE3ZoVPC2lhvb91W.jpg"
+        lines = [
+            "#EXTM3U",
+            f'#EXTINF:-1 group-title="Filmes | MistérioPLUS" tvg-logo="{poster_2000}",- A Noiva (2000)',
+            "http://dorencdn.example.org/movie/u/p/1001.mp4",
+            f'#EXTINF:-1 group-title="FILMES / TERROR" tvg-logo="{poster_2000}",A Noiva',
+            "http://feliz.example.org/movie/u/p/2001.mp4",
+            f'#EXTINF:-1 group-title="FILMES / TERROR" tvg-logo="{poster_2000}",A Noiva',
+            "http://encontre.example.org/movie/u/p/3001.mp4",
+            f'#EXTINF:-1 group-title="Filmes | CinemaPLUS" tvg-logo="{poster_2026_a}",+ A Noiva! (2026)',
+            "http://dorencdn.example.org/movie/u/p/1002.mp4",
+            f'#EXTINF:-1 group-title="FILMES / TERROR" tvg-logo="{poster_2026_b}",A Noiva!',
+            "http://feliz.example.org/movie/u/p/2002.mp4",
+            f'#EXTINF:-1 group-title="FILMES / 4K" tvg-logo="{poster_2026_a}",A Noiva! 4K [DV][HDR]',
+            "http://feliz.example.org/movie/u/p/2003.mp4",
+            f'#EXTINF:-1 group-title="FILMES / LANÇAMENTOS" tvg-logo="{poster_2026_b}",A Noiva! [Lançamento]',
+            "http://encontre.example.org/movie/u/p/3002.mp4",
+        ]
+        catalog_db.import_text("\n".join(lines), label="Noivas", source_key="test:noivas", path=homonym_db)
+
+        m_2026 = catalog_db.find_item_mirrors(
+            "+ A Noiva! (2026)",
+            url="http://dorencdn.example.org/movie/u/p/1002.mp4",
+            kind="vod",
+            path=homonym_db,
+        )
+        urls_2026 = {m["url"] for m in m_2026}
+        self.assertIn("http://feliz.example.org/movie/u/p/2002.mp4", urls_2026)
+        self.assertIn("http://feliz.example.org/movie/u/p/2003.mp4", urls_2026)
+        self.assertIn("http://encontre.example.org/movie/u/p/3002.mp4", urls_2026)
+        self.assertNotIn("http://dorencdn.example.org/movie/u/p/1001.mp4", urls_2026)
+        self.assertNotIn("http://feliz.example.org/movie/u/p/2001.mp4", urls_2026)
+
+        m_2000 = catalog_db.find_item_mirrors(
+            "- A Noiva (2000)",
+            url="http://dorencdn.example.org/movie/u/p/1001.mp4",
+            kind="vod",
+            path=homonym_db,
+        )
+        urls_2000 = {m["url"] for m in m_2000}
+        self.assertEqual(
+            urls_2000,
+            {
+                "http://dorencdn.example.org/movie/u/p/1001.mp4",
+                "http://feliz.example.org/movie/u/p/2001.mp4",
+                "http://encontre.example.org/movie/u/p/3001.mp4",
+            },
+        )
+
+        # Yearless seed from Xtream provider still separates A Noiva vs A Noiva!
+        m_feliz_bang = catalog_db.find_item_mirrors(
+            "A Noiva!",
+            url="http://feliz.example.org/movie/u/p/2002.mp4",
+            kind="vod",
+            path=homonym_db,
+        )
+        self.assertNotIn("http://feliz.example.org/movie/u/p/2001.mp4", {m["url"] for m in m_feliz_bang})
+        self.assertIn("http://dorencdn.example.org/movie/u/p/1002.mp4", {m["url"] for m in m_feliz_bang})
 
 
 if __name__ == "__main__":

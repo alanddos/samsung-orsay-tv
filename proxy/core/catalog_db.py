@@ -41,7 +41,7 @@ from core.sanitize import clean_public_url, clean_text, safe_urlopen
 SCHEMA_VERSION = 2
 _ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
 _SCHEMA_LOCK = threading.RLock()
-_METADATA_VERSION = "v2"
+_METADATA_VERSION = "v3"
 
 _CHANNEL_KINDS = ("live", "vod", "radio")
 
@@ -585,6 +585,66 @@ _GENRE_SYNONYMS = {
     "esporte": "Esportes",
     "esportes": "Esportes",
     "ppv esportes": "Esportes",
+    "sports": "Esportes",
+    "sport": "Esportes",
+    "outdoor": "Esportes",
+    "outdoors": "Esportes",
+    "espn": "Esportes",
+    "sportv": "Esportes",
+    "spor tv": "Esportes",
+    "premiere": "Esportes",
+    "premiere fc": "Esportes",
+    "premiere club": "Esportes",
+    "combate": "Esportes",
+    "ufc": "Esportes",
+    "ufc fight": "Esportes",
+    "ufc fight pass": "Esportes",
+    "nba": "Esportes",
+    "nba ppv": "Esportes",
+    "nba league pass": "Esportes",
+    "nfl": "Esportes",
+    "jogos": "Esportes",
+    "jogos de hoje": "Esportes",
+    "futebol": "Esportes",
+    "brasileirao": "Esportes",
+    "paulistao": "Esportes",
+    "copinha": "Esportes",
+    "champions": "Esportes",
+    "libertadores": "Esportes",
+    "band sports": "Esportes",
+    "bandsports": "Esportes",
+    "tnt sports": "Esportes",
+    "caze tv": "Esportes",
+    "cazetv": "Esportes",
+    "dazn": "Esportes",
+    "nosso futebol": "Esportes",
+    "paramount sports": "Esportes",
+    "fox sports": "Esportes",
+    "f1": "Esportes",
+    "formula 1": "Esportes",
+    "movies": "Filmes",
+    "movie": "Filmes",
+    "classic": "Filmes",
+    "animation": "Animação",
+    "comedy": "Comédia",
+    "cooking": "Entretenimento",
+    "entertainment": "Entretenimento",
+    "lifestyle": "Entretenimento",
+    "documentary": "Documentários",
+    "auto": "Documentários",
+    "travel": "Documentários",
+    "music": "Música",
+    "musica": "Música",
+    "musicas": "Música",
+    "religious": "Religiosos",
+    "religion": "Religiosos",
+    "general": "Abertos",
+    "culture": "Educação",
+    "education": "Educação",
+    "educacao": "Educação",
+    "legislative": "Educação",
+    "weather": "Notícias",
+    "business": "Notícias",
     "noticia": "Notícias",
     "noticias": "Notícias",
     "news": "Notícias",
@@ -684,9 +744,11 @@ def extract_entry_metadata(name: str, raw_group: str, url: str, kind: str = "") 
 
 def _backfill_metadata_if_needed(conn: sqlite3.Connection) -> None:
     """Populate new metadata columns & preserved subgenres once on existing DBs."""
+    cur_ver = ""
     try:
         row = conn.execute("SELECT value FROM meta WHERE key='metadata_version'").fetchone()
-        if row and str(row[0] or "") == _METADATA_VERSION:
+        cur_ver = str(row[0] or "") if row else ""
+        if cur_ver == _METADATA_VERSION:
             return
     except Exception:
         pass
@@ -698,48 +760,81 @@ def _backfill_metadata_if_needed(conn: sqlite3.Connection) -> None:
             (_METADATA_VERSION,),
         )
         return
-    cur = conn.execute(
-        "SELECT id, name, raw_group, url, kind, height, quality FROM channels"
-    )
-    batch: List[Tuple[Any, ...]] = []
-    while True:
-        rows = cur.fetchmany(10000)
-        if not rows:
-            break
-        for r in rows:
-            nm = str(r["name"] or "Canal")
-            rg = str(r["raw_group"] or "")
-            u = str(r["url"] or "")
-            kd = str(r["kind"] or "")
-            meta = extract_entry_metadata(nm, rg, u, kd)
-            gn = normalize_category(rg) if rg else "Outros"
-            q_val, h_val = parse_quality_from_name(nm, int(r["height"] or 0), raw_group=rg)
-            if int(r["height"] or 0) > 0 and str(r["quality"] or "") not in ("", "Auto"):
-                q_val = str(r["quality"])
-                h_val = int(r["height"] or 0)
-            batch.append((
-                gn,
-                q_val,
-                int(h_val or 0),
-                meta["mediaType"],
-                meta["audio"],
-                meta["codec"],
-                int(meta["year"] or 0),
-                meta["genre"],
-                r["id"],
-            ))
-        conn.executemany(
-            "UPDATE channels SET group_name=?, quality=?, height=?, "
-            "media_type=?, audio=?, codec=?, year=?, genre=? WHERE id=?",
-            batch,
+    if cur_ver == "v2":
+        # Fast v2 -> v3 genre normalization without rewriting ~1M unchanged rows.
+        pairs = conn.execute("SELECT DISTINCT raw_group, genre FROM channels").fetchall()
+        pair_map: Dict[Tuple[str, str], str] = {}
+        old_genres: set = set()
+        for pr in pairs:
+            rg = str(pr[0] or "")
+            old_g = str(pr[1] or "")
+            new_g = extract_genre_from_group(rg)
+            if new_g and new_g != old_g:
+                pair_map[(rg, old_g)] = new_g
+                old_genres.add(old_g)
+        if pair_map:
+            placeholders = ",".join("?" for _ in old_genres)
+            target_rows = conn.execute(
+                f"SELECT id, raw_group, genre FROM channels WHERE genre IN ({placeholders})",
+                tuple(old_genres),
+            ).fetchall()
+            id_updates: List[Tuple[str, str]] = []
+            for tr in target_rows:
+                ng = pair_map.get((str(tr[1] or ""), str(tr[2] or "")))
+                if ng:
+                    id_updates.append((ng, str(tr[0])))
+            if id_updates:
+                conn.executemany("UPDATE channels SET genre=? WHERE id=?", id_updates)
+    else:
+        cur = conn.execute(
+            "SELECT id, name, raw_group, url, kind, height, quality FROM channels"
         )
-        batch.clear()
-    conn.execute("DELETE FROM meta WHERE key IN ('base_facets_v1','base_facets_v2','base_facets_v3','series_cache_v1')")
+        batch: List[Tuple[Any, ...]] = []
+        while True:
+            rows = cur.fetchmany(10000)
+            if not rows:
+                break
+            for r in rows:
+                nm = str(r["name"] or "Canal")
+                rg = str(r["raw_group"] or "")
+                u = str(r["url"] or "")
+                kd = str(r["kind"] or "")
+                meta = extract_entry_metadata(nm, rg, u, kd)
+                gn = normalize_category(rg) if rg else "Outros"
+                q_val, h_val = parse_quality_from_name(nm, int(r["height"] or 0), raw_group=rg)
+                if int(r["height"] or 0) > 0 and str(r["quality"] or "") not in ("", "Auto"):
+                    q_val = str(r["quality"])
+                    h_val = int(r["height"] or 0)
+                batch.append((
+                    gn,
+                    q_val,
+                    int(h_val or 0),
+                    meta["mediaType"],
+                    meta["audio"],
+                    meta["codec"],
+                    int(meta["year"] or 0),
+                    meta["genre"],
+                    r["id"],
+                ))
+            conn.executemany(
+                "UPDATE channels SET group_name=?, quality=?, height=?, "
+                "media_type=?, audio=?, codec=?, year=?, genre=? WHERE id=?",
+                batch,
+            )
+            batch.clear()
+    conn.execute(
+        "DELETE FROM meta WHERE key IN "
+        "('base_facets_v1','base_facets_v2','base_facets_v3','base_facets_v5','series_cache_v1','series_cache_v2')"
+    )
     conn.execute(
         "INSERT INTO meta(key, value) VALUES('metadata_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (_METADATA_VERSION,),
     )
+    _FACETS_CACHE.clear()
+    _BASE_FACETS_CACHE.clear()
+    _FILTERED_CATS_CACHE.clear()
+    _SCOPED_FACETS_CACHE.clear()
 
 
 _INFER_CATEGORY_RULES: Tuple[Tuple[str, re.Pattern], ...] = (
@@ -4871,6 +4966,34 @@ def provider_label(url: str) -> str:
     return parts[0]
 
 
+def _canonical_poster_key(logo: str) -> str:
+    """Normalize a VOD poster URL (especially TMDB size variants) for identity matching."""
+    raw = str(logo or "").strip()
+    if not raw:
+        return ""
+    low = raw.split("?", 1)[0].split("#", 1)[0].lower()
+    if not low:
+        return ""
+    m_tmdb = re.search(r"/t/p/[^/]+/([^/]+)$", low)
+    if m_tmdb:
+        return "tmdb:" + m_tmdb.group(1)
+    if "play-lh.googleusercontent.com" in low:
+        return ""
+    m_file = re.search(r"/([^/]+\.(?:jpg|jpeg|png|webp))$", low)
+    if m_file:
+        stem = m_file.group(1).rsplit(".", 1)[0]
+        if len(stem) >= 10:
+            return "img:" + m_file.group(1)
+    return ""
+
+
+def _vod_title_has_bang(name: str) -> bool:
+    """Return True when title carries an explicit exclamation marker outside tags."""
+    clean = re.sub(r"\[[^\]]*\]", " ", str(name or ""))
+    clean = re.sub(r"\([^)]*\)", " ", clean)
+    return "!" in clean
+
+
 def _mirror_core_key(name: str, is_episode: bool, is_live: bool) -> str:
     """Build punctuation-agnostic comparison key for cross-provider mirror matching."""
     raw = (series_show_key(name) or name) if is_episode else name
@@ -5063,9 +5186,53 @@ def find_item_mirrors(
 
     target_years = _VOD_YEAR_RE.findall(target_key)
     seed_year = int((seed_row or {}).get("year") or 0) or (int(target_years[-1]) if target_years else 0)
+    seed_poster = _canonical_poster_key(str((seed_row or {}).get("logo") or ""))
+    seed_bang = _vod_title_has_bang(str((seed_row or {}).get("name") or raw_title))
     seed_qual = str((seed_row or {}).get("quality") or "").upper()
     if not seed_qual and "4k" in norm_text(raw_title):
         seed_qual = "4K"
+
+    poster_years: Dict[str, set] = {}
+    poster_bangs: Dict[str, set] = {}
+    host_bangs: Dict[str, set] = {}
+    if not is_episode and not is_live:
+        for row in rows_by_id.values():
+            cname = str(row["name"] or "")
+            ckind = str(row["kind"] or "live").lower()
+            if ckind == "live" or _episode_sort_tuple(cname) != (9999, 9999):
+                continue
+            ckey = _mirror_core_key(cname, is_episode=False, is_live=False)
+            c_no_year = " ".join(_VOD_YEAR_RE.sub(" ", ckey).split())
+            if not c_no_year or c_no_year != target_no_year:
+                continue
+            r_host = _host_port(str(row["url"] or ""))[0] or "unknown"
+            r_bang = _vod_title_has_bang(cname)
+            host_bangs.setdefault(r_host, set()).add(r_bang)
+            r_poster = _canonical_poster_key(str(row["logo"] or ""))
+            if r_poster:
+                poster_bangs.setdefault(r_poster, set()).add(r_bang)
+                ry_val = int(row["year"] or 0) if "year" in row.keys() else 0
+                if not ry_val:
+                    ry_list = _VOD_YEAR_RE.findall(norm_text(cname))
+                    ry_val = int(ry_list[-1]) if ry_list else 0
+                if ry_val > 0:
+                    poster_years.setdefault(r_poster, set()).add(ry_val)
+        if not seed_year and seed_poster:
+            py_set = poster_years.get(seed_poster)
+            if py_set and len(py_set) == 1:
+                seed_year = next(iter(py_set))
+    any_host_has_both_bangs = any(len(bs) > 1 for bs in host_bangs.values())
+
+    def _effective_vod_year(row: sqlite3.Row, cname: str, r_poster: str) -> int:
+        ry_val = int(row["year"] or 0) if "year" in row.keys() else 0
+        if not ry_val:
+            ry_list = _VOD_YEAR_RE.findall(norm_text(cname))
+            ry_val = int(ry_list[-1]) if ry_list else 0
+        if not ry_val and r_poster:
+            py_set = poster_years.get(r_poster)
+            if py_set and len(py_set) == 1:
+                ry_val = next(iter(py_set))
+        return ry_val
 
     def _matches_row(row: sqlite3.Row) -> bool:
         cname = str(row["name"] or "")
@@ -5085,18 +5252,26 @@ def find_item_mirrors(
         if _episode_sort_tuple(cname) != (9999, 9999):
             return False
         ckey = _mirror_core_key(cname, is_episode=False, is_live=False)
-        if ckey == target_key:
-            return True
         c_no_year = " ".join(_VOD_YEAR_RE.sub(" ", ckey).split())
-        if not c_no_year or c_no_year != target_no_year:
+        if ckey != target_key:
+            if not c_no_year or c_no_year != target_no_year:
+                return False
+            c_years = _VOD_YEAR_RE.findall(ckey)
+            if target_years and c_years and target_years[-1] != c_years[-1]:
+                return False
+        r_poster = _canonical_poster_key(str(row["logo"] or ""))
+        r_year = _effective_vod_year(row, cname, r_poster)
+        if seed_year > 0 and r_year > 0 and abs(seed_year - r_year) > 1:
             return False
-        c_years = _VOD_YEAR_RE.findall(ckey)
-        if target_years and c_years and target_years[-1] != c_years[-1]:
-            return False
+        if any_host_has_both_bangs:
+            r_bang = _vod_title_has_bang(cname)
+            if r_bang != seed_bang and not (seed_poster and r_poster == seed_poster):
+                if not (r_poster and seed_bang in poster_bangs.get(r_poster, set())):
+                    return False
         return True
 
     health_rank = {"ok": 0, "unknown": 1, "unstable": 2, "bad": 3}
-    buckets: Dict[Tuple[str, str], Tuple[Tuple[int, int, int, int, int, int, str], sqlite3.Row]] = {}
+    buckets: Dict[Tuple[str, ...], Tuple[Tuple[int, ...], sqlite3.Row]] = {}
     for row in rows_by_id.values():
         if not _matches_row(row):
             continue
@@ -5109,21 +5284,25 @@ def find_item_mirrors(
         has_tag = 1 if _MIRROR_TAG_RE.search(r_name) else 0
         r_qual = str(row["quality"] or "").upper()
         qual_mismatch = 0 if (not seed_qual or r_qual == seed_qual) else 1
-        r_year = int(row["year"] or 0) if "year" in row.keys() else 0
-        if not r_year:
-            ry = _VOD_YEAR_RE.findall(norm_text(r_name))
-            r_year = int(ry[-1]) if ry else 0
-        year_mismatch = 0 if (not seed_year or not r_year or r_year == seed_year) else 1
+        r_poster = _canonical_poster_key(str(row["logo"] or "")) if (not is_episode and not is_live) else ""
+        r_year = _effective_vod_year(row, r_name, r_poster) if (not is_episode and not is_live) else (
+            int(row["year"] or 0) if "year" in row.keys() else 0
+        )
+        year_mismatch = 0 if (not seed_year or not r_year or abs(r_year - seed_year) <= 1) else 1
+        poster_mismatch = 0 if (not seed_poster or not r_poster or r_poster == seed_poster) else 1
+        bang_mismatch = 0 if (is_episode or is_live or _vod_title_has_bang(r_name) == seed_bang) else 1
         rank = (
             0 if is_cur else 1,
             health_rank.get(str(row["health"] or "unknown").lower(), 1),
             year_mismatch,
+            bang_mismatch,
+            poster_mismatch,
             qual_mismatch,
             has_tag,
             int(row["priority"] or 0),
             r_name.lower(),
         )
-        bkey = (r_host, r_group)
+        bkey: Tuple[str, ...] = (r_host, r_group, r_poster) if (not is_episode and not is_live and r_poster) else (r_host, r_group)
         prev = buckets.get(bkey)
         if prev is None or rank < prev[0]:
             buckets[bkey] = (rank, row)
@@ -5134,12 +5313,7 @@ def find_item_mirrors(
     ordered = sorted(
         buckets.values(),
         key=lambda item: (
-            item[0][0],
-            item[0][1],
-            item[0][2],
-            item[0][3],
-            item[0][4],
-            item[0][5],
+            item[0],
             provider_label(str(item[1]["url"] or "")),
             str(item[1]["group_name"] or "").lower(),
         ),

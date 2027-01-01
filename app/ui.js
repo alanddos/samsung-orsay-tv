@@ -2697,7 +2697,7 @@ var UI = {
         this.renderApp(true);
         var self = this;
         if (window.Main && Main.loadIptvFilterFacets && catName) {
-            Main.loadIptvFilterFacets({ cat: catName, facet: "genre", skipType: true, skipEpg: true }, function(facets) {
+            Main.loadIptvFilterFacets({ cat: catName, facet: "genre", skipType: true, skipEpg: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true }, function(facets) {
                 if (token !== (parseInt(self.app.catToken, 10) || 0)) return;
                 if (!self.app || self.app.iptvView !== "cat" || self.app.catName !== catName || self.app.catSubView === "episodes") return;
                 var gmap = (facets && facets.genres) ? facets.genres : {};
@@ -6564,6 +6564,13 @@ var UI = {
         d.group = chosen.group || d.group || "";
         d.title = chosen.title || d.title || "";
         d.quality = chosen.quality || d.quality || "";
+        d.year = chosen.year || 0;
+        if (chosen.thumb || chosen.fallbackThumb) {
+            d.cover = chosen.thumb || chosen.fallbackThumb;
+        }
+        if (chosen.backdrop || chosen.thumb) {
+            d.backdrop = chosen.backdrop || chosen.thumb;
+        }
         this.detailsSourceItem = chosen;
         this.renderDetailsModal();
         if (window.Main && Main.showVolToast) {

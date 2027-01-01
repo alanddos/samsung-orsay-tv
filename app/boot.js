@@ -6,6 +6,31 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
 (function() {
     if (window.MeuTVBoot) return;
 
+    var _orsayPrefsCache = null;
+
+    function loadOrsayPrefs() {
+        if (_orsayPrefsCache !== null) return _orsayPrefsCache;
+        _orsayPrefsCache = {};
+        try {
+            if (typeof FileSystem !== "undefined" && typeof curWidget !== "undefined" && curWidget && curWidget.id) {
+                var fs = new FileSystem();
+                var dir = String(curWidget.id || "");
+                if (dir) {
+                    var f = fs.openCommonFile(dir + "/meutv_prefs.json", "r");
+                    if (f) {
+                        var raw = f.readAll();
+                        fs.closeCommonFile(f);
+                        if (raw) {
+                            var parsed = JSON.parse(String(raw));
+                            if (parsed && typeof parsed === "object") _orsayPrefsCache = parsed;
+                        }
+                    }
+                }
+            }
+        } catch (eo) {}
+        return _orsayPrefsCache;
+    }
+
     function readPref(key) {
         try {
             if (typeof localStorage !== "undefined" && localStorage && localStorage.getItem) {
@@ -19,6 +44,12 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
                 if (wv) return String(wv);
             }
         } catch (e2) {}
+        try {
+            var op = loadOrsayPrefs();
+            if (op && Object.prototype.hasOwnProperty.call(op, key) && op[key]) {
+                return String(op[key]);
+            }
+        } catch (e3) {}
         return "";
     }
 
@@ -117,14 +148,10 @@ var MEUTV_LOCAL_SPRITE_HASH = "";
             return out;
         }
         var saved = readPref("meutv_proxy_url");
-        var savedDef = readPref("meutv_default_proxy");
-        if (saved && savedDef && savedDef === MEUTV_DEFAULT_PROXY) {
-            add(saved);
-            add(MEUTV_DEFAULT_PROXY);
-        } else {
-            add(MEUTV_DEFAULT_PROXY);
-            add(saved);
-        }
+        // Always probe the baked widget proxy before any cached/discovered IP so a
+        // transient restart never permanently pins a TV widget to another host.
+        add(MEUTV_DEFAULT_PROXY);
+        add(saved);
         return out;
     }
 

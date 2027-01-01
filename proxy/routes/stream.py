@@ -996,7 +996,7 @@ class StreamRelay:
             if self.start_offset > 0:
                 ffmpeg_cmd.extend([
                     '-readrate', '1.0',
-                    '-readrate_initial_burst', '8',
+                    '-readrate_initial_burst', '24',
                 ])
             ffmpeg_cmd.extend([
                 '-fflags', '+discardcorrupt',
@@ -1009,7 +1009,7 @@ class StreamRelay:
             if _is_vod_url(target_url) or self.start_offset > 0:
                 ffmpeg_cmd.extend([
                     '-readrate', '1.0',
-                    '-readrate_initial_burst', '8',
+                    '-readrate_initial_burst', '24',
                 ])
             ffmpeg_cmd.extend([
                 '-timeout', '6000000',
@@ -1035,16 +1035,28 @@ class StreamRelay:
                 '-user_agent', user_agent,
                 '-i', target_url,
             ])
+        vod_audio_copy = False
+        if _is_vod_url(target_url) and not getattr(self, "night_mode", False) and not stdin_pipe:
+            with _duration_lock:
+                cached_codecs = _codec_cache.get(target_url)
+            if cached_codecs and (time.time() - cached_codecs[2]) < 6 * 3600:
+                if str(cached_codecs[1] or "").lower() in ("aac", "mp3"):
+                    vod_audio_copy = True
         ffmpeg_cmd.extend([
             '-map', '0:v:0?',
             '-map', '0:a:0?',
             '-c:v', 'copy',
-            '-c:a', 'aac',
-            '-b:a', '192k',
-            '-ar', '44100',
-            '-ac', '2',
-            '-af', f"{_NIGHT_AUDIO_AF},aresample=async=1000" if getattr(self, "night_mode", False) else "aresample=async=1000",
         ])
+        if vod_audio_copy:
+            ffmpeg_cmd.extend(['-c:a', 'copy'])
+        else:
+            ffmpeg_cmd.extend([
+                '-c:a', 'aac',
+                '-b:a', '192k',
+                '-ar', '44100',
+                '-ac', '2',
+                '-af', f"{_NIGHT_AUDIO_AF},aresample=async=1000" if getattr(self, "night_mode", False) else "aresample=async=1000",
+            ])
         ffmpeg_cmd.extend([
             '-avoid_negative_ts', 'make_zero',
             '-max_muxing_queue_size', '1024',

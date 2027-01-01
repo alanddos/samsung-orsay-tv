@@ -45,6 +45,53 @@ if (IS_WEB_PREVIEW && !PREVIEW_PROXY && window.location && window.location.host)
     }
 }
 
+var _orsayPrefsCache = null;
+
+function _loadOrsayPrefs() {
+    if (_orsayPrefsCache !== null) return _orsayPrefsCache;
+    _orsayPrefsCache = {};
+    try {
+        if (typeof FileSystem !== "undefined" && typeof curWidget !== "undefined" && curWidget && curWidget.id) {
+            var fs = new FileSystem();
+            var dir = String(curWidget.id || "");
+            if (dir) {
+                var f = fs.openCommonFile(dir + "/meutv_prefs.json", "r");
+                if (f) {
+                    var raw = f.readAll();
+                    fs.closeCommonFile(f);
+                    if (raw) {
+                        var parsed = JSON.parse(String(raw));
+                        if (parsed && typeof parsed === "object") _orsayPrefsCache = parsed;
+                    }
+                }
+            }
+        }
+    } catch (eo) {}
+    return _orsayPrefsCache;
+}
+
+function _writeOrsayPref(key, val) {
+    try {
+        if (typeof FileSystem === "undefined" || typeof curWidget === "undefined" || !curWidget || !curWidget.id) return;
+        var dir = String(curWidget.id || "");
+        if (!dir) return;
+        var cache = _loadOrsayPrefs();
+        var sKey = String(key || "");
+        var sVal = (val === null || typeof val === "undefined") ? "" : String(val);
+        if (String(cache[sKey] || "") === sVal) return;
+        cache[sKey] = sVal;
+        var fs = new FileSystem();
+        if (fs.isValidCommonPath && fs.createCommonDir && !fs.isValidCommonPath(dir)) {
+            fs.createCommonDir(dir);
+        }
+        var f = fs.openCommonFile(dir + "/meutv_prefs.json", "w");
+        if (f) {
+            f.writeAll(JSON.stringify(cache));
+            fs.closeCommonFile(f);
+        }
+    } catch (eo) {}
+}
+
 function readPrefKey(key) {
     try {
         if (typeof localStorage !== "undefined" && localStorage && localStorage.getItem) {
@@ -58,6 +105,23 @@ function readPrefKey(key) {
             if (wv) return String(wv);
         }
     } catch (e2) {}
+    try {
+        var op = _loadOrsayPrefs();
+        if (op && Object.prototype.hasOwnProperty.call(op, key) && op[key]) {
+            var ov = String(op[key]);
+            try {
+                if (typeof localStorage !== "undefined" && localStorage && localStorage.setItem) {
+                    localStorage.setItem(key, ov);
+                }
+            } catch (em1) {}
+            try {
+                if (typeof curWidget !== "undefined" && curWidget && curWidget.setPreference) {
+                    curWidget.setPreference(key, ov);
+                }
+            } catch (em2) {}
+            return ov;
+        }
+    } catch (e3) {}
     return "";
 }
 
@@ -72,6 +136,7 @@ function writePrefKey(key, val) {
             curWidget.setPreference(key, String(val));
         }
     } catch (e2) {}
+    _writeOrsayPref(key, val);
 }
 
 var DEVICE_ID = "";
@@ -193,7 +258,11 @@ var pluginAPI = null;
 function logToPC(msg) {
     try {
         var img = new Image();
-        img.src = LOG_URL + "?m=" + encodeURIComponent(String(msg)) + "&t=" + (new Date().getTime());
+        var src = LOG_URL + "?m=" + encodeURIComponent(String(msg)) + "&t=" + (new Date().getTime());
+        if (typeof Main !== "undefined" && Main && Main.sessionToken && typeof PROXY_URL === "string" && PROXY_URL && src.indexOf(PROXY_URL) === 0) {
+            src += "&st=" + encodeURIComponent(Main.sessionToken);
+        }
+        img.src = src;
     } catch (e) {}
 }
 
@@ -1179,6 +1248,9 @@ var Main = {
         LOG_URL = (cleanUrl === DEFAULT_PROXY_URL && DEFAULT_LOG_URL) ? DEFAULT_LOG_URL : (cleanUrl + "/log");
         this.proxyOnline = true;
         this.pollFailCount = 0;
+        if (changed) {
+            this.loadSessionToken(cleanUrl);
+        }
         this.updateRemoteHint();
         this.setProxyBadge(true, null);
         if (persist) {
@@ -1238,7 +1310,6 @@ var Main = {
             return [PREVIEW_PROXY];
         }
         var saved = readPrefKey("meutv_proxy_url");
-        var savedDefault = readPrefKey("meutv_default_proxy");
         var list = [];
         function addUnique(u) {
             var cu = String(u || "").replace(/\/+$/, "");
@@ -1251,16 +1322,11 @@ var Main = {
         if (IS_WEB_PREVIEW && window.location && window.location.host) {
             addUnique(window.location.protocol + "//" + window.location.host);
         }
-        // If widget build default changed, prefer new DEFAULT_PROXY_URL before stale saved IP.
-        if (savedDefault && savedDefault === DEFAULT_PROXY_URL) {
-            addUnique(saved);
-            addUnique(PROXY_URL);
-            addUnique(DEFAULT_PROXY_URL);
-        } else {
-            addUnique(DEFAULT_PROXY_URL);
-            addUnique(PROXY_URL);
-            addUnique(saved);
-        }
+        // Always prioritize configured DEFAULT_PROXY_URL ahead of cached/runtime IPs so
+        // a temporary restart never keeps the TV pinned to a wrong LAN server.
+        addUnique(DEFAULT_PROXY_URL);
+        addUnique(PROXY_URL);
+        addUnique(saved);
         return list;
     },
 
@@ -1388,10 +1454,10 @@ var Main = {
                 return;
             }
 
-            if (PREVIEW_PROXY || !extractSubnetPrefix(DEFAULT_PROXY_URL)) {
+            if (!isBoot || PREVIEW_PROXY || !extractSubnetPrefix(DEFAULT_PROXY_URL)) {
                 self.isDiscovering = false;
                 self.proxyOnline = false;
-                self.setProxyBadge(false, "Proxy Offline");
+                self.setProxyBadge(false, isBoot ? "Proxy Offline" : "Reconectando...");
                 if (cb) cb(false, "");
                 return;
             }
@@ -1515,16 +1581,53 @@ var Main = {
     accessInfo: { authenticated: false, auth_required: false, role: "", name: "", account_profile: "" },
     lastResumeSyncTs: 0,
 
-    loadSessionToken: function() {
-        var raw = readPrefKey("meutv_session_token");
-        this.sessionToken = raw ? String(raw).replace(/^\s+|\s+$/g, "") : "";
+    _normalizeProxyKey: function(u) {
+        return String(u || PROXY_URL || "").replace(/^\s+|\s+$/g, "").replace(/\/+$/, "").toLowerCase();
+    },
+
+    _readTokenMap: function() {
+        var map = {};
+        try {
+            var raw = readPrefKey("meutv_session_tokens_by_proxy");
+            if (raw) {
+                var parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === "object") map = parsed;
+            }
+        } catch (e) {}
+        return map;
+    },
+
+    loadSessionToken: function(proxyUrlOpt) {
+        var pKey = this._normalizeProxyKey(proxyUrlOpt || PROXY_URL);
+        var map = this._readTokenMap();
+        var clean = "";
+        if (pKey && Object.prototype.hasOwnProperty.call(map, pKey) && map[pKey]) {
+            clean = String(map[pKey]).replace(/^\s+|\s+$/g, "");
+        } else {
+            var savedProxy = this._normalizeProxyKey(readPrefKey("meutv_proxy_url") || DEFAULT_PROXY_URL);
+            if (!savedProxy || savedProxy === pKey) {
+                var legacy = readPrefKey("meutv_session_token");
+                clean = legacy ? String(legacy).replace(/^\s+|\s+$/g, "") : "";
+            }
+        }
+        this.sessionToken = clean;
         return this.sessionToken;
     },
 
-    saveSessionToken: function(tok) {
+    saveSessionToken: function(tok, proxyUrlOpt) {
         var clean = tok ? String(tok).replace(/^\s+|\s+$/g, "") : "";
-        this.sessionToken = clean;
-        writePrefKey("meutv_session_token", clean);
+        var pKey = this._normalizeProxyKey(proxyUrlOpt || PROXY_URL);
+        var curKey = this._normalizeProxyKey(PROXY_URL);
+        var map = this._readTokenMap();
+        if (pKey) {
+            if (clean) map[pKey] = clean;
+            else if (Object.prototype.hasOwnProperty.call(map, pKey)) delete map[pKey];
+            writePrefKey("meutv_session_tokens_by_proxy", JSON.stringify(map));
+        }
+        if (!proxyUrlOpt || pKey === curKey) {
+            this.sessionToken = clean;
+            writePrefKey("meutv_session_token", clean);
+        }
     },
 
     fetchAccessInfo: function(cb) {
@@ -2194,6 +2297,7 @@ var Main = {
             else if (it.isCurrent) mSubParts.push("Reproduzindo agora");
             if (it.quality && it.quality !== "Auto") mSubParts.push(it.quality);
             var mEp = this.parseEpisodeTitle(rawTitle);
+            if (!mEp && it.year > 0 && rawTitle.indexOf(String(it.year)) === -1) mSubParts.push(String(it.year));
             if (mEp && mEp.epName) mSubParts.push(mEp.code + " · " + mEp.epName);
             else if (mEp) mSubParts.push(mEp.code + " · " + mEp.showName);
             else if (rawTitle) mSubParts.push(this.cleanDisplayTitle(rawTitle));
@@ -3120,7 +3224,11 @@ var Main = {
         }
         if (!cat || cat.toLowerCase() === "favoritos" || opts.skipCategoryFetch) return;
         var self = this;
-        var filterQs = (opts.useAppFilters && this.buildIptvFilterQuery) ? this.buildIptvFilterQuery({ skipType: true }) : "";
+        var isLiveItem = !it.isVod && !this.isSeriesEpisode(it);
+        var filterOpts = isLiveItem
+            ? { skipType: true, skipGenre: true, skipYear: true, skipRating: true }
+            : { skipType: true };
+        var filterQs = (opts.useAppFilters && this.buildIptvFilterQuery) ? this.buildIptvFilterQuery(filterOpts) : "";
         var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=300&offset=0&cat=" + encodeURIComponent(cat) + filterQs + "&_t=" + new Date().getTime();
         this.xhrGet(url, function(st, txt) {
             if (seq !== self._catQueueSeq || self.currentChannelMeta !== it || self.view !== "player" || self.castMode) return;
@@ -3844,7 +3952,7 @@ var Main = {
             this.saveResumePosition(true);
         }
         var isErrCode = (code === 3 || code === 4);
-        if (IS_WEB_PREVIEW && isErrCode && !this._triedRemuxFallback && this.currentStreamUrl.indexOf("remux=1") === -1 && !this._offloadActive) {
+        if (!this.castMode && isErrCode && !this._triedRemuxFallback && this.currentStreamUrl.indexOf("remux=1") === -1 && !this._offloadActive) {
             this._triedRemuxFallback = true;
             var remuxUrl = this.currentStreamUrl + (this.currentStreamUrl.indexOf("?") === -1 ? "?" : "&") + "remux=1";
             logToPC("vod_remux_fallback code=" + code + " pos=" + Math.round(errPos));
@@ -4955,7 +5063,7 @@ var Main = {
     },
 
     isDirectBrowserVodStream: function(streamUrl, meta) {
-        if (!IS_WEB_PREVIEW || this.castMode || !meta) return false;
+        if (this.castMode || !meta) return false;
         if (this.isNightModeActive()) return false;
         if (meta.source === "files") return false;
         var su = String(streamUrl || "");
@@ -4964,7 +5072,9 @@ var Main = {
         if (/[?&]remux=1(?:&|$)/.test(su)) return false;
         var mu = String(meta.url || "");
         if (!mu || /[?&]remux=1(?:&|$)/.test(mu)) return false;
-        return /\.(?:mp4|m4v|webm|mov)(?:\?.*)?$/i.test(mu);
+        return IS_WEB_PREVIEW
+            ? /\.(?:mp4|m4v|webm|mov)(?:\?.*)?$/i.test(mu)
+            : /\.(?:mp4|m4v|mov)(?:\?.*)?$/i.test(mu);
     },
 
     streamUrlWithStart: function(url, startSec) {
@@ -5519,7 +5629,7 @@ var Main = {
                         Main.fetchMediaDuration(metaDur, 0);
                     }
                 }
-            }, (IS_WEB_PREVIEW && nativeDirectVod) ? 8500 : (IS_WEB_PREVIEW ? 1500 : 120));
+            }, nativeDirectVod ? 8500 : (IS_WEB_PREVIEW ? 1500 : 120));
         }
         if (!this.castMode && meta && meta.kind === "direct_ts" && meta.source !== "files" && typeof UI !== "undefined" && UI.rememberIptv) {
             var rem = {};
@@ -6454,7 +6564,8 @@ var Main = {
             playUrl.indexOf("/cast_stream.ts") !== -1 || playUrl.indexOf("/cast_stream.mp4") !== -1) {
             playUrl = appendDeviceParam(playUrl);
         }
-        if (IS_WEB_PREVIEW && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
+        var isTizenDev = (typeof IS_TIZEN !== "undefined" && IS_TIZEN);
+        if ((IS_WEB_PREVIEW || isTizenDev || nativeDirectVod) && playUrl.indexOf("fmt=mp4") === -1 && (playUrl.indexOf("/stream.ts") !== -1 || playUrl.indexOf("/cast_stream.ts") !== -1)) {
             playUrl += (playUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=mp4";
         }
         var useServerNight = !!this.isNightModeActive();
@@ -7355,7 +7466,8 @@ var Main = {
         this._vodNaturallyEnded = false;
         // Native Range-proxied MP4s expose full seekable duration in HTML5 <video>;
         // seek in-place without tearing down the upstream HTTP stream.
-        if (IS_WEB_PREVIEW && !this.castMode && !(this.directSeekOffset > 0) && this.videoEl && this.videoEl.seekable && this.videoEl.seekable.length > 0 && isFinite(this.videoEl.duration) && this.videoEl.duration > 30) {
+        var canNativeSeek = IS_WEB_PREVIEW || this.isDirectBrowserVodStream(this.currentStreamUrl, this.currentChannelMeta);
+        if (canNativeSeek && !this.castMode && !(this.directSeekOffset > 0) && this.videoEl && this.videoEl.seekable && this.videoEl.seekable.length > 0 && isFinite(this.videoEl.duration) && this.videoEl.duration > 30) {
             var skEnd = this.videoEl.seekable.end(this.videoEl.seekable.length - 1);
             if (skEnd >= Math.min(target + 2, this.videoEl.duration - 4) && target >= this.videoEl.seekable.start(0)) {
                 if (this.directSeekTimer) {
@@ -8725,7 +8837,8 @@ var Main = {
                 self.pendingNativeSeek = null;
             }
             if (!self._pauseBufferBusy) self.updateVodTimeDisplay();
-            if (IS_WEB_PREVIEW && !self.castMode && !self.isPaused && self.isPlaying && self.view === "player" &&
+            var canAutoResumeSeek = IS_WEB_PREVIEW || self.isDirectBrowserVodStream(self.currentStreamUrl, self.currentChannelMeta);
+            if (canAutoResumeSeek && !self.castMode && !self.isPaused && self.isPlaying && self.view === "player" &&
                 !self._pauseBufferBusy && !self._vodPrebufPending && self.videoEl && self.videoEl.paused && !self.videoEl.ended) {
                 self._playVideoSafe(self.videoEl, self._vodPrebufToken);
             }

@@ -1606,6 +1606,32 @@ class StreamDeviceTests(unittest.TestCase):
         self.assertEqual(cmd_transcode[cmd_transcode.index("-preset") + 1], "ultrafast")
         self.assertEqual(cmd_transcode[cmd_transcode.index("-threads") + 1], "2")
 
+    def test_vod_relay_uses_large_burst_and_copies_cached_aac_audio_when_not_night(self):
+        vod_url = "https://cdn.example.com/movie/CachedAudio.mkv"
+        live_url = "https://cdn.example.com/live/ch99.ts"
+        with stream_mod._duration_lock:
+            stream_mod._codec_cache[vod_url] = ("h264", "aac", time.time(), 1920, 1080)
+        try:
+            relay_copy = stream_mod.StreamRelay(vod_url, night_mode=False)
+            cmd_copy = relay_copy._build_ffmpeg_cmd(vod_url)
+            self.assertEqual(cmd_copy[cmd_copy.index("-readrate_initial_burst") + 1], "24")
+            self.assertEqual(cmd_copy[cmd_copy.index("-c:a") + 1], "copy")
+            self.assertNotIn("-af", cmd_copy)
+
+            relay_night = stream_mod.StreamRelay(vod_url, night_mode=True)
+            cmd_night = relay_night._build_ffmpeg_cmd(vod_url)
+            self.assertEqual(cmd_night[cmd_night.index("-readrate_initial_burst") + 1], "24")
+            self.assertEqual(cmd_night[cmd_night.index("-c:a") + 1], "aac")
+            self.assertIn("-af", cmd_night)
+
+            relay_live = stream_mod.StreamRelay(live_url, night_mode=False)
+            cmd_live = relay_live._build_ffmpeg_cmd(live_url)
+            self.assertNotIn("-readrate_initial_burst", cmd_live)
+            self.assertEqual(cmd_live[cmd_live.index("-c:a") + 1], "aac")
+        finally:
+            with stream_mod._duration_lock:
+                stream_mod._codec_cache.pop(vod_url, None)
+
 
 if __name__ == "__main__":
     unittest.main()
