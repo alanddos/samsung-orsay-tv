@@ -442,6 +442,53 @@ async function runTests() {
         assert.ok(mkEl("searchResults").innerHTML.indexOf("width:50%;") !== -1, "Search result card must show progress bar");
     }
 
+    // 7. Ending-credits resume clamping & clean episode advance via playSeriesEpisodeByOffset.
+    {
+        const epCred = { id: "ep-cred", isVod: true, mediaType: "series", title: "Vigilantes S02E03", url: "http://cdn/s2e3.mp4", streamUrl: "/stream.ts?b64=s2e3" };
+        const epMid = { id: "ep-mid", isVod: true, mediaType: "series", title: "Vigilantes S02E04", url: "http://cdn/s2e4.mp4", streamUrl: "/stream.ts?b64=s2e4" };
+        const movLong = { id: "mov-2h", isVod: true, mediaType: "movie", title: "Filme Longo 2025", url: "http://cdn/mov2h.mp4" };
+        storage["meutv_resume_v1"] = JSON.stringify({
+            "id:ep-cred": { p: 1401, d: 1420.2, u: Date.now() },
+            "id:ep-mid": { p: 634, d: 1420.1, u: Date.now() },
+            "id:mov-2h": { p: 6600, d: 7200, u: Date.now() }
+        });
+        storage["meutv_completed_v1"] = JSON.stringify({});
+
+        assert.strictEqual(Main.getResumePosition(epCred, epCred.streamUrl), 0, "Ending-credits resume (>=91%/final 115s) must start from 0:00");
+        assert.strictEqual(Main.getItemWatchProgress(epCred, [epCred, epMid]).finished, true, "Ending-credits episode must display as VISTO");
+        assert.strictEqual(Main.getResumePosition(epMid, epMid.streamUrl), 634, "Mid-episode resume must be preserved");
+        assert.strictEqual(Main.getResumePosition(movLong, "http://cdn/mov2h.mp4"), 6600, "2h movie with 10 min remaining must still resume");
+
+        // Advancing from epMid (currently at 1330/1420 ending credits) to epCred (stale 1401/1420.2):
+        // must mark epMid completed, clear epMid resume, and open epCred at resumeAt=0.
+        const openedNext = [];
+        Main.view = "player";
+        Main.isPlaying = true;
+        Main.castMode = false;
+        Main.currentChannelMeta = epMid;
+        Main.currentStreamUrl = epMid.streamUrl;
+        Main.mediaDuration = 1420.1;
+        Main.directSeekOffset = 900;
+        Main.videoEl = { currentTime: 430, duration: 1420.1, pause: () => {}, removeAttribute: () => {}, load: () => {} };
+        Main.seriesEpisodes = [epMid, epCred];
+        Main.isSeriesEpisode = () => true;
+        Main.xhrPost = () => {};
+        Main.openPlayer = (badge, title, url, meta, keepRetries, startOffset) => {
+            openedNext.push({ title, startOffset, dso: Main.directSeekOffset });
+        };
+
+        const okAdv = Main.playSeriesEpisodeByOffset(1);
+        assert.strictEqual(okAdv, true);
+        assert.strictEqual(openedNext.length, 1);
+        assert.strictEqual(openedNext[0].title, epCred.title);
+        assert.strictEqual(openedNext[0].startOffset, 0, "Advancing to episode with ending-credits resume must start at 0");
+        assert.strictEqual(openedNext[0].dso, 0, "directSeekOffset must reset on episode switch");
+        const compAfter = JSON.parse(storage["meutv_completed_v1"] || "{}");
+        const resAfter = JSON.parse(storage["meutv_resume_v1"] || "{}");
+        assert.ok(compAfter["id:ep-mid"] && compAfter["id:ep-mid"].f === 1, "Outgoing episode at ending credits must be marked completed");
+        assert.strictEqual(resAfter["id:ep-mid"], undefined, "Outgoing episode must not retain ending-credits resume");
+    }
+
     console.log("ALL_MSE_NODE_TESTS_OK");
 }
 

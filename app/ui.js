@@ -2939,6 +2939,7 @@ var UI = {
         this.renderCategoryGrid();
         this.updateCategoryScroll();
         this.refreshFocus();
+        if (window.Main && Main.syncResumesFromServer) Main.syncResumesFromServer(false);
         this.loadShowEpisodes(show.title);
         this.fetchShowStripMeta(show.title);
     },
@@ -5605,6 +5606,7 @@ var UI = {
             this.startViewerPoll();
         } else if (which === "app" && this.app && this.app.tab === 1 && this.app.iptvView === "cat" && this.renderCategoryGrid) {
             this.renderCategoryGrid();
+            if (window.Main && Main.syncResumesFromServer) Main.syncResumesFromServer(false);
         }
         this.refreshFocus();
     },

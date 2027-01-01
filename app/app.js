@@ -2646,6 +2646,16 @@ var Main = {
                 var idxInItems = self.findSeriesEpisodeIndex(self.items, res.episode);
                 if (idxInItems !== -1) self.cardIdx = idxInItems;
             }
+            var outPos = self.getVodDisplayPosition ? (self.getVodDisplayPosition() || 0) : 0;
+            var outDur = (self.mediaDuration > 0 && isFinite(self.mediaDuration)) ? self.mediaDuration : 0;
+            if (delta > 0 && outDur > 180 && self._isNearEndCredits(outPos, outDur)) {
+                self._skipNextResumeSave = true;
+                self._vodNaturallyEnded = true;
+                self.clearResumePosition(meta, self.currentStreamUrl, true);
+            }
+            if (res.episode && res.episode._switchStartOffset !== undefined) {
+                try { delete res.episode._switchStartOffset; } catch (esw) { res.episode._switchStartOffset = 0; }
+            }
             if (typeof UI !== "undefined" && UI.rememberIptv) UI.rememberIptv(res.episode);
             self.playItemObj(res.episode);
         }
@@ -3634,7 +3644,9 @@ var Main = {
             (!!it.streamUrl && (String(it.streamUrl).indexOf("/stream.ts") !== -1 || String(it.streamUrl).indexOf("/local_stream") !== -1));
         if (isDirectStream) {
             if (!it.kind) it.kind = "direct_ts";
-            if (this.isPlaying && this.currentStreamUrl && this.isResumableItem(this.currentChannelMeta)) {
+            var skipOutgoingSave = !!this._skipNextResumeSave;
+            this._skipNextResumeSave = false;
+            if (!skipOutgoingSave && this.isPlaying && this.currentStreamUrl && this.isResumableItem(this.currentChannelMeta)) {
                 this.saveResumePosition(true);
             }
             var wasCast = this.castMode;
@@ -3664,6 +3676,9 @@ var Main = {
             this.vodResumeAt = null;
             this.vodRetryCount = 0;
             this._vodNaturallyEnded = false;
+            this.directSeekOffset = 0;
+            this.pendingNativeSeek = null;
+            this.pendingDirectSeek = null;
             if (this._autoNextTimer) {
                 clearTimeout(this._autoNextTimer);
                 this._autoNextTimer = null;
@@ -3671,6 +3686,10 @@ var Main = {
             var switchOff = (it && typeof it._switchStartOffset === "number" && isFinite(it._switchStartOffset) && it._switchStartOffset > 0)
                 ? Math.round(it._switchStartOffset)
                 : 0;
+            if (!(switchOff > 0)) {
+                this.mediaDuration = 0;
+                this.mediaDurationUrl = "";
+            }
             if (it && it._switchStartOffset !== undefined) {
                 try { delete it._switchStartOffset; } catch (esw) { it._switchStartOffset = 0; }
             }
@@ -5303,10 +5322,19 @@ var Main = {
         return {};
     },
 
+    _isNearEndCredits: function(pos, dur) {
+        if (!(pos > 0) || !isFinite(pos) || !(dur > 180) || !isFinite(dur)) return false;
+        var rem = dur - pos;
+        if (rem <= 115) return true;
+        if (dur <= 3600 && pos >= dur * 0.91) return true;
+        return pos >= dur * 0.96;
+    },
+
     getResumePosition: function(meta, streamUrl, exactOnly) {
         var keys = this.resumeKeysFor(meta, streamUrl, exactOnly);
         var map = this.loadResumeMap();
         var now = new Date().getTime();
+        var metaDur = meta ? (parseFloat(meta.durationSecs || 0) || this.parseDurationSeconds(meta.duration) || 0) : 0;
         var bestPos = 0;
         var bestTs = -1;
         var bestIdx = 9999;
@@ -5318,6 +5346,8 @@ var Main = {
             var age = now - ts;
             if (!(pos > 5) || !isFinite(pos)) continue;
             if (ts > 0 && age > 30 * 24 * 3600 * 1000) continue;
+            var edur = parseFloat(e.d || 0) || metaDur;
+            if (this._isNearEndCredits(pos, edur)) continue;
             if (bestPos <= 0 || ts > bestTs + 2000 || (Math.abs(ts - bestTs) <= 2000 && i < bestIdx)) {
                 bestPos = pos;
                 bestTs = ts;
@@ -5494,8 +5524,8 @@ var Main = {
         if (pos > 5) {
             if (dur > 0) {
                 var pct = Math.max(4, Math.min(100, Math.round((pos / dur) * 100)));
-                if (pct >= 93) {
-                    return { pct: 100, pos: pos, dur: dur, finished: true, label: "VISTO" };
+                if (pct >= 91 || this._isNearEndCredits(pos, dur)) {
+                    return { pct: 100, pos: dur, dur: dur, finished: true, label: "VISTO" };
                 }
                 return { pct: pct, pos: pos, dur: dur, finished: false, label: pct + "%" };
             }
@@ -5540,9 +5570,13 @@ var Main = {
         };
     },
 
-    syncResumesFromServer: function() {
+    syncResumesFromServer: function(force) {
+        if (!PROXY_URL) return;
+        var nowSync = new Date().getTime();
+        if (force === false && this._lastResumeFetchTs && (nowSync - this._lastResumeFetchTs) < 15000) return;
+        this._lastResumeFetchTs = nowSync;
         var self = this;
-        this.xhrGet(PROXY_URL + "/api/iptv/resume?_t=" + (new Date().getTime()), function(st, txt) {
+        this.xhrGet(PROXY_URL + "/api/iptv/resume?_t=" + nowSync, function(st, txt) {
             if (st !== 200) return;
             try {
                 var d = JSON.parse(txt || "{}") || {};
@@ -5590,6 +5624,9 @@ var Main = {
                 if (typeof UI !== "undefined" && UI.screen === "app" && UI.app && UI.app.tab === 1 && UI.app.iptvView === "cat" && UI.renderCategoryGrid) {
                     UI.renderCategoryGrid();
                     if (UI.refreshFocus) UI.refreshFocus();
+                }
+                if (self.view === "player" && self.sideMenuOpen && self.renderSideMenu) {
+                    self.renderSideMenu();
                 }
             } catch (e) {}
         });
