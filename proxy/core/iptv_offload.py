@@ -16,11 +16,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -29,15 +31,84 @@ from core import access
 DEFAULT_LEASE_TTL_SEC = 180.0
 DEFAULT_HEARTBEAT_INTERVAL_SEC = 5
 _MAX_SOURCES = 8
+_LEASE_SAVE_HEARTBEAT_SEC = 15.0
 
 _lock = threading.RLock()
 _leases: Dict[str, Dict[str, Any]] = {}
+_loaded_cache_root: str = ""
+
+
+def _cache_root() -> Path:
+    raw = (os.environ.get("CACHE_DIR") or "").strip()
+    if raw:
+        return Path(raw).resolve()
+    return (Path(__file__).resolve().parents[2] / "cache").resolve()
+
+
+def _leases_file() -> Path:
+    return _cache_root() / "iptv_leases.json"
+
+
+def _ensure_loaded_locked(now: Optional[float] = None) -> None:
+    global _loaded_cache_root
+    root_s = str(_cache_root())
+    if _loaded_cache_root == root_s:
+        return
+    _leases.clear()
+    _loaded_cache_root = root_s
+    p = _leases_file()
+    if not p.is_file():
+        return
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        items = raw.get("leases") if isinstance(raw, dict) else None
+        now_f = float(now if now is not None else time.time())
+        if isinstance(items, dict):
+            for lid, rec in items.items():
+                if not isinstance(rec, dict):
+                    continue
+                if float(rec.get("expires_at") or 0) <= now_f:
+                    continue
+                _leases[str(lid)] = rec
+    except Exception:
+        pass
+
+
+def _save_leases_locked() -> None:
+    try:
+        p = _leases_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        payload = {
+            "version": 1,
+            "leases": dict(_leases),
+        }
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
 
 
 def reset() -> None:
-    """Clear in-memory leases (used by tests and in-process shutdown)."""
+    """Clear in-memory and persisted leases (used by tests and in-process shutdown)."""
+    global _loaded_cache_root
     with _lock:
         _leases.clear()
+        _loaded_cache_root = ""
+        try:
+            p = _leases_file()
+            if p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+
+
+def clear_memory_only() -> None:
+    """Simulate a process restart without deleting persisted leases (for tests)."""
+    global _loaded_cache_root
+    with _lock:
+        _leases.clear()
+        _loaded_cache_root = ""
 
 
 def lease_ttl_sec() -> float:
@@ -170,6 +241,7 @@ def line_usage(line_key: str, exclude_device: str = "", now: Optional[float] = N
     """Count active upstream slots for a line: direct leases + proxy streams."""
     now_f = float(now if now is not None else time.time())
     with _lock:
+        _ensure_loaded_locked(now_f)
         _cleanup_locked(now_f)
         lease_count = 0
         for rec in _leases.values():
@@ -237,6 +309,7 @@ def create_lease(
 
     device_key = str(device_id or "").strip()
     with _lock:
+        _ensure_loaded_locked(now_f)
         _cleanup_locked(now_f)
         lease_count = 0
         for rec in _leases.values():
@@ -286,12 +359,14 @@ def create_lease(
             "direct_active": True,
         }
         _leases[lid] = rec
+        _save_leases_locked()
         return _public_lease(rec), ""
 
 
 def get_lease(token: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     now_f = float(now if now is not None else time.time())
     with _lock:
+        _ensure_loaded_locked(now_f)
         rec = _active_rec_by_token_locked(token, now_f)
         return _public_lease(rec) if rec else None
 
@@ -299,6 +374,7 @@ def get_lease(token: str, now: Optional[float] = None) -> Optional[Dict[str, Any
 def get_lease_by_id(lease_id: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     now_f = float(now if now is not None else time.time())
     with _lock:
+        _ensure_loaded_locked(now_f)
         _cleanup_locked(now_f)
         rec = _leases.get(str(lease_id or "").strip())
         return _public_lease(rec) if rec else None
@@ -309,12 +385,14 @@ def open_lease(token: str, now: Optional[float] = None) -> Optional[Dict[str, An
     now_f = float(now if now is not None else time.time())
     ttl = lease_ttl_sec()
     with _lock:
+        _ensure_loaded_locked(now_f)
         rec = _active_rec_by_token_locked(token, now_f)
         if not rec:
             return None
         rec["last_seen"] = now_f
         rec["expires_at"] = now_f + ttl
         rec["direct_active"] = True
+        _save_leases_locked()
         return _public_lease(rec)
 
 
@@ -324,9 +402,12 @@ def heartbeat_lease(token: str, payload: Optional[Dict[str, Any]] = None, now: O
     ttl = lease_ttl_sec()
     pl = payload if isinstance(payload, dict) else {}
     with _lock:
+        _ensure_loaded_locked(now_f)
         rec = _active_rec_by_token_locked(token, now_f)
         if not rec:
             return None
+        prev_direct = bool(rec.get("direct_active", True))
+        prev_saved = float(rec.get("_saved_at") or rec.get("created_at") or 0.0)
         rec["last_seen"] = now_f
         rec["expires_at"] = now_f + ttl
         nested = pl.get("playing") if isinstance(pl.get("playing"), dict) else {}
@@ -334,6 +415,9 @@ def heartbeat_lease(token: str, payload: Optional[Dict[str, Any]] = None, now: O
             rec["direct_active"] = bool(nested.get("offload"))
         elif "offload" in pl:
             rec["direct_active"] = bool(pl.get("offload"))
+        if (bool(rec.get("direct_active", True)) != prev_direct) or ((now_f - prev_saved) >= _LEASE_SAVE_HEARTBEAT_SEC):
+            rec["_saved_at"] = now_f
+            _save_leases_locked()
         return _public_lease(rec)
 
 
@@ -343,7 +427,10 @@ def release_lease(token: str, now: Optional[float] = None) -> bool:
     if not lid:
         return False
     with _lock:
+        _ensure_loaded_locked(now)
         rec = _leases.pop(lid, None)
+        if rec is not None:
+            _save_leases_locked()
     return rec is not None
 
 
@@ -354,9 +441,12 @@ def release_device_leases(device_id: str) -> int:
         return 0
     removed = 0
     with _lock:
+        _ensure_loaded_locked()
         for lid in [k for k, v in _leases.items() if v.get("device_id") == dev]:
             _leases.pop(lid, None)
             removed += 1
+        if removed:
+            _save_leases_locked()
     return removed
 
 
@@ -376,6 +466,7 @@ def authorize_proxy_stream_request(token: str, b64_url: str, now: Optional[float
         return None
     now_f = float(now if now is not None else time.time())
     with _lock:
+        _ensure_loaded_locked(now_f)
         rec = _active_rec_by_token_locked(token_s, now_f)
         if not rec:
             return None

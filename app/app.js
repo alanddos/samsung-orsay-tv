@@ -6054,6 +6054,11 @@ var Main = {
         } catch (ei) {
             inIframe = true;
         }
+        var playHttpsUpgraded = false;
+        try {
+            var upgTs = parseInt(readPrefKey("meutv_play_https_upgraded") || "0", 10) || 0;
+            if (upgTs > 0 && ((new Date()).getTime() - upgTs) < 86400000) playHttpsUpgraded = true;
+        } catch (eup) {}
         var payload = {
             url: rawUrl,
             title: title || (meta && meta.title) || "",
@@ -6072,6 +6077,7 @@ var Main = {
             is_series: (meta && typeof this.isSeriesEpisode === "function") ? !!this.isSeriesEpisode(meta) : false,
             hevc: this.supportsBrowserHevc(),
             in_iframe: inIframe,
+            play_https_upgraded: playHttpsUpgraded,
             page_https: (typeof window !== "undefined" && window.location && window.location.protocol === "https:") ? true : false
         };
         this.xhrPost(PROXY_URL + "/api/iptv/resolve", payload, function(st, txt) {
@@ -6089,6 +6095,12 @@ var Main = {
                 self._offloadNavAway = true;
                 self._offloadLeaseToken = res.lease_token || "";
                 self._offloadActive = false;
+                try {
+                    var retHref = (inIframe && typeof window !== "undefined" && window.top && window.top.location)
+                        ? String(window.top.location.href || "/tv")
+                        : String(window.location.href || "/tv");
+                    writePrefKey("meutv_play_return_url", retHref);
+                } catch (er) {}
                 logToPC("offload_play_page=" + String(res.play_url).split("#")[0]);
                 try {
                     if (inIframe && typeof window !== "undefined" && window.top && window.top.location) {

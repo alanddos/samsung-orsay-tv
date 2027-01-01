@@ -67,6 +67,9 @@ def _reset_runtime_state():
         remote_control._OFFLOAD_WATCH_LAST.clear()
     with stream_tracker._lock:
         stream_tracker._viewers.clear()
+    from routes import play as play_mod
+    with play_mod._https_vod_lock:
+        play_mod._https_vod_cache.clear()
     reset_cast_managers()
 
 
@@ -1134,6 +1137,69 @@ class IptvOffloadTests(unittest.TestCase):
             self.assertTrue(r_vod["offload"])
             self.assertTrue(r_vod["mixed_content"])
             self.assertTrue(r_vod["play_url"].startswith("http://tv.agilsystem.com.br/play#"))
+
+    def test_lease_persists_across_memory_reset(self):
+        lease = self._create_lease(device_id="web-persist-1", url=MP4_URL, now=None, ttl_sec=60.0)
+        token = lease["lease_token"]
+        iptv_offload.clear_memory_only()
+        reloaded = iptv_offload.open_lease(token)
+        self.assertIsNotNone(reloaded)
+        self.assertEqual(reloaded["device_id"], "web-persist-1")
+        self.assertEqual(reloaded["url"], MP4_URL)
+
+    def test_https_vod_redirect_avoids_play_page_and_keeps_spa(self):
+        fam_pub = self._login_client(self.family_res, PUBLIC_BASE)
+        from routes import play as play_mod
+
+        with mock.patch.object(
+            play_mod,
+            "_resolve_https_direct_vod_url",
+            return_value="https://misty-cliff.workers.dev/t/1798770000.sig/u/ep.mp4",
+        ):
+            r = fam_pub.post(
+                "/api/iptv/resolve",
+                base_url=PUBLIC_BASE,
+                json={
+                    "url": "http://feliznatalxp.live:80/series/u/p/3395270.mp4",
+                    "title": "My Hero Academia S02E01",
+                    "device_id": "web-vod-https-1",
+                    "page_https": True,
+                    "in_iframe": True,
+                    "is_vod": True,
+                    "proc_mode": "client",
+                },
+            ).get_json()
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["offload"])
+            self.assertEqual(r["mode"], "native")
+            self.assertFalse(r["mixed_content"])
+            self.assertEqual(r["play_url"], "")
+            self.assertEqual(
+                r["sources"],
+                [{"url": "https://misty-cliff.workers.dev/t/1798770000.sig/u/ep.mp4", "mode": "native"}],
+            )
+
+    def test_play_https_upgraded_stays_in_spa(self):
+        fam_pub = self._login_client(self.family_res, PUBLIC_BASE)
+        r = fam_pub.post(
+            "/api/iptv/resolve",
+            base_url=PUBLIC_BASE,
+            json={
+                "url": MP4_URL,
+                "title": "Filme HTTP",
+                "device_id": "web-upg-1",
+                "page_https": True,
+                "in_iframe": True,
+                "play_https_upgraded": True,
+                "is_vod": True,
+                "proc_mode": "client",
+            },
+        ).get_json()
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["offload"])
+        self.assertEqual(r["mode"], "proxy")
+        self.assertEqual(r["reason"], "play_https_upgraded")
+        self.assertEqual(r["play_url"], "")
 
 
 if __name__ == "__main__":

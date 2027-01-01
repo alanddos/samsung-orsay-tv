@@ -15,6 +15,23 @@
     var subEl = document.getElementById("pSub");
     var badgeEl = document.getElementById("pBadge");
     var topEl = document.getElementById("pTop");
+    var backBtn = document.getElementById("pBackBtn");
+
+    function goBackToMeuTv() {
+        var ret = "";
+        try {
+            if (typeof localStorage !== "undefined" && localStorage.getItem) {
+                ret = String(localStorage.getItem("meutv_play_return_url") || "");
+            }
+        } catch (e) {}
+        try {
+            if (window.history && window.history.length > 1) {
+                window.history.back();
+                return;
+            }
+        } catch (eh) {}
+        window.location.href = ret || "/tv";
+    }
 
     var st = {
         token: "",
@@ -278,7 +295,7 @@
             ? "Seu acesso foi revogado ou expirou. Volte para a MeuTV e peça um novo código."
             : "Sessão expirada. Volte para a MeuTV e abra o canal novamente.";
         setSub(status === 403 ? "Acesso encerrado" : "Sessão expirada");
-        showMsg(text, "", null);
+        showMsg(text, "Voltar para MeuTV", goBackToMeuTv);
     }
 
     function sendHeartbeat(force) {
@@ -287,13 +304,17 @@
         st.hbInFlight = true;
         postJson("/api/iptv/lease/heartbeat", heartbeatPayload(), function(status, txt) {
             st.hbInFlight = false;
-            if (status === 404 || status === 403) {
-                stopForExpired(status);
+            if (status === 403) {
+                stopForExpired(403);
+                return;
+            }
+            if (status === 404) {
+                if (!st.started) stopForExpired(404);
                 return;
             }
             if (status === 200) {
                 var data = parseResponse(txt);
-                if (data && data.ok === false) {
+                if (data && data.ok === false && !st.started) {
                     stopForExpired(404);
                 }
             }
@@ -382,6 +403,13 @@
 
     function directFailed(reason) {
         if (st.usingProxy || st.forcingProxy || st.dead) return;
+        if (reason === "mixed_content" && String(window.location.protocol || "") === "https:") {
+            try {
+                if (typeof localStorage !== "undefined" && localStorage.setItem) {
+                    localStorage.setItem("meutv_play_https_upgraded", String(nowMs()));
+                }
+            } catch (e) {}
+        }
         if (st.isVod && st.started) {
             var pos = currentPosition();
             if (pos > 3) st.startSec = pos;
@@ -639,13 +667,13 @@
             if (status === 404) {
                 st.dead = true;
                 setSub("Sessão expirada");
-                showMsg("Sessão expirada. Volte para a MeuTV e abra o canal novamente.", "", null);
+                showMsg("Sessão expirada. Volte para a MeuTV e abra o canal novamente.", "Voltar para MeuTV", goBackToMeuTv);
                 return;
             }
             if (status === 403) {
                 st.dead = true;
                 setSub("Acesso encerrado");
-                showMsg("Seu acesso foi revogado ou expirou. Volte para a MeuTV.", "", null);
+                showMsg("Seu acesso foi revogado ou expirou. Volte para a MeuTV.", "Voltar para MeuTV", goBackToMeuTv);
                 return;
             }
             var data = parseResponse(txt);
@@ -760,6 +788,7 @@
 
     function init() {
         st.token = extractToken();
+        if (backBtn) backBtn.onclick = goBackToMeuTv;
         bindVideo();
         document.addEventListener("mousemove", showTop);
         document.addEventListener("touchstart", showTop);
@@ -772,7 +801,7 @@
         });
         if (!st.token) {
             setSub("Link inválido");
-            showMsg("Link inválido ou sessão expirada. Abra o canal novamente pela MeuTV.", "", null);
+            showMsg("Link inválido ou sessão expirada. Abra o canal novamente pela MeuTV.", "Voltar para MeuTV", goBackToMeuTv);
             return;
         }
         startStallMonitor();

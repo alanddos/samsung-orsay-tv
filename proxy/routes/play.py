@@ -5,7 +5,10 @@ import base64
 import ipaddress
 import os
 import re
+import ssl
+import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
@@ -19,6 +22,80 @@ play_bp = Blueprint("play", __name__)
 
 _BROWSER_VOD_RE = re.compile(r"\.(?:mp4|m4v|webm|mov)(?:\?.*)?$", re.I)
 _UNSUPPORTED_VOD_RE = re.compile(r"\.(?:mkv|avi|flv|wmv|ts)(?:\?.*)?$", re.I)
+_WORKERS_TS_RE = re.compile(r"/t/(\d{9,11})\.")
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 OPR/142.0.0.0"
+)
+_https_vod_lock = threading.Lock()
+_https_vod_cache: Dict[str, Tuple[str, float]] = {}
+
+
+def _resolve_https_direct_vod_url(url: str) -> str:
+    """Resolve HTTP VOD URLs (e.g. Cloudflare Workers redirects) into verified HTTPS URLs.
+
+    Returns an ``https://...`` URL when available so HTTPS browsers can play
+    directly inside the MeuTV SPA with full navigation and zero /play redirect.
+    """
+    cleaned = str(url or "").strip()
+    if not cleaned.lower().startswith("http://"):
+        return cleaned if cleaned.lower().startswith("https://") else ""
+    now = time.time()
+    with _https_vod_lock:
+        cached = _https_vod_cache.get(cleaned)
+        if cached and cached[1] > now:
+            return cached[0]
+    https_target = ""
+    try:
+        req = urllib.request.Request(
+            cleaned,
+            headers={
+                "User-Agent": _BROWSER_UA,
+                "Range": "bytes=0-0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            final_url = str(resp.geturl() or "").strip()
+        if final_url.lower().startswith("https://"):
+            https_target = final_url
+        elif final_url.lower().startswith("http://"):
+            host = (urlsplit(final_url).hostname or "").lower()
+            if host.endswith(".workers.dev"):
+                cand = "https://" + final_url[len("http://"):]
+                ctx = ssl.create_default_context()
+                req2 = urllib.request.Request(
+                    cand,
+                    headers={
+                        "User-Agent": _BROWSER_UA,
+                        "Origin": "https://tv.agilsystem.com.br",
+                        "Range": "bytes=0-0",
+                    },
+                )
+                with urllib.request.urlopen(req2, timeout=2.0, context=ctx) as r2:
+                    if r2.status in (200, 206):
+                        https_target = cand
+    except Exception:
+        return ""
+    if not https_target:
+        return ""
+    ttl = 120.0
+    m = _WORKERS_TS_RE.search(https_target)
+    if m:
+        try:
+            exp_ts = float(int(m.group(1)))
+            if exp_ts > now + 30:
+                ttl = min(300.0, max(30.0, exp_ts - now - 30.0))
+        except Exception:
+            pass
+    with _https_vod_lock:
+        if len(_https_vod_cache) > 200:
+            expired = [k for k, v in _https_vod_cache.items() if v[1] <= now]
+            for k in expired:
+                _https_vod_cache.pop(k, None)
+            if len(_https_vod_cache) > 200:
+                _https_vod_cache.clear()
+        _https_vod_cache[cleaned] = (https_target, now + ttl)
+    return https_target
 
 
 def _app_dir() -> Path:
@@ -304,6 +381,7 @@ def resolve_iptv():
 
     payload_is_vod = _parse_bool(payload.get("is_vod"))
     in_iframe = _parse_bool(payload.get("in_iframe"))
+    play_https_upgraded = _parse_bool(payload.get("play_https_upgraded"))
     hint_pm = clean_text(payload.get("proc_mode") or "auto", 16, "auto").lower()
     if hint_pm not in ("auto", "client", "server"):
         hint_pm = "auto"
@@ -331,12 +409,26 @@ def resolve_iptv():
         https_page = _parse_bool(page_https_raw)
     else:
         https_page = _is_https(request)
+    if offload_ok and https_page and is_vod and sources:
+        has_https_src = any(str(s.get("url") or "").lower().startswith("https://") for s in sources)
+        if not has_https_src:
+            for src in sources:
+                if src.get("mode") == "native" and str(src.get("url") or "").lower().startswith("http://"):
+                    upgraded = _resolve_https_direct_vod_url(src["url"])
+                    if upgraded:
+                        sources = [{"url": upgraded, "mode": "native"}]
+                        break
     has_http_source = any(str(s.get("url") or "").lower().startswith("http://") for s in (sources or []))
     if offload_ok and https_page and has_http_source and in_iframe and (not is_vod):
         # /tv embeds /tv-app inside an HTTPS iframe where navigating to http://.../play
         # is blocked as mixed-content subframe navigation; live TS relays cheaply in-SPA.
         offload_ok = False
         offload_reason = "iframe_live_proxy"
+    elif offload_ok and https_page and has_http_source and play_https_upgraded:
+        # Browser already auto-upgrades http://.../play -> https://.../play, which falls
+        # right back to proxy while losing SPA navigation; stay inside MeuTV instead.
+        offload_ok = False
+        offload_reason = "play_https_upgraded"
     if (not offload_ok) or (not chosen) or (not sources):
         reason = offload_reason or ("upstream_unavailable" if not chosen else "unsupported")
         return jsonify({
@@ -593,8 +685,11 @@ PLAY_PAGE_HTML = r"""<!DOCTYPE html>
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
   #pVideo { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; cursor: pointer; }
-  #pTop { position: fixed; left: 0; right: 0; top: 0; padding: 14px 18px; background: linear-gradient(180deg, rgba(0,0,0,.72), rgba(0,0,0,0)); pointer-events: none; opacity: 1; transition: opacity .25s; }
-  #pTop.hidden { opacity: 0; }
+  #pTop { position: fixed; left: 0; right: 0; top: 0; padding: 14px 18px; display: flex; align-items: center; gap: 12px; background: linear-gradient(180deg, rgba(0,0,0,.78), rgba(0,0,0,0)); pointer-events: none; opacity: 1; transition: opacity .25s; z-index: 4; }
+  #pTop.hidden { opacity: 0; pointer-events: none; }
+  #pBackBtn { pointer-events: auto; border: 1px solid rgba(226,232,240,.28); background: rgba(15,23,42,.75); color: #f8fafc; border-radius: 999px; padding: 6px 13px; font-size: 13px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+  #pBackBtn:hover { background: #2563eb; border-color: #60a5fa; }
+  #pHeadText { min-width: 0; flex: 1; }
   #pTitle { font-size: 18px; font-weight: 700; text-shadow: 0 2px 8px rgba(0,0,0,.8); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #pSub { margin-top: 3px; font-size: 12px; color: #cbd5e1; text-shadow: 0 1px 4px rgba(0,0,0,.8); }
   #pMsg { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 86%; padding: 16px 20px; border-radius: 12px; background: rgba(8,12,20,.88); border: 1px solid rgba(96,165,250,.35); font-size: 15px; line-height: 1.45; text-align: center; z-index: 5; display: none; white-space: pre-line; }
@@ -606,7 +701,7 @@ PLAY_PAGE_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
   <video id="pVideo" playsinline webkit-playsinline preload="auto" controls autoplay></video>
-  <div id="pTop"><div id="pTitle">MeuTV</div><div id="pSub">Conectando...</div></div>
+  <div id="pTop"><button id="pBackBtn" type="button">← MeuTV</button><div id="pHeadText"><div id="pTitle">MeuTV</div><div id="pSub">Conectando...</div></div></div>
   <div id="pMsg"></div>
   <div id="pBadge">MeuTV</div>
   <script type="text/javascript" src="/play/vendor/hls.min.js"></script>
