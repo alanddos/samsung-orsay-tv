@@ -1186,28 +1186,36 @@ assert.strictEqual(UI._searchReturnAfterShow, true);
 UI.closeSeriesShow();
 assert.strictEqual(UI.screen, "search", "Back from episode list opened from Search must return to Search");
 
-// Adaptive card orientation & aspect ratio detection.
-Main.iptvCategoryCounts = [
-    { name: "ANIMES", count: 10, mediaType: "series" },
-    { name: "Esportes", count: 10, mediaType: "live" }
-];
+// Adaptive card orientation & real natural image aspect detection.
+UI.onCardImgLoad({ naturalWidth: 600, naturalHeight: 900, getAttribute: (k) => k === "data-src" ? "http://t/p1.jpg" : "horiz", parentNode: null });
+UI.onCardImgLoad({ naturalWidth: 600, naturalHeight: 900, getAttribute: (k) => k === "data-src" ? "http://t/p2.jpg" : "horiz", parentNode: null });
+UI.onCardImgLoad({ naturalWidth: 320, naturalHeight: 180, getAttribute: (k) => k === "data-src" ? "http://t/ep1.jpg" : "portrait", parentNode: null });
+
 UI.screen = "app";
 UI.app.tab = 1;
 UI.app.iptvView = "cat";
 UI.app.catName = "ANIMES";
 UI.app.catIsSeries = true;
 UI.app.catSubView = "";
-assert.strictEqual(UI.isCategoryPortraitMode(), true);
+UI.app.catShows = [
+    { id: "a1", title: "Anime 1", thumb: "http://t/p1.jpg" },
+    { id: "a2", title: "Anime 2", thumb: "http://t/p2.jpg" }
+];
+assert.strictEqual(UI.isCategoryPortraitMode(), true, "Mostly vertical posters use 5-col portrait");
 assert.strictEqual(UI.categoryGridCols(), 5);
 
-UI.app.catName = "Esportes";
-UI.app.catIsSeries = false;
-UI.app.catItems = [{ id: "sp", title: "SporTV HD", mediaType: "live", source: "iptv", thumb: "http://t/logo.png" }];
-assert.strictEqual(UI.isCategoryPortraitMode(), false);
+// Crunchyroll with 1 cover + mostly 16:9 episode images must stay 4-col horizontal!
+UI.app.catName = "Crunchyroll";
+UI.app.catShows = [
+    { id: "c1", title: "Show 1", thumb: "http://t/p1.jpg" },
+    { id: "c2", title: "Show 2", thumb: "http://t/ep1.jpg" },
+    { id: "c3", title: "Show 3", thumb: "http://t/ep1.jpg" }
+];
+assert.strictEqual(UI.isCategoryPortraitMode(), false, "Mostly 16:9 anime category must stay 4-col horizontal");
 assert.strictEqual(UI.categoryGridCols(), 4);
 
-const adaptShow = UI.cardAdaptiveInfo({ isShow: true, mediaType: "series", source: "iptv", thumb: "http://t/poster.jpg" }, false);
-assert.ok(adaptShow.extraCls.indexOf("mc-fit-portrait-split") !== -1, "Portrait poster inside horiz slot uses split poster layout");
+const adaptVertInHoriz = UI.cardAdaptiveInfo({ isShow: true, mediaType: "series", source: "iptv", thumb: "http://t/p1.jpg" }, false);
+assert.ok(adaptVertInHoriz.extraCls.indexOf("mc-fit-ambient-contain") !== -1, "Vertical poster inside horiz slot uses full-card ambient contain");
 
 const fakeCard = { className: "mc-card", getAttribute: () => "1" };
 UI.onCardImgLoad({ naturalWidth: 420, naturalHeight: 140, getAttribute: (k) => k === "data-src" ? "http://t/wide.png" : "horiz", parentNode: fakeCard });

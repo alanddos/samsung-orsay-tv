@@ -768,6 +768,7 @@ var UI = {
     _imgRatioCache: {},
     _imgRatioKeys: [],
     _catPortraitRedrawTimer: null,
+    _appRowsRedrawTimer: null,
 
     onCardImgLoad: function(img) {
         if (!img) return;
@@ -787,36 +788,50 @@ var UI = {
             }
             this._imgRatioCache[src] = ratio;
             if (card && card.className !== undefined) {
-                var c = " " + String(card.className || "").replace(/\bmc-fit-(?:portrait-split|logo|landscape-top)\b/g, "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "") + " ";
+                var c = " " + String(card.className || "").replace(/\bmc-fit-(?:ambient-contain|logo)\b/g, "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "") + " ";
                 if (mode === "portrait") {
-                    if (ratio >= 1.25) c += "mc-fit-landscape-top ";
+                    if (ratio >= 1.18) c += "mc-fit-ambient-contain ";
                 } else {
-                    if (ratio <= 0.88) c += "mc-fit-portrait-split ";
+                    if (ratio <= 0.88) c += "mc-fit-ambient-contain ";
                     else if (ratio >= 1.95 && String(card.getAttribute("data-canlogo") || "") === "1") c += "mc-fit-logo ";
                 }
                 card.className = c.replace(/^\s+|\s+$/g, "");
             }
-            if (this.screen === "app" && this.app && this.app.tab === 1 && this.app.iptvView === "cat" && !this._isGridCurrentlyPortrait) {
-                var vis = this.visibleCatItems();
-                if (vis.length >= 2) {
-                    var pHits = 0, pProbed = 0;
-                    for (var vi = 0; vi < Math.min(vis.length, 12); vi++) {
-                        var vu = vis[vi] ? (vis[vi].thumb || vis[vi].fallbackThumb || "") : "";
-                        if (vu && typeof this._imgRatioCache[vu] === "number") {
-                            pProbed++;
-                            if (this._imgRatioCache[vu] <= 0.88) pHits++;
-                        }
-                    }
-                    if (pProbed >= 2 && pHits / pProbed >= 0.65 && !this._catPortraitRedrawTimer) {
-                        var selfR = this;
+            // Only switch a category grid or IPTV rail row to 5-col portrait if real loaded images are majority vertical.
+            if (this.screen === "app" && this.app && this.app.tab === 1) {
+                var selfR = this;
+                if (this.app.iptvView === "cat") {
+                    var vis = this.visibleCatItems();
+                    var wantP = this.isPortraitByProbedImages(vis);
+                    if (typeof wantP === "boolean" && wantP !== !!this._isGridCurrentlyPortrait && !this._catPortraitRedrawTimer) {
                         this._catPortraitRedrawTimer = setTimeout(function() {
                             selfR._catPortraitRedrawTimer = null;
-                            if (selfR.screen === "app" && selfR.app && selfR.app.tab === 1 && selfR.app.iptvView === "cat" && selfR.isCategoryPortraitMode()) {
+                            if (selfR.screen === "app" && selfR.app && selfR.app.tab === 1 && selfR.app.iptvView === "cat") {
                                 selfR.renderCategoryGrid();
                                 selfR.updateCategoryScroll();
                                 selfR.refreshFocus();
                             }
-                        }, 90);
+                        }, 100);
+                    }
+                } else if (card && card.id && card.id.indexOf("appRowCard-") === 0) {
+                    var parts = card.id.split("-");
+                    var rIdx = parseInt(parts[1], 10);
+                    var row = (this.app.rows || [])[rIdx];
+                    if (row && row.items && row.items.length) {
+                        var sec = document.getElementById("appRowSec-" + rIdx);
+                        var isCurP = !!(sec && String(sec.className || "").indexOf("mc-hrow-portrait") !== -1);
+                        var wantRowP = this.isRowPortraitMode(row);
+                        if (wantRowP !== isCurP) {
+                            clearTimeout(this._appRowsRedrawTimer);
+                            this._appRowsRedrawTimer = setTimeout(function() {
+                                selfR._appRowsRedrawTimer = null;
+                                if (selfR.screen === "app" && selfR.app && selfR.app.tab === 1 && selfR.app.iptvView !== "cat") {
+                                    selfR.renderAppRows();
+                                    selfR.updateAppScroll();
+                                    selfR.refreshFocus();
+                                }
+                            }, 110);
+                        }
                     }
                 }
             }
@@ -829,38 +844,34 @@ var UI = {
         return '<img class="mc-card-probe" src="' + this.esc(url) + '" data-src="' + this.esc(url) + '" data-mode="' + (mode || "horiz") + '" alt="" onload="UI.onCardImgLoad(this);" onerror="if(this.parentNode)this.parentNode.removeChild(this);" />';
     },
 
-    isPortraitItem: function(it) {
-        if (!it || it.isSeeAll || it.isMoreCats) return false;
-        var u = it.thumb || it.fallbackThumb || "";
-        if (u && typeof this._imgRatioCache[u] === "number") {
-            return this._imgRatioCache[u] <= 0.88;
+    isPortraitByProbedImages: function(items) {
+        if (!items || !items.length) return null;
+        var probed = 0, vert = 0;
+        var maxScan = Math.min(items.length, 15);
+        for (var i = 0; i < maxScan; i++) {
+            var it = items[i];
+            if (!it || it.isSeeAll || it.isMoreCats) continue;
+            var u = it.thumb || it.fallbackThumb || "";
+            if (u && typeof this._imgRatioCache[u] === "number") {
+                probed++;
+                if (this._imgRatioCache[u] <= 0.88) vert++;
+            }
         }
-        if (it.source === "youtube" || it.source === "files") return false;
-        return !!(it.isShow || it.mediaType === "series" || it.mediaType === "movie" || it.isVod);
+        if (probed < 2) return null;
+        return (vert / probed) >= 0.6;
     },
 
     isPortraitCategory: function(catName, items) {
-        var mt = this.categoryMediaType(catName || "");
-        if (mt === "series" || mt === "movie") return true;
-        if (mt === "live" || mt === "radio") return false;
-        if (catName && /filme|s[eé]rie|series|anime|dorama|novela|desenho|cinema/i.test(catName)) return true;
-        if (items && items.length) {
-            var real = 0, pCnt = 0;
-            for (var i = 0; i < items.length; i++) {
-                var it = items[i];
-                if (!it || it.isSeeAll || it.isMoreCats) continue;
-                real++;
-                if (this.isPortraitItem(it)) pCnt++;
-            }
-            if (real >= 2 && (pCnt / real) >= 0.6) return true;
-        }
+        // Decide grid/row orientation from actual measured image dimensions, never assuming
+        // anime/series lists always carry vertical posters (many anime/episode feeds are 16:9).
+        var probedRes = this.isPortraitByProbedImages(items);
+        if (typeof probedRes === "boolean") return probedRes;
         return false;
     },
 
     isCategoryPortraitMode: function() {
         if (!this.app) return false;
-        if (this.app.catIsSeries && this.app.catSubView !== "episodes") return true;
-        var items = (this.app.catSubView === "episodes") ? (this.app.catEpisodes || []) : (this.app.catItems || []);
+        var items = this.visibleCatItems ? this.visibleCatItems() : [];
         return this.isPortraitCategory(this.app.catName || "", items);
     },
 
@@ -878,9 +889,8 @@ var UI = {
 
     isRowPortraitMode: function(row) {
         if (!row) return false;
-        if (row.kind === "local" || row.kind === "morecats") {
-            if (row.id === "yt" || row.id === "files" || row.id === "canais") return false;
-        }
+        // Home rows (Continuar assistindo / Canais / YT / Arquivos) remain uniform horizontal shelves.
+        if (row.kind === "local" || row.kind === "morecats") return false;
         return this.isPortraitCategory(row.query || row.title || "", row.items || []);
     },
 
@@ -893,7 +903,7 @@ var UI = {
     },
 
     cardAdaptiveInfo: function(it, containerPortrait) {
-        if (!it || it.isSeeAll || it.isMoreCats) return { extraCls: "", probeHtml: "", canLogo: false };
+        if (!it || it.isSeeAll || it.isMoreCats) return { extraCls: "", probeHtml: "", canLogo: false, ambUrl: "" };
         var u = it.thumb || it.fallbackThumb || "";
         var isLiveLogo = !!(it.source !== "youtube" && it.source !== "files" && !it.isShow && it.mediaType !== "series" && it.mediaType !== "movie");
         var mode = containerPortrait ? "portrait" : "horiz";
@@ -901,21 +911,34 @@ var UI = {
         if (u && typeof this._imgRatioCache[u] === "number") {
             var r = this._imgRatioCache[u];
             if (containerPortrait) {
-                if (r >= 1.25) extra = " mc-fit-landscape-top";
+                if (r >= 1.18) extra = " mc-fit-ambient-contain";
             } else {
-                if (r <= 0.88) extra = " mc-fit-portrait-split";
+                if (r <= 0.88) extra = " mc-fit-ambient-contain";
                 else if (r >= 1.95 && isLiveLogo) extra = " mc-fit-logo";
             }
-            return { extraCls: extra, probeHtml: "", canLogo: isLiveLogo };
-        }
-        if (!containerPortrait && this.isPortraitItem(it)) {
-            extra = " mc-fit-portrait-split";
+            return { extraCls: extra, probeHtml: "", canLogo: isLiveLogo, ambUrl: u };
         }
         return {
-            extraCls: extra,
+            extraCls: "",
             probeHtml: u ? this.cardImgProbeHtml(u, mode) : "",
-            canLogo: isLiveLogo
+            canLogo: isLiveLogo,
+            ambUrl: u
         };
+    },
+
+    cardMediaHtml: function(it, adapt) {
+        var mediaHtml = '<div class="mc-card-iconbg"></div>';
+        if (adapt && adapt.ambUrl) {
+            mediaHtml += '<div class="mc-card-amb" style="background-image:url(&quot;' + this.esc(adapt.ambUrl) + '&quot;);"></div>';
+        }
+        if (it.fallbackThumb && it.fallbackThumb !== it.thumb) {
+            mediaHtml += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(it.fallbackThumb) + '&quot;);"></div>';
+        }
+        if (it.thumb) {
+            mediaHtml += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"></div>';
+        }
+        mediaHtml += '<div class="mc-card-shade"></div>' + (adapt ? adapt.probeHtml : "");
+        return mediaHtml;
     },
 
     homeRowCardHtml: function(it, id, last, rowIdx, itemIdx, containerPortrait) {
@@ -929,7 +952,6 @@ var UI = {
                 '<div class="mc-card-text"><div class="mc-card-title">Ver todos</div>' +
                 '<div class="mc-card-sub">' + this.esc(it.title || "Abrir") + '</div></div></div>';
         }
-        var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
         var badge = "";
         var iconName = "movie";
         var disp = this.cardDisplay(it, false);
@@ -951,14 +973,7 @@ var UI = {
             : "";
         var click = ' onclick="UI.activateHomeRowCard(' + rowIdx + ',' + itemIdx + ');"';
         if (it.thumb || it.fallbackThumb) {
-            var mediaHtml = '<div class="mc-card-iconbg"></div>';
-            if (it.fallbackThumb && it.fallbackThumb !== it.thumb) {
-                mediaHtml += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(it.fallbackThumb) + '&quot;);"></div>';
-            }
-            if (it.thumb) {
-                mediaHtml += '<div class="mc-card-img"' + img + '></div>';
-            }
-            mediaHtml += '<div class="mc-card-shade"></div>' + adapt.probeHtml;
+            var mediaHtml = this.cardMediaHtml(it, adapt);
             return '<div id="' + id + '" class="' + cls + '"' + dataLogo + click + '>' + mediaHtml +
                 badge + '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
                 '<div class="mc-card-sub">' + this.esc(sub) + '</div></div>' + progHtml + '</div>';
@@ -2513,21 +2528,13 @@ var UI = {
                 '<div class="mc-card-text"><div class="mc-card-title">' + saTitle + '</div>' +
                 '<div class="mc-card-sub">' + this.esc(saSub) + '</div></div></div>';
         }
-        var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
         var dispA = this.cardDisplay(it, false);
         var badge = this.iptvBadgeHtml(it, dispA) + this.rightCornerBadgeHtml(it);
         var title = dispA.title || "Sem título";
         var sub = dispA.sub || "";
         var click = ' onclick="UI.activateAppRowCard(' + rowIdx + ',' + itemIdx + ');"';
         if (it.thumb || it.fallbackThumb) {
-            var mediaHtml = '<div class="mc-card-iconbg"></div>';
-            if (it.fallbackThumb && it.fallbackThumb !== it.thumb) {
-                mediaHtml += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(it.fallbackThumb) + '&quot;);"></div>';
-            }
-            if (it.thumb) {
-                mediaHtml += '<div class="mc-card-img"' + img + '></div>';
-            }
-            mediaHtml += '<div class="mc-card-shade"></div>' + adapt.probeHtml;
+            var mediaHtml = this.cardMediaHtml(it, adapt);
             return '<div id="' + id + '" class="' + cls + '"' + dataLogo + click + '>' + mediaHtml +
                 badge + '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
                 '<div class="mc-card-sub">' + this.esc(sub) + '</div></div></div>';
@@ -3445,7 +3452,6 @@ var UI = {
         var adapt = this.cardAdaptiveInfo(it, !!containerPortrait);
         var cls = "mc-card" + (last ? " last" : "") + adapt.extraCls;
         var dataLogo = adapt.canLogo ? ' data-canlogo="1"' : "";
-        var img = it.thumb ? (' style="background-image:url(&quot;' + this.esc(it.thumb) + '&quot;);"') : "";
         var inEpisodes = (this.app && this.app.catSubView === "episodes");
         var disp = this.cardDisplay(it, inEpisodes);
         var pInfo = (!it.isShow && typeof Main !== "undefined" && Main && Main.cardProgressInfo && (inEpisodes || it.isVod || it.mediaType === "series" || it.mediaType === "movie"))
@@ -3462,14 +3468,7 @@ var UI = {
         var progHtml = (pInfo && pInfo.barHtml) ? pInfo.barHtml : "";
         var click = ' onclick="UI.catGridActivate(' + idx + ');" oncontextmenu="return UI.openCategoryCardDetails(' + idx + ', event);" onmouseenter="UI.hoverCategoryCard(' + idx + ');"';
         if (it.thumb || it.fallbackThumb) {
-            var mediaHtml = '<div class="mc-card-iconbg"></div>';
-            if (it.fallbackThumb && it.fallbackThumb !== it.thumb) {
-                mediaHtml += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(it.fallbackThumb) + '&quot;);"></div>';
-            }
-            if (it.thumb) {
-                mediaHtml += '<div class="mc-card-img"' + img + '></div>';
-            }
-            mediaHtml += '<div class="mc-card-shade"></div>' + adapt.probeHtml;
+            var mediaHtml = this.cardMediaHtml(it, adapt);
             return '<div id="catGridCard-' + idx + '" class="' + cls + '"' + dataLogo + click + '>' + mediaHtml +
                 badge + '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
                 '<div class="mc-card-sub">' + this.esc(sub) + '</div></div>' + progHtml + '</div>';
@@ -5195,14 +5194,7 @@ var UI = {
             var srDataLogo = rAdapt.canLogo ? ' data-canlogo="1"' : "";
             var img = "";
             if (r.thumb || r.fallbackThumb) {
-                img = '<div class="mc-card-iconbg"></div>';
-                if (r.fallbackThumb && r.fallbackThumb !== r.thumb) {
-                    img += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(r.fallbackThumb) + '&quot;);"></div>';
-                }
-                if (r.thumb) {
-                    img += '<div class="mc-card-img" style="background-image:url(&quot;' + this.esc(r.thumb) + '&quot;);"></div>';
-                }
-                img += '<div class="mc-card-shade"></div>' + rAdapt.probeHtml;
+                img = this.cardMediaHtml({ thumb: r.thumb || "", fallbackThumb: r.fallbackThumb || "" }, rAdapt);
             } else {
                 img = '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic(r.icon) + '</div>';
             }

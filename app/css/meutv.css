@@ -2318,13 +2318,35 @@ html, body {
     color: #0B0E14;
 }
 
-/* Adaptive Card Geometry (Landscape Live TV/YT vs Vertical Poster Movies/Series/Animes) */
+/* Adaptive Card Geometry (Landscape Live TV/YT vs Real-Aspect Portrait Movies/Series) */
 .mc-card-probe {
     position: absolute;
     width: 1px;
     height: 1px;
     opacity: 0;
     pointer-events: none;
+}
+.mc-card-amb {
+    display: none;
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    background-color: #11151E;
+    background-repeat: no-repeat;
+    background-position: center center;
+    background-size: cover;
+    -webkit-filter: blur(8px) brightness(0.45);
+    filter: blur(8px) brightness(0.45);
+    -webkit-transform: scale(1.12);
+    transform: scale(1.12);
+}
+
+/* Portrait rows MUST expand section height in layout flow so they never overlap rows below */
+.mc-hrow.mc-hrow-portrait {
+    height: 244px;
+    margin: 0 0 12px 0;
 }
 
 /* 5-column vertical poster grid & 5-card portrait rail rows */
@@ -2362,80 +2384,22 @@ html, body {
     line-height: 214px;
 }
 
-/* Rare wide landscape thumb inside a vertical portrait slot: keep full 16:9 width above text */
-.mc-app-grid.mc-grid-portrait .mc-card.mc-fit-landscape-top .mc-card-img,
-.mc-hrow.mc-hrow-portrait .mc-card.mc-fit-landscape-top .mc-card-img {
-    height: 112px;
-    background-size: cover;
+/* Minority mismatched-aspect card (portrait cover in horiz card, or landscape ep inside portrait card):
+   keep full card size with soft ambient backdrop + crisp uncropped contain instead of half-blank cards */
+.mc-card.mc-fit-ambient-contain .mc-card-amb,
+.mc-sr-card.mc-fit-ambient-contain .mc-card-amb {
+    display: block;
+}
+.mc-card.mc-fit-ambient-contain .mc-card-img,
+.mc-sr-card.mc-fit-ambient-contain .mc-card-img {
+    background-color: transparent;
+    background-repeat: no-repeat;
     background-position: center center;
+    background-size: contain;
 }
-.mc-app-grid.mc-grid-portrait .mc-card.mc-fit-landscape-top .mc-card-shade,
-.mc-hrow.mc-hrow-portrait .mc-card.mc-fit-landscape-top .mc-card-shade {
-    height: 120px;
-}
-
-/* Vertical poster rendered inside a horizontal/mixed card (Search, Continuar, Favoritos): 2:3 split poster */
-.mc-card.mc-fit-portrait-split .mc-card-img,
-.mc-card.mc-fit-portrait-split .mc-card-iconbg {
-    width: 72px;
-    height: 106px;
-    border-right: 1px solid #232B3B;
-}
-.mc-sr-card.mc-fit-portrait-split .mc-card-img,
-.mc-sr-card.mc-fit-portrait-split .mc-card-iconbg {
-    width: 68px;
-    height: 106px;
-    border-right: 1px solid #232B3B;
-}
-.mc-card.mc-fit-portrait-split .mc-card-shade,
-.mc-sr-card.mc-fit-portrait-split .mc-card-shade {
-    display: none;
-}
-.mc-card.mc-fit-portrait-split .mc-card-text {
-    left: 78px;
-    right: 7px;
-    bottom: 8px;
-}
-.mc-sr-card.mc-fit-portrait-split .mc-card-text {
-    left: 74px;
-    right: 6px;
-    bottom: 8px;
-}
-.mc-card.mc-fit-portrait-split.has-prog .mc-card-text,
-.mc-sr-card.mc-fit-portrait-split.has-prog .mc-card-text {
-    bottom: 12px;
-}
-.mc-card.mc-fit-portrait-split .mc-card-prog,
-.mc-sr-card.mc-fit-portrait-split .mc-card-prog {
-    left: 76px;
-    right: 7px;
-}
-.mc-card.mc-fit-portrait-split .mc-card-badge:not(.dur) {
-    left: 78px;
-    top: 7px;
-    max-width: 110px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.mc-sr-card.mc-fit-portrait-split .mc-sr-badge {
-    left: 74px;
-    top: 7px;
-    max-width: 79px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.mc-card.mc-fit-portrait-split .mc-card-badge.dur,
-.mc-sr-card.mc-fit-portrait-split .mc-card-badge.dur {
-    left: auto;
-    right: 6px;
-    top: 25px;
-}
-.mc-card.mc-fit-portrait-split .mc-card-info-btn,
-.mc-sr-card.mc-fit-portrait-split .mc-card-info-btn {
-    right: 6px;
-    top: 26px;
+.mc-app-grid.mc-grid-portrait .mc-card.mc-fit-ambient-contain .mc-card-img,
+.mc-hrow.mc-hrow-portrait .mc-card.mc-fit-ambient-contain .mc-card-img {
+    background-position: center 28%;
 }
 
 /* Wide channel banner logo inside a horizontal card: letterbox contain cleanly without slicing sides */
