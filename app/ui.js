@@ -751,6 +751,9 @@ var UI = {
         if (cw.length) {
             rows.push(carry({ id: "continuar", title: "Continuar assistindo", kind: "local", unit: "títulos", items: cw, loaded: true, loading: false, total: cw.length, offset: 0 }));
         }
+        if (this.proxyReady) {
+            rows.push({ id: "rec_similar", title: "Recomendados para você", kind: "iptv_similar", unit: "títulos", items: [], loaded: false, loading: false, total: 0, offset: 0 });
+        }
         var favs = (this.home.favDeduplicated && this.home.favDeduplicated.length)
             ? this.home.favDeduplicated
             : this.mapFavs(this.home.favorites || []);
@@ -876,21 +879,25 @@ var UI = {
     },
 
     categoryGridCols: function() {
-        return this.isCategoryPortraitMode() ? 5 : 4;
+        return this.isCategoryPortraitMode() ? 6 : 4;
+    },
+
+    categoryRowGap: function() {
+        return this.isCategoryPortraitMode() ? 8 : 10;
     },
 
     categoryRowHeight: function() {
-        return this.isCategoryPortraitMode() ? 224 : 118;
+        return this.isCategoryPortraitMode() ? 176 : 118;
     },
 
     categoryCardHeight: function() {
-        return this.isCategoryPortraitMode() ? 214 : 108;
+        return this.isCategoryPortraitMode() ? 168 : 108;
     },
 
     isRowPortraitMode: function(row) {
         if (!row) return false;
-        // Home rows (Continuar assistindo / Canais / YT / Arquivos) remain uniform horizontal shelves.
-        if (row.kind === "local" || row.kind === "morecats") return false;
+        // Home rows (Continuar assistindo / Recomendados / Canais / YT / Arquivos) remain uniform horizontal shelves.
+        if (row.kind === "local" || row.kind === "morecats" || row.kind === "iptv_similar") return false;
         return this.isPortraitCategory(row.query || row.title || "", row.items || []);
     },
 
@@ -967,18 +974,25 @@ var UI = {
             iconName = "folder";
         }
         var title = it.isContinueCard ? (it.showTitle || disp.title || "Sem título") : (disp.title || "Sem título");
-        var sub = it.isContinueCard ? (it.continueSub || disp.sub || "") : (disp.sub || "");
+        var sub = it.isContinueCard
+            ? (it.continueSub || disp.sub || "")
+            : ((it.sharedTags && it.sharedTags.length)
+                ? (it.sharedTags.slice(0, 2).join(" • ") + (it.episodesCount ? (" • " + it.episodesCount + " eps") : (it.year ? (" • " + it.year) : "")))
+                : (disp.sub || ""));
         var progHtml = (it.progressPct > 0)
             ? ('<div class="mc-card-prog"><div class="mc-card-prog-fill" style="width:' + Math.min(100, it.progressPct) + '%;"></div></div>')
             : "";
         var click = ' onclick="UI.activateHomeRowCard(' + rowIdx + ',' + itemIdx + ');"';
+        var ctx = (it.source === "iptv" || (it.kind === "direct_ts" && it.source !== "files"))
+            ? (' oncontextmenu="return UI.openHomeCardDetails(' + rowIdx + ',' + itemIdx + ',event);"')
+            : "";
         if (it.thumb || it.fallbackThumb) {
             var mediaHtml = this.cardMediaHtml(it, adapt);
-            return '<div id="' + id + '" class="' + cls + '"' + dataLogo + click + '>' + mediaHtml +
+            return '<div id="' + id + '" class="' + cls + '"' + dataLogo + click + ctx + '>' + mediaHtml +
                 badge + '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
                 '<div class="mc-card-sub">' + this.esc(sub) + '</div></div>' + progHtml + '</div>';
         }
-        return '<div id="' + id + '" class="' + cls + ' mc-card-textonly"' + click + '>' +
+        return '<div id="' + id + '" class="' + cls + ' mc-card-textonly"' + click + ctx + '>' +
             '<div class="mc-card-iconbg"></div><div class="mc-card-icon">' + this.ic(iconName) + '</div>' +
             (it.duration ? ('<span class="mc-card-dur">' + this.esc(it.duration) + '</span>') : badge) +
             '<div class="mc-card-text"><div class="mc-card-title">' + this.esc(title) + '</div>' +
@@ -1046,34 +1060,83 @@ var UI = {
         if (right) right.className = "mc-arrow mc-arrow-r" + ((row.offset || 0) + cols >= (row.items ? row.items.length : 0) ? " off" : "");
     },
 
+    mapSimilarItems: function(list) {
+        var out = [];
+        if (!list || !list.length) return out;
+        for (var i = 0; i < list.length; i++) {
+            var raw = list[i];
+            if (!raw) continue;
+            var card = null;
+            if (raw.isShow) {
+                card = this.formatSeriesShowCard(raw, raw.group || "");
+                card.mediaType = raw.mediaType || "series";
+            } else if (window.Main && Main.mapIptvArray) {
+                var arr = Main.mapIptvArray([raw]);
+                card = arr && arr[0] ? arr[0] : null;
+                if (card) {
+                    if (!card.title && raw.title) card.title = raw.title;
+                    if (raw.mediaType === "movie") card.isVod = true;
+                }
+            }
+            if (!card) continue;
+            card.sharedTags = (raw.sharedTags && raw.sharedTags.length) ? raw.sharedTags : [];
+            out.push(card);
+        }
+        return out;
+    },
+
+    openHomeCardDetails: function(rowIdx, itemIdx, ev) {
+        if (ev) {
+            if (ev.preventDefault) ev.preventDefault();
+            if (ev.stopPropagation) ev.stopPropagation();
+            ev.cancelBubble = true;
+        }
+        var row = (this.home.rows || [])[rowIdx];
+        var it = (row && row.items) ? row.items[itemIdx] : null;
+        if (!it || it.isSeeAll || ((it.source !== "iptv") && (it.kind !== "direct_ts")) || it.source === "files") return false;
+        this.home.rowIdx = rowIdx;
+        this.home.cardIdx = itemIdx;
+        this.focusArea = "homeRail";
+        this.openItemDetails(it);
+        return false;
+    },
+
     ensureHomeRow: function(idx) {
         var rows = this.home.rows || [];
         var row = rows[idx];
-        if (!row || row.kind !== "iptv" || row.loaded || row.loading) return;
+        if (!row || (row.kind !== "iptv" && row.kind !== "iptv_similar") || row.loaded || row.loading) return;
         var self = this;
         row.loading = true;
         this.renderHomeRow(idx);
-        var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=40&_t=" + new Date().getTime();
-        if (row.query) url += "&cat=" + encodeURIComponent(row.query);
+        var isSim = (row.kind === "iptv_similar");
+        var url = isSim
+            ? (PROXY_URL + "/api/iptv/similar?mode=home&limit=16&_t=" + new Date().getTime())
+            : (PROXY_URL + "/api/iptv/channels?compact=1&limit=40&_t=" + new Date().getTime());
+        if (!isSim && row.query) url += "&cat=" + encodeURIComponent(row.query);
         Main.xhrGet(url, function(st, txt) {
+            var curIdx = -1;
+            for (var ci = 0; ci < (self.home.rows || []).length; ci++) {
+                if (self.home.rows[ci] === row) { curIdx = ci; break; }
+            }
             row.loading = false;
             row.loaded = true;
             if (st === 200) {
                 try {
                     var d = JSON.parse(txt) || {};
-                    row.items = Main.mapIptvArray(d.channels || []);
-                    row.total = (typeof d.total === "number") ? d.total : row.items.length;
+                    if (isSim) {
+                        row.items = self.mapSimilarItems(d.items || []);
+                        row.total = row.items.length;
+                    } else {
+                        row.items = Main.mapIptvArray(d.channels || []);
+                        row.total = (typeof d.total === "number") ? d.total : row.items.length;
+                    }
                 } catch (e) { row.items = []; }
             }
             if (!row.items || !row.items.length) {
-                var at = -1;
-                for (var i = 0; i < self.home.rows.length; i++) {
-                    if (self.home.rows[i] === row) { at = i; break; }
-                }
-                if (at !== -1) {
-                    self.home.rows.splice(at, 1);
-                    if (at < self.home.rowIdx) self.home.rowIdx--;
-                    else if (at === self.home.rowIdx) {
+                if (curIdx !== -1) {
+                    self.home.rows.splice(curIdx, 1);
+                    if (curIdx < self.home.rowIdx) self.home.rowIdx--;
+                    else if (curIdx === self.home.rowIdx) {
                         if (self.home.rowIdx >= self.home.rows.length) self.home.rowIdx = Math.max(0, self.home.rows.length - 1);
                         self.home.cardIdx = 0;
                     }
@@ -1084,7 +1147,8 @@ var UI = {
                 }
                 return;
             }
-            var focused = (self.focusArea === "homeRail" && self.home.rowIdx === idx);
+            if (curIdx === -1) return;
+            var focused = (self.focusArea === "homeRail" && self.home.rowIdx === curIdx);
             if (focused) {
                 var fCols = self.homeRowCols(row);
                 if (self.home.cardIdx >= row.items.length) self.home.cardIdx = row.items.length - 1;
@@ -1094,7 +1158,7 @@ var UI = {
                 if (self.home.cardIdx > off + fCols - 1) row.offset = self.home.cardIdx - (fCols - 1);
                 self.setHomeHeroItem(row.items[self.home.cardIdx]);
             }
-            self.renderHomeRow(idx);
+            self.renderHomeRow(curIdx);
             if (focused) self.refreshFocus();
         });
     },
@@ -1127,6 +1191,10 @@ var UI = {
         var it = row.items[itemIdx];
         if (it.isSeeAll) {
             this.openApp(it.seeAllTab);
+            return;
+        }
+        if (it.isShow) {
+            this.openShowByTitle(it.showKey || it.title, it.group || "");
             return;
         }
         if (it.isContinueCard && (it.openShowOnActivate || !it.streamUrl)) {
@@ -1282,6 +1350,7 @@ var UI = {
         this.renderHomeRows();
         this.ensureHomeRow(0);
         this.ensureHomeRow(1);
+        this.ensureHomeRow(2);
         this.updateHomeScroll();
         this.refreshFocus();
     },
@@ -1543,6 +1612,7 @@ var UI = {
         this.renderHomeRows();
         this.ensureHomeRow(0);
         this.ensureHomeRow(1);
+        this.ensureHomeRow(2);
     },
 
     pageHomeRail: function(dir) {
@@ -2037,7 +2107,8 @@ var UI = {
 
     formatSeriesShowCard: function(s, catName) {
         s = s || {};
-        var title = s.title || "";
+        var title = s.title || s.name || "";
+        var showKey = s.showKey || title;
         var count = parseInt(s.count, 10) || 0;
         var epEst = parseInt(s.episodesCount, 10) || 0;
         var logo = s.logo || "";
@@ -2055,13 +2126,15 @@ var UI = {
             stub: !!s.stub,
             sub: subLbl,
             isShow: true,
-            showKey: title,
+            showKey: showKey,
             rating: s.rating || 0,
             year: s.year || 0,
             tmdbGenre: s.tmdbGenre || "",
             plot: s.plot || "",
             trailerId: s.trailerId || "",
             backdrop: bdrop ? (/^https?:\/\//i.test(bdrop) ? bdrop : ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + bdrop) : (PROXY_URL + bdrop))) : "",
+            sharedTags: (s.sharedTags && s.sharedTags.length) ? s.sharedTags : [],
+            mediaType: s.mediaType || "series",
             source: "iptv",
             kind: "direct_ts",
             thumb: logo ? (/^https?:\/\//i.test(logo) ? logo : ((window.Main && Main.withSessionUrl) ? Main.withSessionUrl(PROXY_URL + logo) : (PROXY_URL + logo))) : "",
@@ -2191,10 +2264,11 @@ var UI = {
         var items = this.visibleCatItems();
         var cols = this.categoryGridCols ? this.categoryGridCols() : 4;
         var rowH = this.categoryRowHeight ? this.categoryRowHeight() : 118;
+        var rowGap = this.categoryRowGap ? this.categoryRowGap() : 10;
         var totalRows = Math.ceil(items.length / cols);
         if (totalRows <= 0) return 140;
         var hasFooter = !!(this.hasCategoryFooterBanner && this.hasCategoryFooterBanner());
-        return 3 + (totalRows * rowH - (hasFooter ? 0 : 10)) + (hasFooter ? 40 : 0) + 20;
+        return 3 + (totalRows * rowH - (hasFooter ? 0 : rowGap)) + (hasFooter ? 40 : 0) + 20;
     },
 
     syncCategoryBarLayout: function() {
@@ -2820,7 +2894,7 @@ var UI = {
         var scroll = 0;
         if (this.focusArea === "appRows") {
             var sec = document.getElementById("appRowSec-" + this.app.rowIdx);
-            scroll = sec ? sec.offsetTop : (this.app.rowIdx * 148);
+            scroll = sec ? Math.max(0, sec.offsetTop - 6) : (this.app.rowIdx * 148);
         }
         if (scroll < 0) scroll = 0;
         if (scroll > max) scroll = max;
@@ -3022,8 +3096,13 @@ var UI = {
         var offset = reset ? 0 : this.app.catOffset;
         this.app.catLoading = true;
         if (reset) { this.app.catItems = []; this.app.catOffset = 0; this.renderCategoryGrid(); }
+        var isEps = (this.app.catSubView === "episodes");
         var filterQs = (window.Main && Main.buildIptvFilterQuery)
-            ? Main.buildIptvFilterQuery({ skipType: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true })
+            ? Main.buildIptvFilterQuery(
+                isEps
+                    ? { skipType: true, skipEpg: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true }
+                    : { skipType: true }
+            )
             : "";
         var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=20&offset=" + offset + "&_t=" + new Date().getTime() + filterQs;
         if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
@@ -3062,7 +3141,7 @@ var UI = {
         this.app.catShowLimit = 80;
         this.renderCategoryGrid();
         var filterQs = (window.Main && Main.buildIptvFilterQuery)
-            ? Main.buildIptvFilterQuery({ skipType: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true })
+            ? Main.buildIptvFilterQuery({ skipType: true, skipEpg: true })
             : "";
         var url = PROXY_URL + "/api/iptv/series?cat=" + encodeURIComponent(this.app.catName || "") +
             filterQs + "&_t=" + new Date().getTime();
@@ -3385,7 +3464,7 @@ var UI = {
         var headHtml = '<div class="mc-sec-head" style="margin:0;">' +
             '<span id="catBackBtn" onclick="UI.catBackAction();">' + backLabel + '</span>' +
             '<span id="catSearchBtn" onclick="UI.openCategorySearch();">Buscar</span>' +
-            (canDetails ? '<span id="catDetailsBtn" onclick="UI.openFocusedCategoryDetails();">Sinopse &amp; Trailer</span>' : '') +
+            (canDetails ? '<span id="catDetailsBtn" onclick="UI.openFocusedCategoryDetails();">Detalhes &amp; Similares</span>' : '') +
             '<span class="mc-sec-meta">' + this.esc(headTitle || "") + (totalShows ? " (" + totalShows + ")" : "") + '</span></div>';
 
         var html = "";
@@ -3416,7 +3495,7 @@ var UI = {
         var portrait = this.isCategoryPortraitMode();
         this._isGridCurrentlyPortrait = portrait;
         grid.className = portrait ? "mc-app-grid mc-grid-portrait" : "mc-app-grid";
-        var cols = portrait ? 5 : 4;
+        var cols = portrait ? 6 : 4;
         for (var i = 0; i < items.length; i += cols) {
             html += '<div class="mc-grid-row">';
             var rowEnd = Math.min(i + cols, items.length);
@@ -3534,7 +3613,7 @@ var UI = {
 
         return '<div class="mc-dock-head">' + headParts.join(" ") + '</div>' +
             '<div class="mc-dock-plot">' + this.esc(plotTxt) + '</div>' +
-            '<span class="mc-dock-btn" onclick="UI.openFocusedCategoryDetails();event.stopPropagation();">Sinopse &amp; Trailer</span>';
+            '<span class="mc-dock-btn" onclick="UI.openFocusedCategoryDetails();event.stopPropagation();">Detalhes &amp; Similares</span>';
     },
 
     updateCatFocusStrip: function() {
@@ -3633,7 +3712,7 @@ var UI = {
         var gridSec = document.getElementById("appGridSec");
         var items = this.visibleCatItems();
         var rowH = this.categoryRowHeight();
-        var cardH = this.categoryCardHeight();
+        var rowGap = this.categoryRowGap ? this.categoryRowGap() : 10;
         var cols = this.categoryGridCols();
         var fallbackViewH = this.categoryGridViewHeight ? this.categoryGridViewHeight() : 350;
         var viewH = (gridSec && gridSec.clientHeight > 0) ? gridSec.clientHeight : fallbackViewH;
@@ -3641,10 +3720,20 @@ var UI = {
         var domH = el.offsetHeight || el.scrollHeight || 0;
         var contentH = Math.max(domH, fallbackContentH);
         var max = Math.max(0, contentH - viewH);
+        var totalRows = Math.ceil(items.length / cols);
+        var visRows = Math.max(1, Math.floor((viewH - 3 + rowGap) / rowH));
         var focusedRow = Math.floor((this.app.cardIdx || 0) / cols);
-        var scroll = (this.focusArea === "catGrid")
-            ? (focusedRow * rowH - Math.max(0, Math.floor((viewH - cardH) / 2)))
-            : 0;
+        var scroll = 0;
+        if (this.focusArea === "catGrid" && totalRows > 0) {
+            var curTopRow = Math.max(0, Math.round((this.app.gridScrollY || 0) / rowH));
+            var topRow = curTopRow;
+            if (focusedRow < topRow) topRow = focusedRow;
+            else if (focusedRow >= topRow + visRows) topRow = focusedRow - visRows + 1;
+            var maxTopRow = Math.max(0, totalRows - visRows);
+            if (topRow > maxTopRow) topRow = maxTopRow;
+            scroll = topRow * rowH;
+            if (focusedRow >= totalRows - 1) scroll = max;
+        }
         if (scroll < 0) scroll = 0;
         if (scroll > max) scroll = max;
         this.app.gridScrollY = scroll;
@@ -6764,7 +6853,7 @@ var UI = {
 
         this.detailsData = {
             id: it.isShow ? "" : (it.id || ""),
-            kind: isSer ? "series" : (it.isVod ? "movie" : "live"),
+            kind: isSer ? "series" : ((it.isVod || it.mediaType === "movie") ? "movie" : "live"),
             title: disp.title || cleanTitle,
             sub: (disp.sub && disp.sub !== disp.title) ? disp.sub : (it.group || ""),
             showTitle: showKey,
@@ -6788,7 +6877,13 @@ var UI = {
             nextProgram: it.nextProgram || "",
             provider: (window.Main && Main.providerLabel) ? Main.providerLabel(it, it.streamUrl) : (it.provider || ""),
             mirrors: [],
-            mirrorIdx: -1
+            mirrorIdx: -1,
+            showSimilar: false,
+            similarLoaded: false,
+            similarLoading: false,
+            similarItems: [],
+            similarFocusIdx: -1,
+            similarError: ""
         };
         var modal = document.getElementById("detailsModal");
         if (modal) modal.style.display = "block";
@@ -6990,12 +7085,54 @@ var UI = {
         if (!plotTxt && d.nowProgram) {
             plotTxt = "Agora: " + d.nowProgram + (d.nextProgram ? (" | A seguir: " + d.nextProgram) : "");
         }
-        if (plotEl) plotEl.innerHTML = this.esc(plotTxt || "Sinopse indisponível para este título.");
+        if (plotEl) {
+            plotEl.innerHTML = this.esc(plotTxt || "Sinopse indisponível para este título.");
+            plotEl.style.display = d.showSimilar ? "none" : "";
+        }
 
         var crew = [];
         if (d.director) crew.push("Direção: " + d.director);
         if (d.cast) crew.push("Elenco: " + d.cast);
-        if (crewEl) crewEl.innerHTML = this.esc(crew.join("  •  "));
+        if (crewEl) {
+            crewEl.innerHTML = this.esc(crew.join("  •  "));
+            crewEl.style.display = d.showSimilar ? "none" : "";
+        }
+
+        var simMax = Math.min((d.similarItems || []).length, 6);
+        var gridFocused = !!(d.showSimilar && simMax > 0 && d.similarFocusIdx >= 0 && d.similarFocusIdx < simMax);
+        var simEl = document.getElementById("detailsSimilarWrap");
+        if (simEl) {
+            simEl.style.display = d.showSimilar ? "" : "none";
+            if (d.showSimilar) {
+                if (d.similarLoading) {
+                    simEl.innerHTML = '<div class="mc-det-sim-empty">Buscando títulos parecidos...</div>';
+                } else if (!simMax) {
+                    simEl.innerHTML = '<div class="mc-det-sim-empty">' + this.esc(d.similarError || "Nenhum título similar encontrado neste catálogo.") + '</div>';
+                } else {
+                    var sh = "";
+                    for (var si = 0; si < simMax; si++) {
+                        var sit = d.similarItems[si];
+                        var sImg = sit.thumb || sit.backdrop || "";
+                        var sMetaParts = [];
+                        if (sit.rating > 0) sMetaParts.push("&#9733; " + sit.rating);
+                        if (sit.year > 0) sMetaParts.push(String(sit.year));
+                        if (sit.episodesCount > 0) sMetaParts.push(sit.episodesCount + " eps");
+                        else if (sit.count > 0) sMetaParts.push(sit.count + " eps");
+                        var sTags = (sit.sharedTags && sit.sharedTags.length) ? sit.sharedTags.slice(0, 3).join(" • ") : (sit.tmdbGenre || sit.group || "");
+                        var sCls = "mc-det-sim-card" + ((si % 3 === 2) ? " last" : "") + ((gridFocused && si === d.similarFocusIdx) ? " focused" : "");
+                        var sTit = (window.Main && Main.cleanDisplayTitle) ? Main.cleanDisplayTitle(sit.title || "") : (sit.title || "");
+                        sh += '<div id="detailsSimCard-' + si + '" class="' + sCls + '" onclick="UI.openSimilarDetailsCard(' + si + ');">' +
+                            '<div class="mc-det-sim-thumb"' + (sImg ? (' style="background-image:url(&quot;' + this.esc(sImg) + '&quot;);"') : '') + '></div>' +
+                            '<div class="mc-det-sim-info">' +
+                            '<div class="mc-det-sim-title">' + this.esc(sTit) + '</div>' +
+                            '<div class="mc-det-sim-meta">' + (sMetaParts.length ? sMetaParts.join(" • ") : this.esc(sit.group || "")) + '</div>' +
+                            '<div class="mc-det-sim-tags">' + this.esc(sTags) + '</div>' +
+                            '</div></div>';
+                    }
+                    simEl.innerHTML = sh;
+                }
+            }
+        }
 
         var actions = [];
         var inPlayerSame = !!(window.Main && Main.view === "player" && Main.currentChannelMeta && this.detailsSourceItem && Main.currentChannelMeta.id === this.detailsSourceItem.id && !this.detailsSourceItem.isShow);
@@ -7011,6 +7148,13 @@ var UI = {
             label: playLabel,
             cls: "primary"
         });
+        if (d.kind === "series" || d.kind === "movie") {
+            actions.push({
+                id: "similar",
+                label: d.showSimilar ? "Ver sinopse" : "Similares",
+                cls: "similar"
+            });
+        }
         if (d.mirrors && d.mirrors.length > 1) {
             var mIdx = (d.mirrorIdx >= 0 && d.mirrorIdx < d.mirrors.length) ? d.mirrorIdx : 0;
             var curProvLbl = d.provider || (d.mirrors[mIdx] && d.mirrors[mIdx].provider) || "auto";
@@ -7042,7 +7186,7 @@ var UI = {
             var ah = "";
             for (var ai = 0; ai < actions.length; ai++) {
                 var act = actions[ai];
-                var acls = "mc-det-btn" + (act.cls ? (" " + act.cls) : "") + (ai === this.detailsBtnIdx ? " focused" : "");
+                var acls = "mc-det-btn" + (act.cls ? (" " + act.cls) : "") + ((ai === this.detailsBtnIdx && !gridFocused) ? " focused" : "");
                 ah += '<span id="detailsAct-' + ai + '" class="' + acls + '" onclick="UI.activateDetailsAction(' + ai + ');">' + this.esc(act.label) + '</span>';
             }
             actEl.innerHTML = ah;
@@ -7118,6 +7262,18 @@ var UI = {
             }
             return;
         }
+        if (act.id === "similar" && d) {
+            d.showSimilar = !d.showSimilar;
+            if (!d.showSimilar) {
+                d.similarFocusIdx = -1;
+                this.renderDetailsModal();
+            } else if (!d.similarLoaded && !d.similarLoading) {
+                this.loadDetailsSimilar();
+            } else {
+                this.renderDetailsModal();
+            }
+            return;
+        }
         if (act.id === "switch_provider") {
             this.cycleDetailsMirror();
             return;
@@ -7141,18 +7297,88 @@ var UI = {
         }
     },
 
+    loadDetailsSimilar: function() {
+        var d = this.detailsData;
+        if (!d || d.similarLoading) return;
+        if (!window.Main || !Main.xhrGet) return;
+        var self = this;
+        var detRef = d;
+        var seq = this.detailsSeq;
+        d.similarLoading = true;
+        d.similarError = "";
+        this.renderDetailsModal();
+        var qs = ["limit=12"];
+        if (d.id) qs.push("id=" + encodeURIComponent(d.id));
+        if (d.showTitle || d.title) qs.push("show=" + encodeURIComponent(d.showTitle || d.title));
+        if (d.group) qs.push("cat=" + encodeURIComponent(d.group));
+        qs.push("kind=" + encodeURIComponent(d.kind || "series"));
+        Main.xhrGet(PROXY_URL + "/api/iptv/similar?" + qs.join("&") + "&_t=" + (new Date().getTime()), function(st, txt) {
+            if (seq !== self.detailsSeq || self.detailsData !== detRef) return;
+            detRef.similarLoading = false;
+            detRef.similarLoaded = true;
+            detRef.similarItems = [];
+            if (st === 200) {
+                try {
+                    var res = JSON.parse(txt) || {};
+                    detRef.similarItems = self.mapSimilarItems(res.items || []);
+                } catch (e) {
+                    detRef.similarError = "Erro ao carregar recomendações.";
+                }
+            } else {
+                detRef.similarError = "Falha ao buscar similares.";
+            }
+            self.renderDetailsModal();
+        });
+    },
+
+    openSimilarDetailsCard: function(idx) {
+        var d = this.detailsData;
+        var it = (d && d.similarItems) ? d.similarItems[idx] : null;
+        if (!it) return;
+        this.openItemDetails(it);
+    },
+
     closeDetails: function() {
         this.detailsOpen = false;
         this.detailsSeq++;
         this.stopDetailsTrailer("");
         var modal = document.getElementById("detailsModal");
         if (modal) modal.style.display = "none";
+        var simEl = document.getElementById("detailsSimilarWrap");
+        if (simEl) simEl.style.display = "none";
+        var plotEl = document.getElementById("detailsPlot");
+        if (plotEl) plotEl.style.display = "";
+        var crewEl = document.getElementById("detailsCrew");
+        if (crewEl) crewEl.style.display = "";
         this.refreshFocus();
         if (this.screen === "home") this.startHomeLive();
     },
 
     handleDetailsKey: function(l, r, u, d, enter, ret, exit) {
         if (ret || exit) { this.closeDetails(); return false; }
+        var dd = this.detailsData;
+        var simMax = (dd && dd.showSimilar && dd.similarItems) ? Math.min(dd.similarItems.length, 6) : 0;
+        if (dd && dd.showSimilar && simMax > 0) {
+            if (dd.similarFocusIdx >= 0 && dd.similarFocusIdx < simMax) {
+                if (l && dd.similarFocusIdx > 0) dd.similarFocusIdx--;
+                else if (r && dd.similarFocusIdx < simMax - 1) dd.similarFocusIdx++;
+                else if (u && dd.similarFocusIdx >= 3) dd.similarFocusIdx -= 3;
+                else if (d) {
+                    if (dd.similarFocusIdx + 3 < simMax) dd.similarFocusIdx += 3;
+                    else dd.similarFocusIdx = -1;
+                } else if (enter) {
+                    this.openSimilarDetailsCard(dd.similarFocusIdx);
+                    return false;
+                }
+                this.renderDetailsModal();
+                return false;
+            }
+            if (u) {
+                dd.similarFocusIdx = 0;
+                this.renderDetailsModal();
+                return false;
+            }
+        }
         var n = (this.detailsActions || []).length;
         if (!n) return false;
         if (l) this.detailsBtnIdx = (this.detailsBtnIdx + n - 1) % n;

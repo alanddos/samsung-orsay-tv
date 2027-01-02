@@ -1302,6 +1302,65 @@ def iptv_item_details():
     return jsonify(data), 200
 
 
+@iptv_bp.route("/similar", methods=["GET"])
+def iptv_similar():
+    """Recommend similar playable titles based on a show/movie or user watch history."""
+    if not _catalog_enabled():
+        return jsonify({"ok": True, "items": [], "seeds": []}), 200
+    mode = (request.args.get("mode") or "").strip().lower()
+    show_title = (request.args.get("show") or "").strip()
+    item_id = (request.args.get("id") or "").strip()
+    kind = (request.args.get("kind") or "").strip().lower()
+    category = (request.args.get("cat") or "").strip()
+    try:
+        limit = min(30, max(1, int(request.args.get("limit", "12") or 12)))
+    except (TypeError, ValueError):
+        limit = 12
+
+    seed_titles: List[str] = []
+    exclude_titles: List[str] = []
+    if mode == "home":
+        device_id = device_from_request(request)
+        watch_map = get_watch_map(device_id)
+        completed_map = get_completed(device_id)
+        ranked_watched = sorted(
+            watch_map.items(),
+            key=lambda kv: (-int(kv[1].get("watch_sec") or 0), -int(kv[1].get("last_at") or 0)),
+        )
+        seen_seed_norm: set = set()
+        for cid, entry in ranked_watched:
+            nm = str(entry.get("name") or "").strip()
+            sk = catalog_db.series_show_key(nm) or nm
+            nk = catalog_db._strip_mirror_prefix(catalog_db.norm_text(sk))
+            if nk and nk not in seen_seed_norm:
+                exclude_titles.append(sk)
+                if len(seed_titles) < 6:
+                    seed_titles.append(sk)
+                    seen_seed_norm.add(nk)
+        for _ck, cent in (completed_map or {}).items():
+            cnm = str((cent or {}).get("t") or (cent or {}).get("name") or "").strip()
+            csk = catalog_db.series_show_key(cnm) or cnm
+            if csk:
+                exclude_titles.append(csk)
+                cnk = catalog_db._strip_mirror_prefix(catalog_db.norm_text(csk))
+                if cnk and cnk not in seen_seed_norm and len(seed_titles) < 6:
+                    seed_titles.append(csk)
+                    seen_seed_norm.add(cnk)
+        if not seed_titles:
+            return jsonify({"ok": True, "items": [], "seeds": []}), 200
+
+    items = catalog_db.find_similar_items(
+        show_title=show_title,
+        item_id=item_id,
+        kind=kind,
+        category=category,
+        seed_titles=seed_titles,
+        exclude_titles=exclude_titles,
+        limit=limit,
+    )
+    return jsonify({"ok": True, "items": items, "seeds": seed_titles or ([show_title] if show_title else [])}), 200
+
+
 @iptv_bp.route("/playlist", methods=["POST"])
 def add_playlist():
     """Save and immediately validate/cache an M3U playlist URL or raw M3U text."""

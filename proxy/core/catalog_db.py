@@ -4931,6 +4931,486 @@ def find_show_sample_candidates(
     return ordered[:limit]
 
 
+_SIMILAR_GENERIC_GENRES = {"animacao", "animação"}
+_SIMILAR_BROAD_GENRES = {
+    "acao", "ação", "aventura", "fantasia", "comedia", "comédia",
+    "drama", "ficcao", "ficção", "romance",
+}
+_SIMILAR_THEME_PATTERNS: Tuple[Tuple[str, str, re.Pattern], ...] = (
+    ("dungeon", "Dungeon", re.compile(r"\b(?:dungeon|masmorra\w*|labirinto\w*|calabou[cç]o)\b", re.I)),
+    ("vrmmo", "VRMMO", re.compile(r"\b(?:mmorpg|vrmmo\w*|realidade virtual|videogame)\b", re.I)),
+    ("isekai", "Outro Mundo", re.compile(r"\b(?:outro mundo|reencarn\w*|universo paralelo|mundo de fantasia)\b", re.I)),
+    ("demon", "Rei Demônio", re.compile(r"\b(?:lorde dem[oô]nio|rei dem[oô]nio|maou|dem[oô]nio\w*)\b", re.I)),
+    ("level", "Níveis & Skills", re.compile(r"\b(?:n[ií]vel|level|guilda|aventureir\w*|invocad[oa]|status)\b", re.I)),
+    ("magic", "Magia", re.compile(r"\b(?:magia|feiti[cç]\w*|m[aá]gic[oa]|academia de magia)\b", re.I)),
+)
+
+
+def _similar_tag_weight(tag: str) -> float:
+    nt = norm_text(tag)
+    if not nt:
+        return 0.0
+    if nt in _SIMILAR_GENERIC_GENRES:
+        return 0.3
+    if nt in _SIMILAR_BROAD_GENRES:
+        return 1.4
+    return 3.8
+
+
+def _similar_theme_keys(title: str, plot: str) -> Dict[str, str]:
+    blob = f"{title or ''} {plot or ''}"
+    found: Dict[str, str] = {}
+    for tkey, label, pat in _SIMILAR_THEME_PATTERNS:
+        if pat.search(blob):
+            found[tkey] = label
+    return found
+
+
+_SIM_STRIP_TAG_RE = re.compile(r"\s*(?:\(\d{4}\)|\[[^\]]+\])", re.I)
+
+
+def _similar_clean_key(title: str, is_show: bool = False) -> str:
+    raw = str(title or "").strip()
+    if not raw:
+        return ""
+    base = series_show_key(raw) or raw if is_show else _SIM_STRIP_TAG_RE.sub("", raw)
+    return _strip_mirror_prefix(norm_text(base or raw))
+
+
+def find_similar_items(
+    *,
+    show_title: str = "",
+    item_id: str = "",
+    kind: str = "",
+    category: str = "",
+    seed_titles: Sequence[str] = (),
+    exclude_titles: Sequence[str] = (),
+    limit: int = 12,
+    path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Recommend similar playable catalog titles scored by shared sub-genres and plot themes."""
+    if not db_exists(path):
+        return []
+    ensure_schema(path)
+    want_limit = max(1, min(30, int(limit or 12)))
+    raw_seeds = [str(s).strip() for s in seed_titles if str(s or "").strip()]
+    if show_title and show_title.strip():
+        raw_seeds.insert(0, show_title.strip())
+
+    excluded_ids: set = set()
+    if item_id and item_id.strip():
+        excluded_ids.add(item_id.strip())
+
+    excluded_cleans: set = set()
+    for ex in list(raw_seeds) + [str(e).strip() for e in exclude_titles if str(e or "").strip()]:
+        for is_s in (True, False):
+            c_ex = _similar_clean_key(ex, is_show=is_s)
+            if c_ex:
+                excluded_cleans.add(c_ex)
+
+    seed_rm_rows: List[Dict[str, Any]] = []
+    lookup_keys: List[str] = []
+    if item_id:
+        lookup_keys.extend([f"ep:{item_id}", f"vod:{item_id}"])
+    for st in raw_seeds:
+        sk = rich_meta_show_key(st)
+        if sk:
+            lookup_keys.append(sk)
+        vc = rich_meta_item_key(st, "movie")
+        if vc:
+            lookup_keys.append(vc)
+    rm_hit_map = get_rich_meta_map(lookup_keys, path=path) if lookup_keys else {}
+    for k in lookup_keys:
+        if k in rm_hit_map:
+            seed_rm_rows.append(rm_hit_map[k])
+
+    seed_channel_genres: List[str] = []
+    seed_channel_cats: List[str] = []
+    if category and category.strip():
+        seed_channel_cats.append(category.strip())
+    with _connect(path) as conn:
+        seed_ch_rows: List[sqlite3.Row] = []
+        if item_id and item_id.strip():
+            sr = conn.execute(
+                "SELECT id, name, group_name, genre, media_type FROM channels WHERE id=? LIMIT 1",
+                (item_id.strip(),),
+            ).fetchone()
+            if sr:
+                seed_ch_rows.append(sr)
+        for st in raw_seeds[:4]:
+            sn = norm_text(st)
+            if not sn:
+                continue
+            hi_s = _prefix_upper_bound(sn)
+            if not hi_s:
+                continue
+            sr2 = conn.execute(
+                "SELECT id, name, group_name, genre, media_type FROM channels WHERE active=1 AND name_norm >= ? AND name_norm < ? LIMIT 2",
+                (sn, hi_s),
+            ).fetchall()
+            seed_ch_rows.extend(sr2)
+        for sr in seed_ch_rows:
+            sid = str(sr["id"] or "").strip()
+            if sid:
+                excluded_ids.add(sid)
+            sname = str(sr["name"] or "").strip()
+            if sname:
+                for is_s in (True, False):
+                    cs = _similar_clean_key(sname, is_show=is_s)
+                    if cs:
+                        excluded_cleans.add(cs)
+            sgrp = str(sr["group_name"] or "").strip()
+            if sgrp and sgrp not in seed_channel_cats:
+                seed_channel_cats.append(sgrp)
+            sgen = str(sr["genre"] or "").strip()
+            if sgen and sgen not in seed_channel_genres:
+                seed_channel_genres.append(sgen)
+
+    seed_genre_weights: Dict[str, Tuple[str, float]] = {}
+    seed_themes: Dict[str, str] = {}
+    seed_kinds: set = set()
+    if kind in ("series", "movie"):
+        seed_kinds.add(kind)
+
+    for srm in seed_rm_rows:
+        sk = str(srm.get("kind") or "").lower()
+        if sk in ("series", "movie"):
+            seed_kinds.add(sk)
+        srm_title = str(srm.get("title") or "").strip()
+        if srm_title:
+            for is_s in (True, False):
+                cs = _similar_clean_key(srm_title, is_show=is_s)
+                if cs:
+                    excluded_cleans.add(cs)
+        for tok in _show_genre_tokens(srm):
+            ntok = norm_text(tok)
+            if not ntok:
+                continue
+            w = _similar_tag_weight(tok)
+            prev = seed_genre_weights.get(ntok)
+            if prev is None or w > prev[1]:
+                seed_genre_weights[ntok] = (tok, w)
+        seed_themes.update(_similar_theme_keys(srm_title, srm.get("plot") or ""))
+
+    for sg in seed_channel_genres:
+        clean_sg = re.sub(r"plus$", "", sg.strip(), flags=re.I).strip()
+        if clean_sg and norm_text(clean_sg) not in ("lancamentos", "legendados", "nacionais", "4k", "uhd", "uhd 4k", "cinema", "pedidos"):
+            ntok = norm_text(clean_sg)
+            if ntok and ntok not in seed_genre_weights:
+                seed_genre_weights[ntok] = (clean_sg, _similar_tag_weight(clean_sg))
+
+    if not seed_genre_weights and not seed_themes:
+        for st in raw_seeds:
+            seed_themes.update(_similar_theme_keys(st, ""))
+    if not seed_genre_weights and not seed_themes and not seed_channel_cats:
+        return []
+
+    if seed_kinds == {"movie"}:
+        key_filter_sql = "key LIKE 'vod:%'"
+    elif seed_kinds == {"series"} or not seed_kinds:
+        key_filter_sql = "key LIKE 'show:%'"
+    else:
+        key_filter_sql = "(key LIKE 'show:%' OR key LIKE 'vod:%')"
+
+    dead = set(get_dead_hosts(path))
+    dead_vod = get_dead_vod_hosts_by_scope(path)
+    dead |= set(dead_vod.get("series") or ()) | set(dead_vod.get("vod") or ())
+    cat_low = norm_text(category)
+    prefer_anime = any(k in cat_low for k in ("anime", "crunch"))
+    seed_is_adult = any("adult" in norm_text(c) or "xxx" in norm_text(c) for c in seed_channel_cats + seed_channel_genres)
+
+    scored_candidates: List[Tuple[float, Dict[str, Any], List[str]]] = []
+    seen_cand_clean: set = set()
+    results: List[Dict[str, Any]] = []
+
+    with _connect(path) as conn:
+        if seed_genre_weights or seed_themes:
+            rm_rows = conn.execute(
+                f"""
+                SELECT * FROM rich_meta
+                WHERE {key_filter_sql}
+                  AND (genre <> '' OR plot <> '')
+                ORDER BY rating DESC, year DESC
+                LIMIT 2800
+                """
+            ).fetchall()
+
+            for row in rm_rows:
+                r = _format_rich_meta_row(row)
+                rkey = str(row["key"] or "")
+                raw_title = str(r.get("title") or "")
+                if not raw_title:
+                    continue
+                is_show_row = rkey.startswith("show:")
+                if not is_show_row and rkey[4:] in excluded_ids:
+                    continue
+                c_clean = _similar_clean_key(raw_title, is_show=is_show_row)
+                if not c_clean or c_clean in excluded_cleans or c_clean in seen_cand_clean:
+                    continue
+
+                cand_tokens = _show_genre_tokens(r)
+                cand_norm_toks = {norm_text(t): t for t in cand_tokens if norm_text(t)}
+                tag_score = 0.0
+                shared_labels: List[Tuple[float, str]] = []
+                for ntok, (orig_label, w) in seed_genre_weights.items():
+                    if ntok in cand_norm_toks:
+                        tag_score += w
+                        if w >= 1.0:
+                            shared_labels.append((w, orig_label))
+
+                cand_themes = _similar_theme_keys(raw_title, r.get("plot") or "")
+                theme_score = 0.0
+                for tkey, tlabel in cand_themes.items():
+                    if tkey in seed_themes:
+                        theme_score += 2.4
+                        if tlabel not in [sl[1] for sl in shared_labels]:
+                            shared_labels.append((3.0, tlabel))
+
+                total_aff = tag_score + theme_score
+                if total_aff < 2.0:
+                    continue
+
+                seen_cand_clean.add(c_clean)
+                rating_val = float(r.get("rating") or 0.0)
+                rank_score = total_aff + min(rating_val, 9.5) * 0.25 + (0.35 if is_show_row else 0.0)
+                shared_labels.sort(key=lambda x: (-x[0], x[1]))
+                scored_candidates.append(
+                    (rank_score, {"key": rkey, "is_show": is_show_row, "clean": c_clean, "meta": r}, [sl[1] for sl in shared_labels[:3]])
+                )
+
+            scored_candidates.sort(key=lambda x: (-x[0], -float(x[1]["meta"].get("rating") or 0)))
+            shortlist = scored_candidates[: max(want_limit * 4, 40)]
+
+            for _score, cinfo, tags in shortlist:
+                if len(results) >= want_limit:
+                    break
+                c_clean = cinfo["clean"]
+                rm = cinfo["meta"]
+                if cinfo["is_show"]:
+                    cand_rows = []
+                    for pref in (c_clean, f"- {c_clean}", f"+ {c_clean}"):
+                        phi = _prefix_upper_bound(pref)
+                        if not phi:
+                            continue
+                        cand_rows.extend(
+                            conn.execute(
+                                f"""
+                                {_SELECT_CHANNEL}
+                                WHERE c.active=1 AND c.media_type='series'
+                                  AND c.name_norm >= ? AND c.name_norm < ?
+                                  AND COALESCE(h.status,'unknown') <> 'bad'
+                                ORDER BY c.priority ASC
+                                LIMIT 6
+                                """,
+                                (pref, phi),
+                            ).fetchall()
+                        )
+                    if not cand_rows:
+                        continue
+                    matched_rows: List[sqlite3.Row] = []
+                    for cr in cand_rows:
+                        cr_host = str(cr["host"] or "").lower()
+                        if cr_host and cr_host in dead:
+                            continue
+                        cr_clean = _similar_clean_key(cr["name"] or "", is_show=True)
+                        if cr_clean == c_clean and cr_clean not in excluded_cleans:
+                            matched_rows.append(cr)
+                    if not matched_rows:
+                        continue
+                    matched_rows.sort(
+                        key=lambda cr: (
+                            0 if (cat_low and norm_text(cr["group_name"] or "") == cat_low) else 1,
+                            0 if (prefer_anime and any(ak in norm_text(cr["group_name"] or "") for ak in ("anime", "crunch"))) else 1,
+                            int(cr["priority"] or 0),
+                        )
+                    )
+                    rep = matched_rows[0]
+                    show_key_rep = series_show_key(rep["name"] or "") or rm.get("title") or c_clean
+                    from core import xtream_series
+
+                    has_ep_row = any(
+                        not xtream_series.is_xtream_series_stub(str(mr["name"] or ""), str(mr["url"] or ""))
+                        for mr in matched_rows
+                    )
+                    ep_count = int(rm.get("episodesCount") or 0) or (len(matched_rows) if has_ep_row else 1)
+                    ch = _row_to_channel(rep)
+                    ch["isShow"] = True
+                    ch["showKey"] = show_key_rep
+                    ch["name"] = show_key_rep
+                    ch["title"] = show_key_rep
+                    ch["mediaType"] = "series"
+                    ch["count"] = ep_count
+                    ch["episodesCount"] = ep_count
+                    ch["stub"] = not has_ep_row
+                    ch["rating"] = float(rm.get("rating") or ch.get("rating") or 0.0)
+                    ch["year"] = int(rm.get("year") or ch.get("year") or 0)
+                    ch["tmdbGenre"] = str(rm.get("tmdbGenre") or "")
+                    ch["plot"] = str(rm.get("plot") or "")[:320]
+                    ch["trailerId"] = str(rm.get("trailerId") or "")
+                    ch["backdrop"] = str(rm.get("backdrop") or "")
+                    ch["sharedTags"] = tags
+                    results.append(ch)
+                else:
+                    vid_id = str(cinfo["key"])[4:]
+                    if vid_id in excluded_ids:
+                        continue
+                    vrow = conn.execute(
+                        f"{_SELECT_CHANNEL} WHERE c.active=1 AND c.id=? AND COALESCE(h.status,'unknown') <> 'bad'",
+                        (vid_id,),
+                    ).fetchone()
+                    if not vrow:
+                        continue
+                    if str(vrow["host"] or "").lower() in dead:
+                        continue
+                    v_clean = _similar_clean_key(vrow["name"] or "", is_show=False)
+                    if not v_clean or v_clean in excluded_cleans or v_clean in seen_cand_clean and False:
+                        pass
+                    if not v_clean or v_clean in excluded_cleans:
+                        continue
+                    ch = _row_to_channel(vrow)
+                    ch["title"] = str(ch.get("name") or "")
+                    ch["mediaType"] = "movie"
+                    ch["rating"] = float(rm.get("rating") or ch.get("rating") or 0.0)
+                    ch["year"] = int(rm.get("year") or ch.get("year") or 0)
+                    ch["tmdbGenre"] = str(rm.get("tmdbGenre") or "")
+                    ch["plot"] = str(rm.get("plot") or "")[:320]
+                    ch["trailerId"] = str(rm.get("trailerId") or "")
+                    ch["backdrop"] = str(rm.get("backdrop") or "")
+                    ch["sharedTags"] = tags
+                    results.append(ch)
+
+        if len(results) < want_limit and ("movie" in seed_kinds or kind == "movie"):
+            fb_rows: List[sqlite3.Row] = []
+            seen_ids: set = set(excluded_ids)
+            for r_ex in results:
+                if r_ex.get("id"):
+                    seen_ids.add(str(r_ex["id"]))
+
+            # 1) Indexed exact genre match from top weighted genres
+            sorted_seed_genres = sorted(seed_genre_weights.items(), key=lambda kv: -kv[1][1])
+            tried_genre_q: set = set()
+            for _nt, (orig_lbl, _w) in sorted_seed_genres[:4]:
+                if norm_text(orig_lbl) in _SIMILAR_GENERIC_GENRES:
+                    continue
+                for gq in (orig_lbl, f"{orig_lbl}plus"):
+                    gq_low = gq.lower()
+                    if gq_low in tried_genre_q:
+                        continue
+                    tried_genre_q.add(gq_low)
+                    fb_rows.extend(
+                        conn.execute(
+                            f"""
+                            {_SELECT_CHANNEL}
+                            WHERE c.active=1 AND c.media_type='movie'
+                              AND c.genre = ? COLLATE NOCASE
+                              AND COALESCE(h.status,'unknown') <> 'bad'
+                            LIMIT 80
+                            """,
+                            (gq,),
+                        ).fetchall()
+                    )
+            for sg in seed_channel_genres[:2]:
+                if sg and sg.lower() not in tried_genre_q:
+                    tried_genre_q.add(sg.lower())
+                    fb_rows.extend(
+                        conn.execute(
+                            f"""
+                            {_SELECT_CHANNEL}
+                            WHERE c.active=1 AND c.media_type='movie'
+                              AND c.genre = ? COLLATE NOCASE
+                              AND COALESCE(h.status,'unknown') <> 'bad'
+                            LIMIT 80
+                            """,
+                            (sg,),
+                        ).fetchall()
+                    )
+            for sc in seed_channel_cats[:2]:
+                if not sc or ("adult" in norm_text(sc) and not seed_is_adult):
+                    continue
+                fb_rows.extend(
+                    conn.execute(
+                        f"""
+                        {_SELECT_CHANNEL}
+                        WHERE c.active=1 AND c.group_name = ?
+                          AND c.media_type='movie'
+                          AND COALESCE(h.status,'unknown') <> 'bad'
+                        ORDER BY c.priority ASC
+                        LIMIT 80
+                        """,
+                        (sc,),
+                    ).fetchall()
+                )
+
+            fb_scored: List[Tuple[float, sqlite3.Row, List[str]]] = []
+            for fr in fb_rows:
+                fid = str(fr["id"] or "").strip()
+                if not fid or fid in seen_ids:
+                    continue
+                seen_ids.add(fid)
+                fhost = str(fr["host"] or "").lower()
+                if fhost and fhost in dead:
+                    continue
+                fgrp = str(fr["group_name"] or "")
+                if not seed_is_adult and ("adult" in norm_text(fgrp) or "xxx" in norm_text(fgrp)):
+                    continue
+                f_clean = _similar_clean_key(fr["name"] or "", is_show=False)
+                if not f_clean or f_clean in excluded_cleans or f_clean in seen_cand_clean:
+                    continue
+
+                fgen_raw = re.sub(r"plus$", "", str(fr["genre"] or "").strip(), flags=re.I).strip()
+                fgen_norm = norm_text(fgen_raw)
+                score = 0.0
+                ftags: List[str] = []
+                if fgen_norm and fgen_norm in seed_genre_weights:
+                    lbl, w = seed_genre_weights[fgen_norm]
+                    score += w + 1.0
+                    ftags.append(lbl)
+                elif fgen_raw and fgen_raw.lower() in tried_genre_q:
+                    score += 1.8
+                    ftags.append(fgen_raw)
+                if cat_low and norm_text(fgrp) == cat_low:
+                    score += 1.2
+                    if not ftags:
+                        ftags.append(fgen_raw or fgrp)
+                fthemes = _similar_theme_keys(str(fr["name"] or ""), "")
+                for tk, tl in fthemes.items():
+                    if tk in seed_themes:
+                        score += 2.4
+                        if tl not in ftags:
+                            ftags.insert(0, tl)
+                if score <= 0.0:
+                    continue
+                if int(fr["year"] or 0) >= 2020:
+                    score += 0.4
+                fb_scored.append((score, fr, ftags[:3]))
+
+            fb_scored.sort(key=lambda x: (-x[0], -int(x[1]["year"] or 0), int(x[1]["priority"] or 0)))
+            fb_ids = [str(x[1]["id"]) for x in fb_scored[: want_limit * 3]]
+            fb_rm_map = get_rich_meta_map([f"vod:{fid}" for fid in fb_ids], path=path) if fb_ids else {}
+            for _fsc, fr, ftags in fb_scored:
+                if len(results) >= want_limit:
+                    break
+                f_clean = _similar_clean_key(fr["name"] or "", is_show=False)
+                if not f_clean or f_clean in excluded_cleans or f_clean in seen_cand_clean:
+                    continue
+                seen_cand_clean.add(f_clean)
+                ch = _row_to_channel(fr)
+                ch["title"] = str(ch.get("name") or "")
+                ch["mediaType"] = "movie"
+                rm_f = fb_rm_map.get(f"vod:{fr['id']}")
+                if rm_f:
+                    ch["rating"] = float(rm_f.get("rating") or ch.get("rating") or 0.0)
+                    ch["year"] = int(rm_f.get("year") or ch.get("year") or 0)
+                    ch["tmdbGenre"] = str(rm_f.get("tmdbGenre") or "")
+                    ch["plot"] = str(rm_f.get("plot") or "")[:320]
+                    ch["trailerId"] = str(rm_f.get("trailerId") or "")
+                    ch["backdrop"] = str(rm_f.get("backdrop") or "")
+                ch["sharedTags"] = ftags
+                results.append(ch)
+
+    return results
+
+
 def find_next_series_episode(
     show_title: str,
     current_ep_title: str = "",

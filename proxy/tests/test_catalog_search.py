@@ -1201,8 +1201,8 @@ UI.app.catShows = [
     { id: "a1", title: "Anime 1", thumb: "http://t/p1.jpg" },
     { id: "a2", title: "Anime 2", thumb: "http://t/p2.jpg" }
 ];
-assert.strictEqual(UI.isCategoryPortraitMode(), true, "Mostly vertical posters use 5-col portrait");
-assert.strictEqual(UI.categoryGridCols(), 5);
+assert.strictEqual(UI.isCategoryPortraitMode(), true, "Mostly vertical posters use 6-col portrait");
+assert.strictEqual(UI.categoryGridCols(), 6);
 
 // Crunchyroll with 1 cover + mostly 16:9 episode images must stay 4-col horizontal!
 UI.app.catName = "Crunchyroll";
@@ -1220,9 +1220,362 @@ assert.ok(adaptVertInHoriz.extraCls.indexOf("mc-fit-ambient-contain") !== -1, "V
 const fakeCard = { className: "mc-card", getAttribute: () => "1" };
 UI.onCardImgLoad({ naturalWidth: 420, naturalHeight: 140, getAttribute: (k) => k === "data-src" ? "http://t/wide.png" : "horiz", parentNode: fakeCard });
 assert.ok(fakeCard.className.indexOf("mc-fit-logo") !== -1, "Wide channel logo must receive mc-fit-logo");
+
+// Series & channel category loads must forward genre, year, min_rating, sort (while episode list skips them).
+const fetchedUrls = [];
+Main.xhrGet = (u) => { fetchedUrls.push(u); };
+Main.iptvGenre = "Ação";
+Main.iptvMinRating = "8";
+Main.iptvYear = "2024";
+Main.iptvSort = "rating";
+UI.app.catName = "Séries | AnimesPLUS";
+UI.app.catIsSeries = true;
+UI.app.catSubView = "";
+UI.renderCategoryGrid = () => {};
+UI.loadSeriesShows();
+assert.ok(fetchedUrls.length === 1 && fetchedUrls[0].indexOf("/api/iptv/series?") !== -1);
+assert.ok(fetchedUrls[0].indexOf("genre=A") !== -1 && fetchedUrls[0].indexOf("min_rating=8") !== -1 && fetchedUrls[0].indexOf("year=2024") !== -1 && fetchedUrls[0].indexOf("sort=rating") !== -1, "loadSeriesShows must preserve metadata filters: " + fetchedUrls[0]);
+
+UI.app.catIsSeries = false;
+UI.app.catLoading = false;
+UI.loadMoreCategory(true);
+assert.ok(fetchedUrls.length === 2 && fetchedUrls[1].indexOf("min_rating=8") !== -1 && fetchedUrls[1].indexOf("genre=A") !== -1, "loadMoreCategory must preserve metadata filters");
 """
             res = subprocess.run([node_bin, "-e", js_ui_test, str(app_root)], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    def test_find_similar_items_and_http_endpoint(self):
+        from unittest import mock
+
+        sim_db = Path(self.tmp.name) / "similar_test.db"
+        lines = ["#EXTM3U"]
+        for title, ep in [
+            ("- How Not to Summon a Demon Lord", "S01E01"),
+            ("- TSUKIMICHI -Moonlit Fantasy", "S01E01"),
+            ("Dungeon Meshi", "S01E01"),
+            ("Romance Escolar", "S01E01"),
+        ]:
+            lines.append(f'#EXTINF:-1 group-title="Séries | AnimesPLUS",{title} {ep}')
+            lines.append(f"http://good.example/series/u/p/{abs(hash(title)) % 99999}.mp4")
+        lines.append('#EXTINF:-1 group-title="Séries | AnimesPLUS",Dead Isekai S01E01')
+        lines.append("http://deadhost.example/series/u/p/9991.mp4")
+        lines.append('#EXTINF:-1 group-title="Filmes | FamiliaPLUS",- A Forja (2024)')
+        lines.append("http://good.example/movie/u/p/7001.mp4")
+        lines.append('#EXTINF:-1 group-title="Filmes | FamiliaPLUS",- Cartas para Deus (2026)')
+        lines.append("http://good.example/movie/u/p/7002.mp4")
+        lines.append('#EXTINF:-1 group-title="FILMES / ADULTOS",Proibido XXX (2024)')
+        lines.append("http://good.example/movie/u/p/7003.mp4")
+
+        catalog_db.import_text("\n".join(lines), label="SimTest", source_key="test:sim", path=sim_db)
+        catalog_db.mark_host_health("deadhost.example", port=80, status="bad", fail_count=3, path=sim_db)
+        catalog_db.upsert_rich_meta_batch(
+            [
+                {
+                    "key": catalog_db.rich_meta_show_key("- How Not to Summon a Demon Lord"),
+                    "kind": "series",
+                    "title": "- How Not to Summon a Demon Lord",
+                    "genre": "Ação / Comédia / Fantasia / Isekai / Magia / RPG",
+                    "plot": "Invocado para outro mundo de MMORPG como lorde demônio.",
+                    "rating": 7.4,
+                    "year": 2018,
+                    "episodes_count": 12,
+                },
+                {
+                    "key": catalog_db.rich_meta_show_key("- TSUKIMICHI -Moonlit Fantasy"),
+                    "kind": "series",
+                    "title": "- TSUKIMICHI -Moonlit Fantasy",
+                    "genre": "Ação / Aventura / Comédia / Fantasia / Isekai / Magia",
+                    "plot": "Transportado para outro mundo com habilidades de magia.",
+                    "rating": 8.1,
+                    "year": 2021,
+                    "episodes_count": 24,
+                },
+                {
+                    "key": catalog_db.rich_meta_show_key("Dungeon Meshi"),
+                    "kind": "series",
+                    "title": "Dungeon Meshi",
+                    "genre": "Aventura / Comédia / Fantasia / RPG / Games",
+                    "plot": "Grupo explora dungeon e masmorras.",
+                    "rating": 8.5,
+                    "year": 2024,
+                    "episodes_count": 24,
+                },
+                {
+                    "key": catalog_db.rich_meta_show_key("Romance Escolar"),
+                    "kind": "series",
+                    "title": "Romance Escolar",
+                    "genre": "Romance / Slice of Life",
+                    "plot": "Vida escolar cotidiana.",
+                    "rating": 7.0,
+                    "year": 2022,
+                    "episodes_count": 12,
+                },
+                {
+                    "key": catalog_db.rich_meta_show_key("Dead Isekai"),
+                    "kind": "series",
+                    "title": "Dead Isekai",
+                    "genre": "Isekai / Magia / RPG",
+                    "plot": "Outro mundo e magia.",
+                    "rating": 8.9,
+                    "year": 2023,
+                    "episodes_count": 12,
+                },
+            ],
+            path=sim_db,
+        )
+
+        # Series similarity excludes seed itself, Romance, and dead-host shows
+        ser_sim = catalog_db.find_similar_items(
+            show_title="- How Not to Summon a Demon Lord",
+            category="Séries | AnimesPLUS",
+            kind="series",
+            limit=6,
+            path=sim_db,
+        )
+        ser_keys = [s.get("showKey") for s in ser_sim]
+        self.assertIn("- TSUKIMICHI -Moonlit Fantasy", ser_keys)
+        self.assertIn("Dungeon Meshi", ser_keys)
+        self.assertNotIn("- How Not to Summon a Demon Lord", ser_keys)
+        self.assertNotIn("Romance Escolar", ser_keys)
+        self.assertNotIn("Dead Isekai", ser_keys)
+        self.assertTrue(all(s.get("isShow") and s.get("title") and s.get("sharedTags") for s in ser_sim))
+
+        # Movie similarity falls back to channel genre/category and never returns seed or adults
+        forja_rows = catalog_db.list_channels(query="forja", limit=5, path=sim_db)["channels"]
+        self.assertTrue(forja_rows)
+        forja_id = forja_rows[0]["id"]
+        mov_sim = catalog_db.find_similar_items(
+            item_id=forja_id,
+            category="Filmes | FamiliaPLUS",
+            kind="movie",
+            limit=6,
+            path=sim_db,
+        )
+        mov_names = [m.get("name") for m in mov_sim]
+        self.assertIn("- Cartas para Deus (2026)", mov_names)
+        self.assertNotIn("- A Forja (2024)", mov_names)
+        self.assertNotIn("Proibido XXX (2024)", mov_names)
+
+        # HTTP endpoint tests (?show=... and ?mode=home)
+        prev_db = os.environ.get("CATALOG_DB")
+        prev_cache = os.environ.get("CACHE_DIR")
+        os.environ["CATALOG_DB"] = str(sim_db)
+        os.environ["CACHE_DIR"] = str(self.tmp.name)
+        catalog_db.invalidate_query_cache()
+        try:
+            with app.test_client() as client, \
+                 mock.patch("routes.iptv._catalog_enabled", return_value=True), \
+                 mock.patch("core.access.has_active_admin", return_value=False), \
+                 mock.patch("routes.iptv.get_watch_map", return_value={"ep:1": {"name": "- How Not to Summon a Demon Lord S01E01", "group": "Séries | AnimesPLUS", "watch_sec": 900, "last_watched": 1000}}), \
+                 mock.patch("routes.iptv.get_completed", return_value={}):
+                r1 = client.get(
+                    "/api/iptv/similar?show=-+How+Not+to+Summon+a+Demon+Lord&kind=series&limit=6",
+                    base_url="http://192.168.100.73:7833",
+                )
+                self.assertEqual(r1.status_code, 200)
+                p1 = r1.get_json() or {}
+                self.assertTrue(p1.get("ok"))
+                self.assertGreaterEqual(len(p1.get("items") or []), 2)
+
+                r2 = client.get(
+                    "/api/iptv/similar?mode=home&limit=8",
+                    base_url="http://192.168.100.73:7833",
+                )
+                self.assertEqual(r2.status_code, 200)
+                p2 = r2.get_json() or {}
+                self.assertTrue(p2.get("ok"))
+                home_titles = [it.get("showKey") or it.get("title") for it in (p2.get("items") or [])]
+                self.assertIn("- TSUKIMICHI -Moonlit Fantasy", home_titles)
+        finally:
+            if prev_db is None:
+                os.environ.pop("CATALOG_DB", None)
+            else:
+                os.environ["CATALOG_DB"] = prev_db
+            if prev_cache is None:
+                os.environ.pop("CACHE_DIR", None)
+            else:
+                os.environ["CACHE_DIR"] = prev_cache
+            catalog_db.invalidate_query_cache()
+
+    def test_ui_similar_modal_and_home_recommendations(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node") or "/home/alan/Sophia/venv/lib/python3.12/site-packages/playwright/driver/node"
+        if not Path(node_bin).is_file():
+            self.skipTest("node not available")
+        app_root = next(
+            (
+                cand
+                for cand in (
+                    Path(os.environ.get("APP_DIR") or ""),
+                    Path(__file__).resolve().parents[1] / "app",
+                    Path(__file__).resolve().parents[2] / "app",
+                )
+                if cand.is_dir() and (cand / "ui.js").is_file()
+            ),
+            None,
+        )
+        self.assertIsNotNone(app_root, "app directory not found")
+
+        js_test = r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const els = {};
+function mkEl(id) {
+  return {
+    id,
+    innerHTML: "",
+    className: "",
+    style: {},
+    offsetHeight: 120,
+    scrollHeight: 120,
+    focus() {},
+    getAttribute() { return ""; },
+  };
+}
+[
+  "detailsModal", "detailsBackdrop", "detailsCover", "detailsTypeBadge",
+  "detailsBadges", "detailsTitle", "detailsSub", "detailsMeta",
+  "detailsPlot", "detailsCrew", "detailsSimilarWrap", "detailsActions",
+  "detailsVideo", "homeRows", "homeScroll", "homeRowSec-0", "homeRowSec-1",
+  "homeRowRail-1", "homeRowMeta-1", "homeRowLeft-1", "homeRowRight-1",
+].forEach(id => { els[id] = mkEl(id); });
+
+const xhrUrls = [];
+const sandbox = {
+  console,
+  PROXY_URL: "http://127.0.0.1:7833",
+  encodeURIComponent,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  document: {
+    getElementById: (id) => els[id] || null,
+  },
+  Main: {
+    view: "ui",
+    withSessionUrl: (u) => u,
+    cleanDisplayTitle: (t) => String(t || "").replace(/^[-+]\s+/, ""),
+    isSeriesEpisode: () => false,
+    seriesShowKey: (t) => String(t || "").replace(/^[-+]\s+/, ""),
+    providerLabel: () => "animesplus",
+    xhrGet: (url, cb) => {
+      xhrUrls.push(url);
+      if (url.indexOf("/api/iptv/similar?mode=home") !== -1) {
+        cb(200, JSON.stringify({
+          ok: true,
+          items: [
+            {
+              isShow: true,
+              showKey: "- TSUKIMICHI -Moonlit Fantasy",
+              name: "- TSUKIMICHI -Moonlit Fantasy",
+              group: "Séries | AnimesPLUS",
+              logo: "/logo?id=1",
+              rating: 8.1,
+              year: 2021,
+              episodesCount: 24,
+              sharedTags: ["Isekai", "Magia"],
+            },
+          ],
+        }));
+      } else if (url.indexOf("/api/iptv/similar?") !== -1) {
+        cb(200, JSON.stringify({
+          ok: true,
+          items: [
+            {
+              isShow: true,
+              showKey: "- TSUKIMICHI -Moonlit Fantasy",
+              name: "- TSUKIMICHI -Moonlit Fantasy",
+              group: "Séries | AnimesPLUS",
+              logo: "/logo?id=1",
+              rating: 8.1,
+              year: 2021,
+              episodesCount: 24,
+              sharedTags: ["Magia", "Outro Mundo"],
+            },
+            {
+              isShow: true,
+              showKey: "Overgeared",
+              name: "Overgeared",
+              group: "SÉRIES / CRUNCHOROLL",
+              logo: "/logo?id=2",
+              rating: 8.0,
+              year: 2020,
+              episodesCount: 12,
+              sharedTags: ["VRMMO"],
+            },
+          ],
+        }));
+      } else if (url.indexOf("/api/iptv/details") !== -1 || url.indexOf("/api/iptv/mirrors") !== -1) {
+        cb(200, "{}");
+      }
+    },
+  },
+};
+vm.createContext(sandbox);
+sandbox.window = sandbox;
+vm.runInContext(fs.readFileSync(path.join(process.env.APP_ROOT, "ui.js"), "utf8"), sandbox);
+const UI = sandbox.UI;
+UI.proxyReady = true;
+UI.refreshFocus = () => {};
+UI.startHomeLive = () => {};
+UI.stopHomeLive = () => {};
+UI.stopDetailsTrailer = () => {};
+UI.startDetailsTrailer = () => {};
+UI.cardDisplay = (it) => ({ title: it.title || "", sub: it.group || "" });
+UI.updateHomeScroll = () => {};
+
+// 1) formatSeriesShowCard falls back to s.name
+const card0 = UI.formatSeriesShowCard({ name: "- TSUKIMICHI -Moonlit Fantasy", count: 12 }, "Séries | AnimesPLUS");
+assert.strictEqual(card0.title, "- TSUKIMICHI -Moonlit Fantasy");
+assert.strictEqual(card0.showKey, "- TSUKIMICHI -Moonlit Fantasy");
+
+// 2) Home "Recomendados para você" loads /api/iptv/similar?mode=home and clicking show calls openShowByTitle
+UI.home.continueItems = [{ id: "ep1", title: "How Not to Summon a Demon Lord S01E01", source: "iptv" }];
+UI.buildHomeRows();
+const recIdx = UI.home.rows.findIndex(r => r.id === "rec_similar");
+assert.ok(recIdx >= 1, "rec_similar row present on Home");
+UI.ensureHomeRow(recIdx);
+assert.strictEqual(UI.home.rows[recIdx].items.length, 1);
+let openedShow = null;
+UI.openShowByTitle = (showTitle, grp) => { openedShow = { showTitle, grp }; };
+UI.activateHomeRowCard(recIdx, 0);
+assert.deepStrictEqual(openedShow, { showTitle: "- TSUKIMICHI -Moonlit Fantasy", grp: "Séries | AnimesPLUS" });
+
+// 3) Details modal Similares button + API call + D-pad navigation into similar card + opening nested details
+UI.openItemDetails({
+  isShow: true,
+  title: "How Not to Summon a Demon Lord",
+  group: "Séries | AnimesPLUS",
+  source: "iptv",
+  mediaType: "series",
+});
+const simBtnIdx = UI.detailsActions.findIndex(a => a.id === "similar");
+assert.ok(simBtnIdx >= 1, "Similares action button rendered");
+UI.activateDetailsAction(simBtnIdx);
+assert.strictEqual(UI.detailsData.showSimilar, true);
+assert.strictEqual(UI.detailsData.similarItems.length, 2);
+assert.ok(els.detailsSimilarWrap.innerHTML.indexOf("TSUKIMICHI") !== -1);
+assert.strictEqual(els.detailsPlot.style.display, "none");
+
+// Up focuses card 0, Right moves to card 1 (Overgeared), Enter opens Overgeared details
+UI.handleDetailsKey(false, false, true, false, false, false, false);
+assert.strictEqual(UI.detailsData.similarFocusIdx, 0);
+UI.handleDetailsKey(false, true, false, false, false, false, false);
+assert.strictEqual(UI.detailsData.similarFocusIdx, 1);
+UI.handleDetailsKey(false, false, false, false, true, false, false);
+assert.strictEqual(UI.detailsData.title, "Overgeared");
+assert.strictEqual(UI.detailsData.showSimilar, false);
+console.log("UI_SIMILAR_VM_OK");
+"""
+        env = dict(os.environ, APP_ROOT=str(app_root))
+        res = subprocess.run([node_bin, "-e", js_test], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
 
 if __name__ == "__main__":

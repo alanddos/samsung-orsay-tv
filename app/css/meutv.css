@@ -2349,8 +2349,19 @@ html, body {
     margin: 0 0 12px 0;
 }
 
-/* 5-column vertical poster grid & 5-card portrait rail rows */
-.mc-app-grid.mc-grid-portrait .mc-card,
+/* 6-column x 2-row unclipped vertical poster grid (fits cleanly inside 350px with-dock viewport)
+   and 5-card portrait rail rows */
+.mc-app-grid.mc-grid-portrait .mc-grid-row {
+    margin-bottom: 8px;
+}
+.mc-app-grid.mc-grid-portrait .mc-grid-row:last-child {
+    margin-bottom: 0;
+}
+.mc-app-grid.mc-grid-portrait .mc-card {
+    width: 128px;
+    height: 168px;
+    margin-right: 12px;
+}
 .mc-hrow.mc-hrow-portrait .mc-card {
     width: 156px;
     height: 214px;
@@ -2361,13 +2372,19 @@ html, body {
     margin-right: 0;
 }
 .mc-app-grid.mc-grid-portrait .mc-card .mc-card-img,
-.mc-app-grid.mc-grid-portrait .mc-card .mc-card-iconbg,
+.mc-app-grid.mc-grid-portrait .mc-card .mc-card-iconbg {
+    width: 126px;
+    height: 166px;
+}
 .mc-hrow.mc-hrow-portrait .mc-card .mc-card-img,
 .mc-hrow.mc-hrow-portrait .mc-card .mc-card-iconbg {
     width: 154px;
     height: 212px;
 }
-.mc-app-grid.mc-grid-portrait .mc-card .mc-card-shade,
+.mc-app-grid.mc-grid-portrait .mc-card .mc-card-shade {
+    width: 126px;
+    height: 82px;
+}
 .mc-hrow.mc-hrow-portrait .mc-card .mc-card-shade {
     width: 154px;
     height: 98px;
@@ -2413,4 +2430,100 @@ html, body {
     background-color: transparent;
     background-position: center center;
     background-size: contain;
+}
+
+/* Similares panel inside #detailsModal */
+.mc-det-btn.similar {
+    background-color: rgba(16,185,129,0.16);
+    border-color: #10B981;
+    color: #A7F3D0;
+}
+.mc-det-btn.similar.focused,
+.mc-det-btn.similar:hover {
+    background-color: #10B981;
+    border-color: #FFFFFF;
+    color: #0B0E14;
+}
+.mc-details-similar {
+    margin-top: 10px;
+    height: 226px;
+    overflow: hidden;
+    font-size: 0;
+}
+.mc-det-sim-empty {
+    color: #94A3B8;
+    font-size: 12px;
+    line-height: 20px;
+    padding-top: 12px;
+}
+.mc-det-sim-card {
+    position: relative;
+    display: inline-block;
+    width: 178px;
+    height: 104px;
+    margin: 0 10px 10px 0;
+    border: 1px solid #263144;
+    border-radius: 10px;
+    background-color: #141B29;
+    overflow: hidden;
+    vertical-align: top;
+    text-align: left;
+    cursor: pointer;
+    box-sizing: border-box;
+}
+.mc-det-sim-card.last { margin-right: 0; }
+.mc-det-sim-card.focused,
+.mc-det-sim-card:hover {
+    border: 2px solid #F8FAFC;
+    background-color: #1E283D;
+    box-shadow: 0 0 0 2px rgba(248,250,252,0.18);
+}
+.mc-det-sim-thumb {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 66px;
+    height: 102px;
+    background-color: #0D121D;
+    background-position: center center;
+    background-size: cover;
+    border-right: 1px solid #263144;
+}
+.mc-det-sim-info {
+    position: absolute;
+    left: 74px;
+    right: 7px;
+    top: 7px;
+    bottom: 7px;
+}
+.mc-det-sim-title {
+    color: #F8FAFC;
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 700;
+    max-height: 42px;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+}
+.mc-det-sim-meta {
+    margin-top: 4px;
+    color: #FDE68A;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.mc-det-sim-tags {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    color: #6EE7B7;
+    font-size: 9px;
+    line-height: 11px;
+    max-height: 22px;
+    overflow: hidden;
 }
