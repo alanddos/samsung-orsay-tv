@@ -2317,3 +2317,136 @@ html, body {
     border-color: #FFFFFF;
     color: #0B0E14;
 }
+
+/* Adaptive Card Geometry (Landscape Live TV/YT vs Vertical Poster Movies/Series/Animes) */
+.mc-card-probe {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+}
+
+/* 5-column vertical poster grid & 5-card portrait rail rows */
+.mc-app-grid.mc-grid-portrait .mc-card,
+.mc-hrow.mc-hrow-portrait .mc-card {
+    width: 156px;
+    height: 214px;
+    margin-right: 13px;
+}
+.mc-app-grid.mc-grid-portrait .mc-card.last,
+.mc-hrow.mc-hrow-portrait .mc-card.last {
+    margin-right: 0;
+}
+.mc-app-grid.mc-grid-portrait .mc-card .mc-card-img,
+.mc-app-grid.mc-grid-portrait .mc-card .mc-card-iconbg,
+.mc-hrow.mc-hrow-portrait .mc-card .mc-card-img,
+.mc-hrow.mc-hrow-portrait .mc-card .mc-card-iconbg {
+    width: 154px;
+    height: 212px;
+}
+.mc-app-grid.mc-grid-portrait .mc-card .mc-card-shade,
+.mc-hrow.mc-hrow-portrait .mc-card .mc-card-shade {
+    width: 154px;
+    height: 98px;
+}
+.mc-hrow.mc-hrow-portrait .mc-rail-wrap,
+.mc-hrow.mc-hrow-portrait .mc-rail {
+    height: 214px;
+}
+.mc-hrow.mc-hrow-portrait .mc-arrow {
+    top: 87px;
+}
+.mc-hrow.mc-hrow-portrait .mc-row-loading {
+    height: 214px;
+    line-height: 214px;
+}
+
+/* Rare wide landscape thumb inside a vertical portrait slot: keep full 16:9 width above text */
+.mc-app-grid.mc-grid-portrait .mc-card.mc-fit-landscape-top .mc-card-img,
+.mc-hrow.mc-hrow-portrait .mc-card.mc-fit-landscape-top .mc-card-img {
+    height: 112px;
+    background-size: cover;
+    background-position: center center;
+}
+.mc-app-grid.mc-grid-portrait .mc-card.mc-fit-landscape-top .mc-card-shade,
+.mc-hrow.mc-hrow-portrait .mc-card.mc-fit-landscape-top .mc-card-shade {
+    height: 120px;
+}
+
+/* Vertical poster rendered inside a horizontal/mixed card (Search, Continuar, Favoritos): 2:3 split poster */
+.mc-card.mc-fit-portrait-split .mc-card-img,
+.mc-card.mc-fit-portrait-split .mc-card-iconbg {
+    width: 72px;
+    height: 106px;
+    border-right: 1px solid #232B3B;
+}
+.mc-sr-card.mc-fit-portrait-split .mc-card-img,
+.mc-sr-card.mc-fit-portrait-split .mc-card-iconbg {
+    width: 68px;
+    height: 106px;
+    border-right: 1px solid #232B3B;
+}
+.mc-card.mc-fit-portrait-split .mc-card-shade,
+.mc-sr-card.mc-fit-portrait-split .mc-card-shade {
+    display: none;
+}
+.mc-card.mc-fit-portrait-split .mc-card-text {
+    left: 78px;
+    right: 7px;
+    bottom: 8px;
+}
+.mc-sr-card.mc-fit-portrait-split .mc-card-text {
+    left: 74px;
+    right: 6px;
+    bottom: 8px;
+}
+.mc-card.mc-fit-portrait-split.has-prog .mc-card-text,
+.mc-sr-card.mc-fit-portrait-split.has-prog .mc-card-text {
+    bottom: 12px;
+}
+.mc-card.mc-fit-portrait-split .mc-card-prog,
+.mc-sr-card.mc-fit-portrait-split .mc-card-prog {
+    left: 76px;
+    right: 7px;
+}
+.mc-card.mc-fit-portrait-split .mc-card-badge:not(.dur) {
+    left: 78px;
+    top: 7px;
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.mc-sr-card.mc-fit-portrait-split .mc-sr-badge {
+    left: 74px;
+    top: 7px;
+    max-width: 79px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.mc-card.mc-fit-portrait-split .mc-card-badge.dur,
+.mc-sr-card.mc-fit-portrait-split .mc-card-badge.dur {
+    left: auto;
+    right: 6px;
+    top: 25px;
+}
+.mc-card.mc-fit-portrait-split .mc-card-info-btn,
+.mc-sr-card.mc-fit-portrait-split .mc-card-info-btn {
+    right: 6px;
+    top: 26px;
+}
+
+/* Wide channel banner logo inside a horizontal card: letterbox contain cleanly without slicing sides */
+.mc-card.mc-fit-logo .mc-card-img,
+.mc-sr-card.mc-fit-logo .mc-card-img {
+    top: 8px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+    height: 58px;
+    background-color: transparent;
+    background-position: center center;
+    background-size: contain;
+}

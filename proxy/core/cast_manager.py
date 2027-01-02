@@ -145,26 +145,38 @@ def extract_youtube_media(url: str, media_type: str = 'video') -> Dict[str, Any]
 
     direct_v_url = None
     direct_a_url = None
+    user_agent = ''
     requested_formats = info.get('requested_formats')
     vcodec_raw = ''
     if requested_formats and len(requested_formats) >= 2:
         direct_v_url = requested_formats[0].get('url')
         direct_a_url = requested_formats[1].get('url')
         vcodec_raw = str(requested_formats[0].get('vcodec') or '')
+        hdrs0 = requested_formats[0].get('http_headers') or requested_formats[1].get('http_headers') or info.get('http_headers') or {}
+        if isinstance(hdrs0, dict):
+            user_agent = str(hdrs0.get('User-Agent') or hdrs0.get('user-agent') or '').strip()
     elif requested_formats and len(requested_formats) == 1:
         direct_v_url = requested_formats[0].get('url')
         vcodec_raw = str(requested_formats[0].get('vcodec') or '')
+        hdrs0 = requested_formats[0].get('http_headers') or info.get('http_headers') or {}
+        if isinstance(hdrs0, dict):
+            user_agent = str(hdrs0.get('User-Agent') or hdrs0.get('user-agent') or '').strip()
     else:
         direct_v_url = info.get('url')
         vcodec_raw = str(info.get('vcodec') or '')
+        hdrs0 = info.get('http_headers') or {}
         if not direct_v_url and 'formats' in info and len(info['formats']) > 0:
             direct_v_url = info['formats'][-1].get('url')
             vcodec_raw = str(info['formats'][-1].get('vcodec') or vcodec_raw)
+            hdrs0 = info['formats'][-1].get('http_headers') or hdrs0
         if not direct_v_url and 'entries' in info and len(info['entries']) > 0:
             first = info['entries'][0]
             if isinstance(first, dict):
                 direct_v_url = first.get('url')
                 vcodec_raw = str(first.get('vcodec') or vcodec_raw)
+                hdrs0 = first.get('http_headers') or hdrs0
+        if isinstance(hdrs0, dict):
+            user_agent = str(hdrs0.get('User-Agent') or hdrs0.get('user-agent') or '').strip()
 
     if not direct_v_url:
         raise ValueError("No direct media stream URL could be extracted")
@@ -179,6 +191,7 @@ def extract_youtube_media(url: str, media_type: str = 'video') -> Dict[str, Any]
         "inputs": inputs,
         "has_video": has_video,
         "video_codec": video_codec,
+        "user_agent": user_agent,
         "title": info.get('title'),
         "duration": info.get('duration'),
         "thumbnail": info.get('thumbnail'),
@@ -299,6 +312,7 @@ class QueueItem:
         self.lyrics: Optional[str] = None
         self.direct_stream_url: Optional[str] = None
         self.direct_audio_url: Optional[str] = None
+        self.direct_user_agent: str = ""
         self.has_video: bool = True
         self.video_codec: str = "h264"
         self.duration: Optional[int] = None
@@ -399,6 +413,12 @@ class CastManager:
             if curr.direct_audio_url:
                 inputs.append(curr.direct_audio_url)
             return inputs
+
+    def get_stream_user_agent(self) -> str:
+        """Return HTTP User-Agent extracted alongside the stream URLs, if any."""
+        with self.lock:
+            curr = self.current_item()
+            return str(getattr(curr, "direct_user_agent", "") or "").strip() if curr else ""
 
     def is_ready_or_playing(self) -> bool:
         """Check if a direct stream is ready for playback."""
@@ -861,6 +881,7 @@ class CastManager:
                     target_profile = getattr(target_item, "profile_id", "") or target_device
                     target_item.direct_stream_url = direct_v_url
                     target_item.direct_audio_url = direct_a_url
+                    target_item.direct_user_agent = str(ext.get("user_agent") or "")
                     target_item.has_video = has_video
                     target_item.video_codec = video_codec
                     if title:

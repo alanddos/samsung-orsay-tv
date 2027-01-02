@@ -746,6 +746,188 @@ runTests().catch((err) => {
         self.assertIn("-noaccurate_seek", cmd_seek)
         self.assertIn("30", cmd_seek)
 
+    def test_cast_mse_token_and_canplay_recovery_plus_empty_retry(self):
+        import importlib
+        import io
+        from unittest import mock
+        cm_mod = importlib.import_module("core.cast_manager")
+        from routes import cast as cast_route
+        from server import app
+
+        node_bin = _find_node_bin()
+        self.assertTrue(node_bin)
+        app_root = _find_app_root()
+
+        # 1. JS regression: pbToken survives _resetVideoMediaOnly(), castMode prebuffers,
+        #    _alignVideoBufferedStart aligns >0.02s starts, and canplay kicks paused cast video.
+        js_check = r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const appRoot = process.argv[1];
+const listeners = {};
+const mkEl = (id) => ({
+    id, innerHTML: "", className: "", style: {}, children: [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); },
+    removeEventListener: () => {},
+    pause: () => {}, removeAttribute: () => {}, load: () => {},
+});
+const videoEl = mkEl("videoPlayer");
+videoEl.readyState = 4;
+videoEl.paused = true;
+videoEl.currentTime = 0;
+videoEl.duration = 120;
+videoEl.buffered = { length: 1, start: () => 0.033, end: () => 2.5 };
+let playCalls = 0;
+videoEl.play = () => {
+    playCalls++;
+    videoEl.paused = false;
+    return Promise.resolve();
+};
+
+const dom = { videoPlayer: videoEl };
+const sandbox = {
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+    Uint8Array, JSON, Math, Date, Number, String, Boolean, Array, Object, RegExp, Error, Promise,
+    encodeURIComponent, decodeURIComponent, isFinite, parseInt, parseFloat,
+    IS_WEB_PREVIEW: true, IS_TIZEN: false, IS_CLIENT_PROCESSING: false,
+    PROXY_URL: "http://127.0.0.1:7833",
+    tvKey: null,
+    logToPC: () => {},
+    appendDeviceParam: (u) => u,
+    getDeviceId: () => "web-test",
+    readPrefKey: () => "",
+    writePrefKey: () => {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    location: { protocol: "http:", host: "127.0.0.1:7833", hostname: "127.0.0.1", href: "http://127.0.0.1:7833/tv" },
+    navigator: { userAgent: "Chrome/159" },
+    document: {
+        getElementById: (id) => (dom[id] = dom[id] || mkEl(id)),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        createElement: () => mkEl("dyn"),
+    },
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL: () => {} },
+    AbortController: function() { this.signal = {}; this.abort = () => {}; },
+    MediaSource: function() { this.readyState = "open"; this.addEventListener = () => {}; },
+    fetch: () => Promise.resolve({ ok: true, status: 200, headers: { get: () => "video/mp4" }, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } }),
+};
+sandbox.window = sandbox;
+sandbox.MediaSource.isTypeSupported = () => true;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(appRoot, "app.js"), "utf8"), sandbox);
+
+const Main = sandbox.Main;
+Main.videoEl = videoEl;
+Main.view = "player";
+Main.castMode = true;
+Main.isPlaying = true;
+Main.isPaused = false;
+Main._vodPrebufPending = false;
+Main._vodPrebufToken = 10;
+Main.ensureStreamToken = (cb) => cb && cb();
+Main.pollStatusNow = () => {};
+Main.pushRemoteHeartbeat = () => {};
+
+let capturedOnReady = null;
+Main._loadFmp4MseStream = (v, url, onFallback, onReadyStart) => {
+    capturedOnReady = onReadyStart;
+};
+let prebufCalls = 0;
+let prebufTokenPassed = null;
+Main.startVodPrebuffer = (tok, badge, title, qual) => {
+    prebufCalls++;
+    prebufTokenPassed = tok;
+    Main._vodPrebufPending = false;
+    Main._playVideoSafe(videoEl, tok);
+};
+
+Main._loadProxyMedia("YOUTUBE", "Test Cast", "/cast_stream.ts", null, 0, false);
+assert.ok(typeof capturedOnReady === "function");
+capturedOnReady();
+assert.strictEqual(prebufCalls, 1, "castMode MSE must trigger short prebuffer before play");
+assert.strictEqual(prebufTokenPassed, Main._vodPrebufToken, "pbToken must be captured AFTER _resetVideoMediaOnly");
+assert.strictEqual(playCalls, 1, "_playVideoSafe must call vid.play() rather than dropping stale pbToken");
+assert.ok(videoEl.currentTime > 0.033 && videoEl.currentTime < 0.05, "buffered.start(0) > 0 must align currentTime");
+
+// canplay must also recover paused castMode when _vodPrebufPending is clear.
+videoEl.paused = true;
+Main.bindVideoEvents();
+assert.ok((listeners.canplay || []).length > 0);
+listeners.canplay[0]();
+assert.strictEqual(playCalls, 2, "canplay must re-invoke _playVideoSafe even in castMode when paused");
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", js_check, str(app_root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+        # 2. Backend: extracted User-Agent flows into QueueItem & build_cast_ffmpeg_cmd,
+        #    and /cast_stream.ts retries once on empty first read or returns 502 instead of 200 0B.
+        custom_ua = "Mozilla/5.0 (iPhone; VisionOS Test) AppleWebKit/605"
+        cmd = cast_route.build_cast_ffmpeg_cmd(
+            ["https://googlevideo.example/v", "https://googlevideo.example/a"],
+            fmt="mp4",
+            user_agent=custom_ua,
+        )
+        self.assertIn(custom_ua, cmd[0])
+
+        dev = "test-empty-retry"
+        cm_mod.reset_cast_managers()
+        mgr = cm_mod.get_cast_manager(dev)
+        with mgr.lock:
+            it = cm_mod.QueueItem(1, "https://www.youtube.com/watch?v=abc123def45", "Test YT", device_id=dev)
+            it.direct_stream_url = "https://stale.example/v"
+            it.direct_audio_url = "https://stale.example/a"
+            it.direct_user_agent = custom_ua
+            it.video_codec = "avc1.4d401f"
+            it.status = "ready"
+            mgr.queue = [it]
+            mgr.queue_index = 0
+            mgr.status = "ready"
+
+        class _FakeProc:
+            def __init__(self, payload: bytes):
+                self.stdout = io.BytesIO(payload)
+            def poll(self):
+                return 0
+            def terminate(self):
+                pass
+            def kill(self):
+                pass
+            def wait(self, timeout=None):
+                return 0
+
+        refreshed_ext = {
+            "direct_v_url": "https://fresh.example/v",
+            "direct_a_url": "https://fresh.example/a",
+            "user_agent": custom_ua,
+            "has_video": True,
+            "video_codec": "avc1.4d401f",
+        }
+        with app.test_client() as client, \
+             mock.patch("core.access.has_active_admin", return_value=False), \
+             mock.patch("routes.cast.subprocess.Popen", side_effect=[_FakeProc(b""), _FakeProc(b"ftypmoovdata")]), \
+             mock.patch("core.cast_manager.extract_youtube_media", return_value=refreshed_ext) as m_ext:
+            r_ok = client.get(f"/cast_stream.ts?device={dev}&fmt=mp4", base_url="http://127.0.0.1:7833")
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.data, b"ftypmoovdata")
+            self.assertEqual(m_ext.call_count, 1)
+
+        with app.test_client() as client, \
+             mock.patch("core.access.has_active_admin", return_value=False), \
+             mock.patch("routes.cast.subprocess.Popen", side_effect=[_FakeProc(b""), _FakeProc(b"")]), \
+             mock.patch("core.cast_manager.extract_youtube_media", return_value=refreshed_ext):
+            r_fail = client.get(f"/cast_stream.ts?device={dev}&fmt=mp4", base_url="http://127.0.0.1:7833")
+            self.assertEqual(r_fail.status_code, 502)
+
+        cm_mod.reset_cast_managers()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1025,6 +1025,197 @@ class CatalogSearchTests(unittest.TestCase):
         self.assertNotIn("http://feliz.example.org/movie/u/p/2001.mp4", {m["url"] for m in m_feliz_bang})
         self.assertIn("http://dorencdn.example.org/movie/u/p/1002.mp4", {m["url"] for m in m_feliz_bang})
 
+    def test_search_group_series_collapses_episodes_and_ui_opens_show(self):
+        import shutil
+        import subprocess
+        from unittest import mock
+
+        anime_db = Path(self.tmp.name) / "anime_search.db"
+        lines = ["#EXTM3U"]
+        for ep in range(1, 7):
+            lines.append(f'#EXTINF:-1 group-title="ANIMES",Dungeon Meshi S01E{ep:02d}')
+            lines.append(f"http://cdn.example/series/u/p/dm_{ep}.mp4")
+        for ep in range(1, 5):
+            lines.append(f'#EXTINF:-1 group-title="ANIMES",Dungeon ni Deai S01E{ep:02d}')
+            lines.append(f"http://cdn.example/series/u/p/dd_{ep}.mp4")
+        lines.append('#EXTINF:-1 group-title="FILMES / AVENTURA",Dungeon Siege (2007)')
+        lines.append("http://cdn.example/movie/u/p/ds2007.mp4")
+
+        catalog_db.import_text("\n".join(lines), label="Animes", source_key="test:animes", path=anime_db)
+        catalog_db.invalidate_query_cache()
+
+        # Default (group_series=False) retains individual episodes for backwards compat.
+        flat = catalog_db.list_channels(query="dungeon", limit=60, group_series=False, path=anime_db)
+        self.assertGreaterEqual(len(flat["channels"]), 10)
+
+        # Grouped search collapses episodes into Show entries while keeping the movie card separate.
+        grouped = catalog_db.list_channels(query="dungeon", limit=60, group_series=True, path=anime_db)
+        ch_list = grouped["channels"]
+        shows = [c for c in ch_list if c.get("isShow")]
+        movies = [c for c in ch_list if not c.get("isShow")]
+        self.assertEqual({s["showKey"] for s in shows}, {"Dungeon Meshi", "Dungeon ni Deai"})
+        by_show = {s["showKey"]: s for s in shows}
+        self.assertEqual(by_show["Dungeon Meshi"]["count"], 6)
+        self.assertEqual(by_show["Dungeon ni Deai"]["count"], 4)
+        self.assertEqual([m["name"] for m in movies], ["Dungeon Siege (2007)"])
+
+        # Explicit episode query bypasses collapsing so direct episode lookup still works.
+        ep_res = catalog_db.list_channels(query="dungeon meshi s01e03", limit=20, group_series=True, path=anime_db)
+        self.assertTrue(any((not c.get("isShow")) and "S01E03" in c["name"] for c in ep_res["channels"]))
+
+        # HTTP endpoint respects ?group_series=1.
+        prev_db = os.environ.get("CATALOG_DB")
+        prev_cache = os.environ.get("CACHE_DIR")
+        os.environ["CATALOG_DB"] = str(anime_db)
+        os.environ["CACHE_DIR"] = str(self.tmp.name)
+        catalog_db.invalidate_query_cache()
+        try:
+            with app.test_client() as client, \
+                 mock.patch("routes.iptv._catalog_enabled", return_value=True), \
+                 mock.patch("core.access.has_active_admin", return_value=False):
+                resp = client.get(
+                    "/api/iptv/channels?compact=1&limit=60&group_series=1&q=dungeon",
+                    base_url="http://192.168.100.73:7833",
+                )
+                self.assertEqual(resp.status_code, 200)
+                payload = resp.get_json() or {}
+                self.assertEqual(len(payload.get("channels") or []), 3)
+        finally:
+            if prev_db is None:
+                os.environ.pop("CATALOG_DB", None)
+            else:
+                os.environ["CATALOG_DB"] = prev_db
+            if prev_cache is None:
+                os.environ.pop("CACHE_DIR", None)
+            else:
+                os.environ["CACHE_DIR"] = prev_cache
+            catalog_db.invalidate_query_cache()
+
+        # UI JS test: Search URL includes group_series=1, parses Show card, opens episodes, returns to search.
+        node_bin = shutil.which("node") or "/home/alan/Sophia/venv/lib/python3.12/site-packages/playwright/driver/node"
+        if Path(node_bin).is_file():
+            app_root = next(
+                (
+                    cand
+                    for cand in (
+                        Path(os.environ.get("APP_DIR") or ""),
+                        Path(__file__).resolve().parents[1] / "app",
+                        Path(__file__).resolve().parents[2] / "app",
+                    )
+                    if cand.is_dir() and (cand / "app.js").is_file()
+                ),
+                None,
+            )
+            self.assertIsNotNone(app_root, "app directory not found")
+            js_ui_test = r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const appRoot = process.argv[1];
+const dom = {};
+const mkEl = (id) => ({ id, value: "", innerHTML: "", className: "", style: {}, addEventListener: () => {}, focus: () => {} });
+const sandbox = {
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+    JSON, Math, Date, Number, String, Boolean, Array, Object, RegExp, Error,
+    encodeURIComponent, decodeURIComponent, isFinite, parseInt, parseFloat,
+    IS_WEB_PREVIEW: true, IS_TIZEN: false, IS_CLIENT_PROCESSING: false,
+    PROXY_URL: "http://127.0.0.1:7833",
+    tvKey: null,
+    logToPC: () => {},
+    appendDeviceParam: (u) => u,
+    getDeviceId: () => "web-test",
+    readPrefKey: () => "",
+    writePrefKey: () => {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    location: { protocol: "http:", host: "127.0.0.1:7833", hostname: "127.0.0.1", href: "http://127.0.0.1:7833/tv" },
+    navigator: { userAgent: "Chrome/159" },
+    document: { getElementById: (id) => (dom[id] = dom[id] || mkEl(id)), querySelectorAll: () => [], addEventListener: () => {} },
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(appRoot, "app.js"), "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(path.join(appRoot, "ui.js"), "utf8"), sandbox);
+
+const Main = sandbox.Main;
+const UI = sandbox.UI;
+Main.saveYtSearchTerm = () => {};
+UI.showView = (v) => { UI.screen = v; };
+UI.stopViewerPoll = () => {};
+UI.stopHomeLive = () => {};
+UI.bindSearchInput = () => {};
+UI.renderSearchResults = () => {};
+UI.updateSearchScroll = () => {};
+UI.renderApp = () => {};
+UI.loadShowEpisodes = () => {};
+UI.fetchShowStripMeta = () => {};
+UI.refreshFocus = () => {};
+
+const qUrl = UI.searchIptvQueryUrl("dungeon", 0);
+assert.ok(qUrl.indexOf("group_series=1") !== -1, "Search query URL must request group_series=1");
+
+const parsed = UI.parseSearchIptvPayload(JSON.stringify({
+    channels: [{
+        id: "dm-1",
+        name: "Dungeon Meshi",
+        showKey: "Dungeon Meshi",
+        isShow: true,
+        count: 6,
+        mediaType: "series",
+        group: "ANIMES",
+        quality: "1080p",
+        streamPath: "/stream.ts?b64=YQ=="
+    }],
+    total: 1,
+    has_more: false
+}));
+assert.strictEqual(parsed.list.length, 1);
+assert.strictEqual(parsed.list[0].item.isShow, true);
+assert.ok(parsed.list[0].sub.indexOf("6 epis") !== -1);
+
+UI.screen = "search";
+UI.search.query = "dungeon";
+UI.search.results = parsed.list;
+UI.playSearchResult(0);
+assert.strictEqual(UI.screen, "app");
+assert.strictEqual(UI.app.catSubView, "episodes");
+assert.strictEqual(UI.app.catShowTitle, "Dungeon Meshi");
+assert.strictEqual(UI._searchReturnAfterShow, true);
+
+UI.closeSeriesShow();
+assert.strictEqual(UI.screen, "search", "Back from episode list opened from Search must return to Search");
+
+// Adaptive card orientation & aspect ratio detection.
+Main.iptvCategoryCounts = [
+    { name: "ANIMES", count: 10, mediaType: "series" },
+    { name: "Esportes", count: 10, mediaType: "live" }
+];
+UI.screen = "app";
+UI.app.tab = 1;
+UI.app.iptvView = "cat";
+UI.app.catName = "ANIMES";
+UI.app.catIsSeries = true;
+UI.app.catSubView = "";
+assert.strictEqual(UI.isCategoryPortraitMode(), true);
+assert.strictEqual(UI.categoryGridCols(), 5);
+
+UI.app.catName = "Esportes";
+UI.app.catIsSeries = false;
+UI.app.catItems = [{ id: "sp", title: "SporTV HD", mediaType: "live", source: "iptv", thumb: "http://t/logo.png" }];
+assert.strictEqual(UI.isCategoryPortraitMode(), false);
+assert.strictEqual(UI.categoryGridCols(), 4);
+
+const adaptShow = UI.cardAdaptiveInfo({ isShow: true, mediaType: "series", source: "iptv", thumb: "http://t/poster.jpg" }, false);
+assert.ok(adaptShow.extraCls.indexOf("mc-fit-portrait-split") !== -1, "Portrait poster inside horiz slot uses split poster layout");
+
+const fakeCard = { className: "mc-card", getAttribute: () => "1" };
+UI.onCardImgLoad({ naturalWidth: 420, naturalHeight: 140, getAttribute: (k) => k === "data-src" ? "http://t/wide.png" : "horiz", parentNode: fakeCard });
+assert.ok(fakeCard.className.indexOf("mc-fit-logo") !== -1, "Wide channel logo must receive mc-fit-logo");
+"""
+            res = subprocess.run([node_bin, "-e", js_ui_test, str(app_root)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

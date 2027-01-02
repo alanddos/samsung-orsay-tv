@@ -2758,6 +2758,11 @@ var Main = {
                 isVod: this.isVodItem(ch.url || "", ch.kind || "", cleanGroup),
                 id: ch.id || "",
                 groupKey: ch.groupKey || "",
+                isShow: !!ch.isShow,
+                showKey: ch.showKey || "",
+                count: parseInt(ch.count, 10) || 0,
+                episodesCount: parseInt(ch.episodesCount, 10) || 0,
+                stub: !!ch.stub,
                 fallbacks: ch.fallbacks || [],
                 url: ch.url || "",
                 tvgId: ch.tvgId || "",
@@ -3743,6 +3748,15 @@ var Main = {
             this.showLoadingPanel(mediaType.toUpperCase(), it.title, "AUTO", "EXTRAINDO URL DO YOUTUBE...");
             if (this.videoEl) {
                 try { this.videoEl.pause(); this.videoEl.src = ""; this.videoEl.removeAttribute("src"); this.videoEl.load(); } catch (evc) {}
+                if (IS_WEB_PREVIEW) {
+                    try {
+                        var _ytUnlockP = this.videoEl.play();
+                        if (_ytUnlockP && typeof _ytUnlockP.catch === "function") _ytUnlockP.catch(function() {});
+                    } catch (evu) {}
+                    if (this._webAudioNight && this._webAudioNight.ctx && this._webAudioNight.ctx.state === "suspended" && typeof this._webAudioNight.ctx.resume === "function") {
+                        try { this._webAudioNight.ctx.resume(); } catch (ewaRes) {}
+                    }
+                }
             }
             var targetKey = (it.url || "") + "::" + (it.title || "");
             this.fetchRelatedFor(it, targetKey);
@@ -4066,7 +4080,18 @@ var Main = {
             this.castLastRecoverTs = 0;
         }
         if (!started) {
-            if ((now - (this.playStartTs || now)) < 18000) return;
+            var waitElapsed = now - (this.playStartTs || now);
+            if (waitElapsed >= 2500 && !this._vodPrebufPending && this.videoEl.readyState >= 2) {
+                if (this._webAudioNight && this._webAudioNight.ctx && this._webAudioNight.ctx.state === "suspended" && typeof this._webAudioNight.ctx.resume === "function") {
+                    try { this._webAudioNight.ctx.resume(); } catch (ewa2) {}
+                }
+                if (this.videoEl.paused) {
+                    this._playVideoSafe(this.videoEl, this._vodPrebufToken);
+                } else {
+                    this._alignVideoBufferedStart(this.videoEl);
+                }
+            }
+            if (waitElapsed < 18000) return;
             logToPC("cast_start_timeout");
             this._castLastProgressTs = now;
             this.recoverCastStream("start_timeout", false, false);
@@ -6086,12 +6111,15 @@ var Main = {
         this.isPlaying = true;
         this.isPaused = false;
         this._vodPrebufPending = false;
-        if (IS_WEB_PREVIEW && this.videoEl && !this.castMode && this.videoEl.paused) {
-            // Preserve Chrome/Opera sticky user-gesture activation across async /resolve and VOD prebuffer.
+        if (IS_WEB_PREVIEW && this.videoEl && this.videoEl.paused) {
+            // Preserve Chrome/Opera sticky user-gesture activation across async /resolve, YT /cast, and VOD prebuffer.
             try {
                 var _unlockP = this.videoEl.play();
                 if (_unlockP && typeof _unlockP.catch === "function") _unlockP.catch(function() {});
             } catch (eup) {}
+            if (this._webAudioNight && this._webAudioNight.ctx && this._webAudioNight.ctx.state === "suspended" && typeof this._webAudioNight.ctx.resume === "function") {
+                try { this._webAudioNight.ctx.resume(); } catch (ewaOpen) {}
+            }
         }
         if (this.shouldResolveOffload(meta, streamUrl)) {
             this._startOffloadResolve(badge, title, streamUrl, meta, playOffset);
@@ -7078,11 +7106,13 @@ var Main = {
         logToPC("play_url=" + fullUrl);
         this._syncWebAudioNightState(fullUrl);
         if (this.videoEl) {
+            // Reset BEFORE minting pbToken: _resetVideoMediaOnly() increments _vodPrebufToken internally,
+            // so reading pbToken beforehand caused _playVideoSafe(vid, pbToken) to drop every start attempt!
+            this._resetVideoMediaOnly();
             this._vodPrebufToken = (this._vodPrebufToken || 0) + 1;
             var pbToken = this._vodPrebufToken;
             var vid = this.videoEl;
             var self = this;
-            this._resetVideoMediaOnly();
             try { if (this.swVolume < 1.0) vid.volume = this.swVolume; } catch (ev0) {}
             try { vid.preload = "auto"; } catch (ep0) {}
             var useMseFmp4 = !!(
@@ -7094,12 +7124,13 @@ var Main = {
                 (this.castMode || (!nativeDirectVod && this.isResumableItem(meta)))
             );
             var startDirectSrc = function() {
-                if (self.view !== "player" || self.videoEl !== vid) return;
+                if (self.view !== "player" || self.videoEl !== vid || pbToken !== self._vodPrebufToken) return;
+                self._teardownMseSession();
                 vid.src = fullUrl;
                 try { vid.load(); } catch (e1) {}
-                if (IS_WEB_PREVIEW && !self.castMode && self.isResumableItem(meta)) {
-                    self.startVodPrebuffer(pbToken, badge, title, (meta && meta.quality) ? meta.quality : "AUTO");
-                } else {
+                if (IS_WEB_PREVIEW && (self.castMode || (!nativeDirectVod && self.isResumableItem(meta)))) {
+                    self.startVodPrebuffer(pbToken, badge, title, self.castMode ? "CAST" : ((meta && meta.quality) ? meta.quality : "AUTO"));
+                } else if (!self.isPaused) {
                     self._playVideoSafe(vid, pbToken);
                 }
             };
@@ -7107,9 +7138,13 @@ var Main = {
                 if (self.view !== "player" || !self.isPlaying || self.videoEl !== vid || pbToken !== self._vodPrebufToken) return;
                 self._vodPrebufPending = false;
                 var r = String(reason || "");
-                // Network / timeout / HTTP failures must try mirror fallback first rather
-                // than immediately respawning a duplicate proxy FFmpeg on the same URL.
+                // Network / timeout / HTTP failures must try mirror fallback (or cast recover)
+                // rather than spawning another duplicate 0-byte proxy FFmpeg on the same broken URL.
                 if (r === "init_timeout" || r.indexOf("http_") === 0 || r === "empty_stream") {
+                    if (self.castMode) {
+                        self.recoverCastStream("mse_" + r, false, false);
+                        return;
+                    }
                     if (self.playFallback()) return;
                     if (r === "init_timeout" || r === "http_404" || r === "http_403") {
                         self.showVodError("Stream indisponivel ou tempo esgotado.");
@@ -7119,13 +7154,14 @@ var Main = {
                 startDirectSrc();
             };
             if (useMseFmp4) {
-                if (IS_WEB_PREVIEW && !self.castMode && self.isResumableItem(meta)) {
+                var wantMsePrebuf = !!(IS_WEB_PREVIEW && (self.castMode || self.isResumableItem(meta)));
+                if (wantMsePrebuf) {
                     this._vodPrebufPending = true;
                 }
                 this._loadFmp4MseStream(vid, fullUrl, onMseFallback, function() {
                     if (self.view !== "player" || self.videoEl !== vid) return;
-                    if (IS_WEB_PREVIEW && !self.castMode && self.isResumableItem(meta)) {
-                        self.startVodPrebuffer(pbToken, badge, title, (meta && meta.quality) ? meta.quality : "AUTO");
+                    if (wantMsePrebuf) {
+                        self.startVodPrebuffer(pbToken, badge, title, self.castMode ? "CAST" : ((meta && meta.quality) ? meta.quality : "AUTO"));
                     } else if (!self.isPaused) {
                         self._playVideoSafe(vid, pbToken);
                     }
@@ -7138,10 +7174,30 @@ var Main = {
         this.pollStatusNow();
     },
 
+    _alignVideoBufferedStart: function(vid) {
+        if (!vid || vid.seeking || this.pendingNativeSeek) return false;
+        try {
+            var b = vid.buffered;
+            var ct = isFinite(vid.currentTime) ? (vid.currentTime || 0) : 0;
+            if (b && b.length > 0 && ct < 0.05) {
+                var bStart = b.start(0) || 0;
+                if (bStart > ct + 0.02 && bStart < 1.5 && (b.end(0) || 0) > bStart) {
+                    vid.currentTime = bStart + 0.005;
+                    return true;
+                }
+            }
+        } catch (eb) {}
+        return false;
+    },
+
     _playVideoSafe: function(vid, pbToken) {
         var self = this;
         if (!vid || this.videoEl !== vid || this.view !== "player" || !this.isPlaying || this.isPaused || this._pauseBufferBusy) return;
         if (typeof pbToken === "number" && pbToken !== this._vodPrebufToken) return;
+        this._alignVideoBufferedStart(vid);
+        if (this._webAudioNight && this._webAudioNight.ctx && this._webAudioNight.ctx.state === "suspended" && typeof this._webAudioNight.ctx.resume === "function") {
+            try { this._webAudioNight.ctx.resume(); } catch (ewaP) {}
+        }
         try {
             var p = vid.play();
             if (p && typeof p.then === "function") {
@@ -7170,11 +7226,12 @@ var Main = {
         var self = this;
         var startedAt = new Date().getTime();
         var readySince = 0;
-        var is4kVod = (String(qual || "").toUpperCase().indexOf("4K") !== -1) ||
-            /4K|UHD|2160/i.test(String(title || this.currentStreamTitle || ""));
-        var targetSec = is4kVod ? (this._mseSession ? 9.5 : 8.5) : (this._mseSession ? 6.5 : 4.5);
-        var maxWaitMs = is4kVod ? 16000 : (this._mseSession ? 11000 : 5200);
-        var maxTotalMs = Math.max(18000, maxWaitMs + 7000);
+        var isCastStream = !!this.castMode;
+        var is4kVod = !isCastStream && ((String(qual || "").toUpperCase().indexOf("4K") !== -1) ||
+            /4K|UHD|2160/i.test(String(title || this.currentStreamTitle || "")));
+        var targetSec = isCastStream ? 1.0 : (is4kVod ? (this._mseSession ? 9.5 : 8.5) : (this._mseSession ? 6.5 : 4.5));
+        var maxWaitMs = isCastStream ? 3800 : (is4kVod ? 16000 : (this._mseSession ? 11000 : 5200));
+        var maxTotalMs = isCastStream ? 6500 : Math.max(18000, maxWaitMs + 7000);
         this._vodPrebufPending = true;
         function step() {
             var vid = self.videoEl;
@@ -9368,7 +9425,7 @@ var Main = {
             self._clearOffloadWatchdog();
             self._clearStallWaitTimer();
             if (!self.isLiveChannel()) self.updateVodTimeDisplay();
-            if (!self.castMode && !self.isPaused && self.isPlaying && self.view === "player" &&
+            if (!self.isPaused && self.isPlaying && self.view === "player" &&
                 !self._pauseBufferBusy && !self._vodPrebufPending && self.videoEl && self.videoEl.paused &&
                 !self.videoEl.ended && !self.videoEl.seeking) {
                 self._playVideoSafe(self.videoEl, self._vodPrebufToken);

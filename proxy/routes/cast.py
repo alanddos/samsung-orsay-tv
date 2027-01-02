@@ -324,10 +324,14 @@ def build_cast_ffmpeg_cmd(
     start_sec: float = 0.0,
     has_video: bool = True,
     video_codec: str = '',
+    user_agent: str = '',
 ):
     """Build unified FFmpeg remux command for YouTube streams (TS for Orsay TV / MP4 for Web)."""
     is_h264 = (not video_codec) or ('avc1' in video_codec) or ('h264' in video_codec)
-    user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    eff_ua = (
+        str(user_agent or '').strip()
+        or 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    )
 
     ffmpeg_cmd = [
         get_ffmpeg_binary(),
@@ -349,7 +353,7 @@ def build_cast_ffmpeg_cmd(
                 '-reconnect_delay_max', '4',
                 '-reconnect_on_http_error', '4xx,5xx',
             ])
-        opts.extend(['-user_agent', user_agent])
+        opts.extend(['-user_agent', eff_ua])
         if start_sec > 0.5:
             opts.extend(['-ss', f'{start_sec:.2f}'])
         opts.extend(['-i', inp])
@@ -451,15 +455,8 @@ def cast_stream():
     media_type = mgr.get_media_type()
     has_video = getattr(curr, 'has_video', True)
     video_codec = str(getattr(curr, 'video_codec', '') or '').lower()
+    stream_ua = mgr.get_stream_user_agent()
     print(f"[OrsayCast] Remuxing stream (fmt={fmt}, start={start_sec:.1f}s, type={media_type}, vcodec={video_codec}, inputs={len(inputs)})")
-
-    ffmpeg_cmd, out_mime, out_name = build_cast_ffmpeg_cmd(
-        inputs,
-        fmt=fmt,
-        start_sec=start_sec,
-        has_video=has_video,
-        video_codec=video_codec,
-    )
 
     popen_kwargs = {
         'stdout': subprocess.PIPE,
@@ -468,10 +465,68 @@ def cast_stream():
     if os.name != 'nt':
         popen_kwargs['start_new_session'] = True
 
-    proc = subprocess.Popen(ffmpeg_cmd, **popen_kwargs)
-    if not mgr.set_active_process(proc):
-        kill_process(proc)
+    def _spawn_and_read_first(in_urls, vid_flag, vcodec_val, ua_val):
+        cmd, mime_val, name_val = build_cast_ffmpeg_cmd(
+            in_urls,
+            fmt=fmt,
+            start_sec=start_sec,
+            has_video=vid_flag,
+            video_codec=vcodec_val,
+            user_agent=ua_val,
+        )
+        p = subprocess.Popen(cmd, **popen_kwargs)
+        if not mgr.set_active_process(p):
+            kill_process(p)
+            return None, b"", mime_val, name_val, True
+        rc = getattr(p.stdout, 'read1', p.stdout.read)
+        chunk0 = rc(65536)
+        return p, (chunk0 or b""), mime_val, name_val, False
+
+    proc, first_chunk, out_mime, out_name, stopped = _spawn_and_read_first(
+        inputs, has_video, video_codec, stream_ua
+    )
+    if stopped:
         return "Cast stopped", 409
+
+    if not first_chunk and curr.url:
+        if proc:
+            mgr.stop_active_stream(proc)
+        try:
+            import importlib
+            _cm = importlib.import_module("core.cast_manager")
+            vid_id = _cm._yt_video_id_from_url(curr.url)
+            if vid_id:
+                with _cm._YT_PREVIEW_CACHE_LOCK:
+                    _cm._YT_PREVIEW_CACHE.pop(vid_id, None)
+            print(f"[OrsayCast] Empty initial ffmpeg output; refreshing YouTube extraction for {curr.url}")
+            ext = _cm.extract_youtube_media(curr.url, media_type=media_type)
+            with mgr.lock:
+                if mgr.status != 'idle' and mgr.current_item() is curr:
+                    curr.direct_stream_url = ext.get("direct_v_url")
+                    curr.direct_audio_url = ext.get("direct_a_url")
+                    curr.direct_user_agent = str(ext.get("user_agent") or "")
+                    curr.has_video = bool(ext.get("has_video", has_video))
+                    curr.video_codec = str(ext.get("video_codec") or "")
+                    inputs = mgr.get_stream_inputs()
+                    has_video = curr.has_video
+                    video_codec = curr.video_codec.lower()
+                    stream_ua = curr.direct_user_agent
+        except Exception as _re_err:
+            print(f"[OrsayCast] Refresh extraction failed: {_re_err}")
+            inputs = []
+
+        if inputs and mgr.status != 'idle':
+            proc, first_chunk, out_mime, out_name, stopped = _spawn_and_read_first(
+                inputs, has_video, video_codec, stream_ua
+            )
+            if stopped:
+                return "Cast stopped", 409
+
+    if not first_chunk or not proc:
+        if proc:
+            mgr.stop_active_stream(proc)
+        return "Stream extraction returned empty output", 502
+
     sid = stream_tracker.begin_stream(
         title=getattr(curr, 'title', 'Cast') or 'Cast',
         kind=media_type,
@@ -490,6 +545,8 @@ def cast_stream():
     def generate():
         read_chunk = getattr(proc.stdout, 'read1', proc.stdout.read)
         try:
+            stream_tracker.record_chunk(sid, len(first_chunk))
+            yield first_chunk
             while True:
                 data = read_chunk(65536)
                 if not data:

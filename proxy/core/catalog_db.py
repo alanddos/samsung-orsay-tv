@@ -3232,7 +3232,7 @@ _SEARCH_EP_NUM_RE = re.compile(
     re.I,
 )
 _QUERY_EP_HINT_RE = re.compile(
-    r"\b(?:s\d{1,2}|e\d{1,3}|\d{1,2}x\d{1,3}|ep\.?\s*\d+|temporada)\b",
+    r"\b(?:[st]\d{1,2}\s*e\d{1,3}|s\d{1,2}|e\d{1,3}|\d{1,2}x\d{1,3}|ep\.?\s*\d+|temporada)\b",
     re.I,
 )
 
@@ -3309,6 +3309,7 @@ def _search_channels(
     offset: int,
     path: Optional[Path],
     skip_total: bool,
+    group_series: bool = False,
 ) -> Dict[str, Any]:
     """Fast, tokenized, relevance-ranked IPTV search over live + VOD catalog."""
     q_norm = norm_text(query)
@@ -3324,7 +3325,9 @@ def _search_channels(
     # small candidate pool (never scanning health across 900k+ rows).
     q_norm_quality = (quality or "").strip().lower()
     base_where = " AND ".join(simple_clauses)
-    pool_limit = max(offset + limit + 250, 450)
+    has_ep_hint = bool(_QUERY_EP_HINT_RE.search(q_norm))
+    group_shows = bool(group_series and not has_ep_hint)
+    pool_limit = max(offset + limit * 15, 1200) if group_shows else max(offset + limit + 250, 450)
     raw_by_id: Dict[str, sqlite3.Row] = {}
     truncated = False
 
@@ -3636,24 +3639,53 @@ def _search_channels(
     # Sort preliminarily before deduplication so best quality/health survives.
     filtered_rows.sort(key=_base_score)
 
-    # Collapse punctuation/mirror clones within same category and keep series
-    # diversity so 50 episodes of 1 show don't crowd out other matching shows/channels.
+    from core import xtream_series
+
+    # Collapse punctuation/mirror clones within same category and either collapse
+    # matching series/animes into Show cards (when group_series=True without episode
+    # hint) or keep series diversity so 50 episodes don't crowd out other shows.
     deduped: List[Tuple[int, sqlite3.Row]] = []
     seen_cards: set = set()
     show_counts: Dict[str, int] = {}
+    show_groups: Dict[str, Dict[str, Any]] = {}
     for r in filtered_rows:
         name = str(r["name"] or "")
         name_n = str(r["name_norm"] or norm_text(name))
         clean_key = _SEARCH_NON_ALNUM_RE.sub(" ", name_n).strip()
         grp_clean = _SEARCH_NON_ALNUM_RE.sub(" ", norm_text(str(r["group_name"] or ""))).strip()
+        show_k = series_show_key(name)
+        show_n = _SEARCH_NON_ALNUM_RE.sub(" ", norm_text(show_k)).strip()
+        mtype = str(r["media_type"] or r["kind"] or "").lower()
+        is_ep = bool(show_n and _EPISODE_ANY_RE.search(name))
+
+        if group_shows and show_n and ((is_ep and mtype != "live") or mtype == "series"):
+            s_key = f"show:{show_n}|{grp_clean}"
+            is_stub = xtream_series.is_xtream_series_stub(name, str(r["url"] or ""))
+            meta_s = show_groups.get(s_key)
+            if meta_s is None:
+                meta_s = {
+                    "row": r,
+                    "rep_id": str(r["id"]),
+                    "show_title": show_k or name,
+                    "ep_keys": set() if is_stub else {clean_key},
+                    "has_non_stub": (not is_stub),
+                    "logo": str(r["logo"] or ""),
+                }
+                show_groups[s_key] = meta_s
+                deduped.append((0, r))
+            else:
+                if not is_stub:
+                    meta_s["ep_keys"].add(clean_key)
+                    meta_s["has_non_stub"] = True
+                if not meta_s["logo"] and r["logo"]:
+                    meta_s["logo"] = str(r["logo"])
+            continue
+
         card_key = f"{clean_key}|{grp_clean}"
         if card_key in seen_cards:
             continue
         seen_cards.add(card_key)
 
-        show_k = series_show_key(name)
-        show_n = _SEARCH_NON_ALNUM_RE.sub(" ", norm_text(show_k)).strip()
-        is_ep = bool(show_n and show_n != clean_key)
         burst_tier = 0
         if is_ep and not has_ep_hint:
             seen_ep_cnt = show_counts.get(show_n, 0) + 1
@@ -3665,10 +3697,55 @@ def _search_channels(
     deduped.sort(key=lambda pair: (pair[0],) + _base_score(pair[1]))
     ordered_rows = [pair[1] for pair in deduped]
     page_rows = ordered_rows[offset : offset + limit]
-    total = len(ordered_rows) if not truncated else (exact_total if exact_total is not None else len(ordered_rows))
-    has_more = ((offset + len(page_rows)) < total) or (truncated and len(page_rows) >= limit)
+    channels = _channels_with_fallbacks(page_rows, path=path)
+    if group_shows and show_groups:
+        by_rep_id = {m["rep_id"]: m for m in show_groups.values()}
+        show_stubs: List[Dict[str, Any]] = []
+        show_targets: List[Dict[str, Any]] = []
+        for ch in channels:
+            m = by_rep_id.get(str(ch.get("id") or ""))
+            if not m:
+                continue
+            ep_cnt = len(m["ep_keys"]) if m["has_non_stub"] else 1
+            show_title = m["show_title"]
+            ch["isShow"] = True
+            ch["showKey"] = show_title
+            ch["name"] = show_title
+            ch["mediaType"] = "series"
+            ch["count"] = ep_cnt
+            ch["stub"] = (not m["has_non_stub"]) or (truncated and ep_cnt <= 2)
+            if not ch.get("logo") and m["logo"]:
+                ch["logo"] = _logo_proxy_url(m["logo"])
+            show_stubs.append({"title": show_title})
+            show_targets.append(ch)
+        if show_stubs:
+            enriched_s = enrich_shows_with_rich_meta(show_stubs, path=path)
+            for ch, enr in zip(show_targets, enriched_s):
+                if enr.get("rating"):
+                    ch["rating"] = enr["rating"]
+                if enr.get("year") and not ch.get("year"):
+                    ch["year"] = enr["year"]
+                if enr.get("tmdbGenre"):
+                    ch["tmdbGenre"] = enr["tmdbGenre"]
+                if enr.get("trailerId"):
+                    ch["trailerId"] = enr["trailerId"]
+                if enr.get("plot"):
+                    ch["plot"] = enr["plot"]
+                if enr.get("backdrop"):
+                    ch["backdrop"] = enr["backdrop"]
+                if enr.get("episodesCount"):
+                    ch["episodesCount"] = int(enr["episodesCount"])
+                    if ch.get("stub"):
+                        ch["count"] = int(enr["episodesCount"])
+
+    if group_shows:
+        total = len(ordered_rows)
+        has_more = (offset + len(page_rows)) < total
+    else:
+        total = len(ordered_rows) if not truncated else (exact_total if exact_total is not None else len(ordered_rows))
+        has_more = ((offset + len(page_rows)) < total) or (truncated and len(page_rows) >= limit)
     return {
-        "channels": _channels_with_fallbacks(page_rows, path=path),
+        "channels": channels,
         "total": total,
         "offset": offset,
         "has_more": has_more,
@@ -3792,6 +3869,7 @@ def list_channels(
     has_epg: bool = False,
     include_fallbacks: bool = True,
     dedupe: bool = True,
+    group_series: bool = False,
 ) -> Dict[str, Any]:
     """Return one page of channels plus the total count for the same filters."""
     cat = (category or "").strip()
@@ -3971,6 +4049,7 @@ def list_channels(
             offset=offset,
             path=path,
             skip_total=skip_total,
+            group_series=group_series,
         )
 
     sort_norm = (sort or "").strip().lower()

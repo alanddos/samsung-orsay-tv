@@ -584,6 +584,7 @@ def _parse_channel_filter_args(args: Any) -> Dict[str, Any]:
         "min_rating": min_rating,
         "sort": sort_mode,
         "has_epg": args.get("epg") == "1",
+        "group_series": args.get("group_series") == "1",
     }
 
 
@@ -685,6 +686,7 @@ def _catalog_list_channels():
         min_rating=fargs["min_rating"],
         sort=fargs["sort"],
         has_epg=has_epg,
+        group_series=fargs["group_series"],
     )
 
     if query and len(query) >= 2 and offset == 0 and page["channels"]:
@@ -712,6 +714,7 @@ def _catalog_list_channels():
                 min_rating=fargs["min_rating"],
                 sort=fargs["sort"],
                 has_epg=has_epg,
+                group_series=fargs["group_series"],
             )
 
     is_fav_filter = category_filter.lower() == "favoritos"
