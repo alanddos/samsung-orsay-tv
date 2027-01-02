@@ -543,6 +543,7 @@ html, body {
 .mc-app-grid-sec.with-cat-bar.with-dock { top: 65px; height: 350px; }
 .mc-app-grid-sec.with-cat-eps { top: 30px; height: 444px; }
 .mc-app-grid-sec.with-cat-eps.with-dock { top: 30px; height: 384px; }
+.mc-app-grid-sec.with-cat-eps.with-show-banner { top: 128px; height: 348px; }
 .mc-app-grid-scroll { position: absolute; left: 0; top: 0; width: 904px; }
 .mc-app-grid { padding: 6px 34px 26px 34px; }
 .mc-app-grid-sec.with-cat-bar .mc-app-grid,
@@ -2526,4 +2527,100 @@ html, body {
     line-height: 11px;
     max-height: 22px;
     overflow: hidden;
+}
+
+/* Header banner with cover + synopsis + quick actions when inside a series/anime */
+.mc-show-banner {
+    position: absolute;
+    left: 62px;
+    top: 30px;
+    width: 832px;
+    height: 94px;
+    padding: 8px 12px;
+    border: 1px solid #263144;
+    border-radius: 10px;
+    background-color: rgba(15, 22, 36, 0.94);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+    overflow: hidden;
+    box-sizing: border-box;
+    z-index: 14;
+}
+.mc-show-banner-poster {
+    position: absolute;
+    left: 10px;
+    top: 8px;
+    width: 54px;
+    height: 76px;
+    border-radius: 6px;
+    border: 1px solid #334155;
+    background-color: #161F30;
+    background-size: cover;
+    background-position: center center;
+}
+.mc-show-banner-body {
+    margin-left: 66px;
+    margin-right: 120px;
+    height: 76px;
+    overflow: hidden;
+}
+.mc-show-banner-head {
+    height: 20px;
+    line-height: 20px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.mc-show-banner-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #F8FAFC;
+    margin-right: 8px;
+}
+.mc-show-banner-meta {
+    font-size: 11px;
+    color: #94A3B8;
+}
+.mc-show-banner-meta b {
+    color: #FACC15;
+    margin-right: 6px;
+}
+.mc-show-banner-plot {
+    margin-top: 4px;
+    height: 50px;
+    font-size: 11px;
+    line-height: 16.5px;
+    color: #CBD5E1;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+}
+.mc-show-banner-actions {
+    position: absolute;
+    right: 10px;
+    top: 10px;
+    width: 106px;
+}
+.mc-banner-btn {
+    display: block;
+    height: 32px;
+    line-height: 30px;
+    margin-bottom: 8px;
+    text-align: center;
+    border-radius: 8px;
+    border: 1px solid #334155;
+    background-color: #1E293B;
+    color: #E2E8F0;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    box-sizing: border-box;
+}
+.mc-banner-btn:last-child {
+    margin-bottom: 0;
+}
+.mc-banner-btn.primary {
+    background-color: #065F46;
+    border-color: #10B981;
+    color: #ECFDF5;
 }

@@ -1788,6 +1788,7 @@ var UI = {
         var metaBar = document.getElementById("iptvMetaBar");
         var fixedHead = document.getElementById("catFixedHead");
         var focusDock = document.getElementById("catFocusDock");
+        var showBanner = document.getElementById("catShowBanner");
         if (heroEl) heroEl.style.display = (isRows || isGrid) ? "none" : "block";
         if (pillSec) pillSec.style.display = (isRows || isGrid) ? "none" : "block";
         if (railSec) railSec.style.display = (isRows || isGrid) ? "none" : "block";
@@ -1803,6 +1804,7 @@ var UI = {
         if (!isCat) {
             if (fixedHead) fixedHead.style.display = "none";
             if (focusDock) focusDock.style.display = "none";
+            if (showBanner) showBanner.style.display = "none";
         }
 
         var items = this.app.items || [];
@@ -2236,9 +2238,9 @@ var UI = {
 
     hasCategoryDock: function() {
         if (!this.app || this.app.tab !== 1 || this.app.iptvView !== "cat") return false;
-        var inEps = (this.app.catSubView === "episodes");
+        if (this.app.catSubView === "episodes") return false;
         var items = this.visibleCatItems();
-        return !!(items.length > 0 || (inEps && this.app.catShowInfo));
+        return !!(items.length > 0);
     },
 
     hasCategoryFooterBanner: function() {
@@ -2257,7 +2259,7 @@ var UI = {
         var inEps = (this.app.catSubView === "episodes");
         var hasDock = this.hasCategoryDock();
         if (!inEps) return hasDock ? 350 : 409;
-        return hasDock ? 384 : 444;
+        return 348;
     },
 
     categoryGridContentHeight: function() {
@@ -2279,6 +2281,7 @@ var UI = {
         var metaBar = document.getElementById("iptvMetaBar");
         var fixedHead = document.getElementById("catFixedHead");
         var focusDock = document.getElementById("catFocusDock");
+        var showBanner = document.getElementById("catShowBanner");
         var gridSec = document.getElementById("appGridSec");
         if (metaBar) metaBar.style.display = showBar ? "block" : "none";
         if (fixedHead) {
@@ -2288,9 +2291,13 @@ var UI = {
         if (focusDock) {
             focusDock.style.display = (inCat && showDock) ? "block" : "none";
         }
+        if (showBanner) {
+            showBanner.style.display = inEps ? "block" : "none";
+        }
         if (gridSec && inCat) {
             var cls = "mc-app-grid-sec " + (showBar ? "with-cat-bar" : "with-cat-eps");
-            if (showDock) cls += " with-dock";
+            if (inEps) cls += " with-show-banner";
+            else if (showDock) cls += " with-dock";
             gridSec.className = cls;
         }
         if (showBar) this.renderIptvMetaBar();
@@ -3285,7 +3292,13 @@ var UI = {
         this.fetchShowStripMeta(show.title);
     },
 
-    loadShowEpisodes: function(title, offset) {
+    cleanShowCompareKey: function(s) {
+        var t = String(s || "");
+        if (window.Main && Main.cleanDisplayTitle) t = Main.cleanDisplayTitle(t);
+        return t.replace(/^[-+]\s+/, "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "").toLowerCase();
+    },
+
+    loadShowEpisodes: function(title, offset, skipCat) {
         // The server returns the whole show up to limit=500 per page. Novels
         // routinely have 1000+ episodes, so the list is fetched incrementally
         // and only the first 100 cards are rendered at a time (WebKit TVs get
@@ -3300,6 +3313,7 @@ var UI = {
             this.app.catEpsOffset = 0;
             this.app.catEpLimit = 100;
             this.app.catEpsHasMore = false;
+            this.app.catEpsLoading = false;
             this.app.catLoading = true;
         } else {
             this.app.catEpsLoading = true;
@@ -3308,26 +3322,35 @@ var UI = {
             ? Main.buildIptvFilterQuery({ skipType: true, skipGenre: true, skipYear: true, skipRating: true, skipSort: true })
             : "";
         var url = PROXY_URL + "/api/iptv/channels?compact=1&limit=500&offset=" + start + "&_t=" + new Date().getTime() + filterQs;
-        if (this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
+        if (!skipCat && this.app.catName) url += "&cat=" + encodeURIComponent(this.app.catName);
         url += "&q=" + encodeURIComponent(title || "");
+        var wantNorm = this.cleanShowCompareKey(title);
         Main.xhrGet(url, function(st, txt) {
             if (token !== (parseInt(self.app.catToken, 10) || 0)) return;
-            if (self.app.catSubView !== "episodes" || self.app.catShowTitle !== title) return;
-            self.app.catLoading = false;
-            self.app.catEpsLoading = false;
+            if (self.app.catSubView !== "episodes" || self.cleanShowCompareKey(self.app.catShowTitle) !== wantNorm) return;
             if (st !== 200) {
+                self.app.catLoading = false;
+                self.app.catEpsLoading = false;
                 self.renderCategoryGrid();
                 return;
             }
+            var gotEps = 0;
             try {
                 var d = JSON.parse(txt) || {};
                 var batch = Main.mapIptvArray(d.channels || []);
                 var raw = batch.length;
                 var episodes = first ? [] : (self.app.catEpisodes || []);
                 for (var i = 0; i < batch.length; i++) {
-                    if (self.seriesShowKey(batch[i].title || "") !== title) continue;
+                    if (self.cleanShowCompareKey(self.seriesShowKey(batch[i].title || "")) !== wantNorm) continue;
                     episodes.push(batch[i]);
                 }
+                gotEps = episodes.length;
+                if (first && gotEps === 0 && !skipCat && self.app.catName) {
+                    self.loadShowEpisodes(title, 0, true);
+                    return;
+                }
+                self.app.catLoading = false;
+                self.app.catEpsLoading = false;
                 self.app.catEpisodes = (window.Main && Main.dedupeAndSortEpisodes)
                     ? Main.dedupeAndSortEpisodes(episodes)
                     : self.sortEpisodes(episodes);
@@ -3343,6 +3366,8 @@ var UI = {
                     self.app.cardIdx = Math.max(0, visible - 1);
                 }
             } catch (e) {
+                self.app.catLoading = false;
+                self.app.catEpsLoading = false;
                 if (first) self.app.catEpisodes = [];
             }
             self.renderCategoryGrid();
@@ -3460,11 +3485,13 @@ var UI = {
         var backLabel = (this.app.catSubView === "episodes")
             ? (this._searchReturnAfterShow ? "Voltar à busca" : "Todas as séries")
             : "Voltar";
-        var canDetails = (this.app.catSubView === "episodes" || items.length > 0);
+        var inEps = (this.app.catSubView === "episodes");
+        var canDetails = (inEps || items.length > 0);
         var headHtml = '<div class="mc-sec-head" style="margin:0;">' +
             '<span id="catBackBtn" onclick="UI.catBackAction();">' + backLabel + '</span>' +
             '<span id="catSearchBtn" onclick="UI.openCategorySearch();">Buscar</span>' +
-            (canDetails ? '<span id="catDetailsBtn" onclick="UI.openFocusedCategoryDetails();">Detalhes &amp; Similares</span>' : '') +
+            (canDetails ? ('<span id="catDetailsBtn" onclick="UI.openFocusedCategoryDetails();">' + (inEps ? 'Detalhes' : 'Detalhes &amp; Similares') + '</span>') : '') +
+            (inEps ? '<span id="catSimBtn" onclick="UI.openShowDetails(true);">Similares</span>' : '') +
             '<span class="mc-sec-meta">' + this.esc(headTitle || "") + (totalShows ? " (" + totalShows + ")" : "") + '</span></div>';
 
         var html = "";
@@ -3489,6 +3516,7 @@ var UI = {
             }
             grid.innerHTML = html + '<div class="mc-row-loading">' + this.esc(emptyMsg) + '</div>';
             this.syncCategoryBarLayout();
+            if (inEps) this.renderShowBanner();
             if (focusDock) this.updateCatFocusStrip();
             return;
         }
@@ -3524,6 +3552,7 @@ var UI = {
         }
         grid.innerHTML = html;
         this.syncCategoryBarLayout();
+        if (inEps) this.renderShowBanner();
         if (focusDock) this.updateCatFocusStrip();
     },
 
@@ -5425,9 +5454,12 @@ var UI = {
                 this.updateCatFocusStrip();
             }
             else if (a === "catHead") {
-                var headIds = (this.app.catSubView === "episodes" || this.visibleCatItems().length > 0)
-                    ? ["catBackBtn", "catSearchBtn", "catDetailsBtn"]
-                    : ["catBackBtn", "catSearchBtn"];
+                var inEpsH = (this.app.catSubView === "episodes");
+                var headIds = inEpsH
+                    ? ["catBackBtn", "catSearchBtn", "catDetailsBtn", "catSimBtn"]
+                    : ((this.visibleCatItems().length > 0)
+                        ? ["catBackBtn", "catSearchBtn", "catDetailsBtn"]
+                        : ["catBackBtn", "catSearchBtn"]);
                 this.addFocus(headIds[this.app.catHeadIdx || 0] || "catBackBtn");
                 this.updateCatFocusStrip();
             }
@@ -5700,10 +5732,11 @@ var UI = {
         }
         if (this.app.tab === 1) {
             if (a === "catHead") {
-                var headCnt = (this.app.catSubView === "episodes" || this.visibleCatItems().length > 0) ? 3 : 2;
+                var inEpsK = (this.app.catSubView === "episodes");
+                var headCnt = inEpsK ? 4 : ((this.visibleCatItems().length > 0) ? 3 : 2);
                 if (l) this.app.catHeadIdx = Math.max(0, (this.app.catHeadIdx || 0) - 1);
                 else if (r) this.app.catHeadIdx = Math.min(headCnt - 1, (this.app.catHeadIdx || 0) + 1);
-                else if (u) this.focusArea = (this.app.catSubView === "episodes") ? "topbar" : "iptvBar";
+                else if (u) this.focusArea = inEpsK ? "topbar" : "iptvBar";
                 else if (d) {
                     if (this.visibleCatItems().length > 0) {
                         this.focusArea = "catGrid";
@@ -5715,6 +5748,7 @@ var UI = {
                     if (hi === 0) this.catBackAction();
                     else if (hi === 1) this.openCategorySearch();
                     else if (hi === 2) this.openFocusedCategoryDetails();
+                    else if (hi === 3 && inEpsK) this.openShowDetails(true);
                     return false;
                 } else if (ret) { this.catBackAction(); return false; }
                 this.refreshFocus(); return false;
@@ -6751,22 +6785,66 @@ var UI = {
     },
 
     /* ---------- MODAL DE DETALHES (SINOPSE, NOTA, TRAILER) ---------- */
+    renderShowBanner: function() {
+        var el = document.getElementById("catShowBanner");
+        if (!el || !this.app || this.app.iptvView !== "cat" || this.app.catSubView !== "episodes") return;
+        var si = this.app.catShowInfo || {};
+        var firstEp = (this.app.catEpisodes && this.app.catEpisodes.length) ? this.app.catEpisodes[0] : null;
+        var rawTitle = si.title || this.app.catShowTitle || "Série";
+        var dispTitle = (window.Main && Main.cleanDisplayTitle) ? Main.cleanDisplayTitle(rawTitle) : rawTitle;
+        var cover = si.cover || (firstEp ? firstEp.thumb : "") || si.backdrop || "";
+        var metaParts = [];
+        if (si.rating > 0) metaParts.push("<b>&#9733; " + this.esc(String(si.rating)) + "</b>");
+        if (si.year > 0) metaParts.push(this.esc(String(si.year)));
+        var epTotal = parseInt(this.app.catEpsTotal, 10) || (this.app.catEpisodes || []).length || parseInt(si.episodesCount, 10) || 0;
+        if (epTotal > 0) metaParts.push(epTotal + (epTotal === 1 ? " ep" : " eps"));
+        if (si.tmdbGenre) metaParts.push(this.esc(si.tmdbGenre));
+        var plotTxt = si.plot || (this.app.catLoading ? "Carregando sinopse e episódios..." : "Sinopse indisponível para este título.");
+        el.innerHTML = '<div class="mc-show-banner-poster"' + (cover ? (' style="background-image:url(&quot;' + this.esc(cover) + '&quot;);"') : '') + '></div>' +
+            '<div class="mc-show-banner-body">' +
+            '<div class="mc-show-banner-head"><span class="mc-show-banner-title">' + this.esc(dispTitle) + '</span>' +
+            (metaParts.length ? ('<span class="mc-show-banner-meta">' + metaParts.join(" &nbsp;•&nbsp; ") + '</span>') : '') +
+            '</div>' +
+            '<div class="mc-show-banner-plot">' + this.esc(plotTxt) + '</div>' +
+            '</div>' +
+            '<div class="mc-show-banner-actions">' +
+            '<span class="mc-banner-btn primary" onclick="UI.openShowDetails(true);">Similares</span>' +
+            '<span class="mc-banner-btn" onclick="UI.openShowDetails(false);">' + (si.trailerId ? 'Trailer &amp; Info' : 'Mais detalhes') + '</span>' +
+            '</div>';
+    },
+
     fetchShowStripMeta: function(showTitle) {
         if (!showTitle || !this.app || this.app.catSubView !== "episodes") return;
         var cur = this.app.catShowInfo || {};
-        if (cur.plot && (cur.tmdbGenre || cur.trailerId)) return;
+        if (cur.plot && (cur.tmdbGenre || cur.trailerId) && cur.cover) return;
         var self = this;
         var token = parseInt(this.app.catToken, 10) || 0;
+        var wantNorm = this.cleanShowCompareKey(showTitle);
         var url = PROXY_URL + "/api/iptv/details?kind=series&show=" + encodeURIComponent(showTitle) + "&_t=" + new Date().getTime();
         Main.xhrGet(url, function(st, txt) {
             if (token !== (parseInt(self.app.catToken, 10) || 0)) return;
-            if (self.app.catSubView !== "episodes" || self.app.catShowTitle !== showTitle) return;
+            if (self.app.catSubView !== "episodes" || self.cleanShowCompareKey(self.app.catShowTitle) !== wantNorm) return;
             if (st !== 200) return;
             try {
                 var d = JSON.parse(txt) || {};
                 if (!d.found) return;
-                self.app.catShowInfo = d;
-                self.renderCategoryGrid();
+                var prev = self.app.catShowInfo || {};
+                var normUrl = function(u) {
+                    if (!u) return "";
+                    return (window.Main && Main.withSessionUrl && u.indexOf("/") === 0) ? Main.withSessionUrl(PROXY_URL + u) : u;
+                };
+                self.app.catShowInfo = {
+                    title: d.title || prev.title || showTitle,
+                    plot: d.plot || prev.plot || "",
+                    tmdbGenre: d.tmdbGenre || prev.tmdbGenre || "",
+                    rating: d.rating > 0 ? d.rating : (prev.rating || 0),
+                    year: d.year > 0 ? d.year : (prev.year || 0),
+                    episodesCount: d.episodesCount || prev.episodesCount || 0,
+                    trailerId: d.trailerId || prev.trailerId || "",
+                    backdrop: normUrl(d.backdrop) || prev.backdrop || "",
+                    cover: normUrl(d.cover) || prev.cover || ""
+                };
+                self.renderShowBanner();
                 self.refreshFocus();
             } catch (e) {}
         });
@@ -6776,26 +6854,28 @@ var UI = {
         if (this.home && this.home.hero) this.openItemDetails(this.home.hero);
     },
 
-    openShowDetails: function() {
+    openShowDetails: function(startSimilar) {
         var title = (this.app && this.app.catShowTitle) ? this.app.catShowTitle : "";
         if (!title) return;
         var firstEp = (this.app.catEpisodes && this.app.catEpisodes.length) ? this.app.catEpisodes[0] : null;
+        var si = this.app.catShowInfo || {};
         var stub = {
             id: firstEp ? firstEp.id : "",
             title: title,
+            showKey: title,
             isShow: true,
             source: "iptv",
             mediaType: "series",
             group: this.app.catName || "",
-            thumb: (this.app.catShowInfo && this.app.catShowInfo.cover) ? this.app.catShowInfo.cover : (firstEp ? firstEp.thumb : ""),
-            backdrop: (this.app.catShowInfo && this.app.catShowInfo.backdrop) ? this.app.catShowInfo.backdrop : "",
-            plot: (this.app.catShowInfo && this.app.catShowInfo.plot) ? this.app.catShowInfo.plot : "",
-            tmdbGenre: (this.app.catShowInfo && this.app.catShowInfo.tmdbGenre) ? this.app.catShowInfo.tmdbGenre : "",
-            rating: (this.app.catShowInfo && this.app.catShowInfo.rating) ? this.app.catShowInfo.rating : 0,
-            year: (this.app.catShowInfo && this.app.catShowInfo.year) ? this.app.catShowInfo.year : 0,
-            trailerId: (this.app.catShowInfo && this.app.catShowInfo.trailerId) ? this.app.catShowInfo.trailerId : ""
+            thumb: si.cover ? si.cover : (firstEp ? firstEp.thumb : ""),
+            backdrop: si.backdrop ? si.backdrop : "",
+            plot: si.plot ? si.plot : "",
+            tmdbGenre: si.tmdbGenre ? si.tmdbGenre : "",
+            rating: si.rating ? si.rating : 0,
+            year: si.year ? si.year : 0,
+            trailerId: si.trailerId ? si.trailerId : ""
         };
-        this.openItemDetails(stub);
+        this.openItemDetails(stub, { showSimilar: !!startSimilar });
     },
 
     openShowByTitle: function(showTitle, groupName, opts) {
@@ -6817,8 +6897,9 @@ var UI = {
             this.app.catSavedShowIdx = 0;
         } else {
             var shows = this.app.catShows || [];
+            var wantK = this.cleanShowCompareKey(showTitle);
             for (var si = 0; si < shows.length; si++) {
-                if (shows[si] && shows[si].title === showTitle) {
+                if (shows[si] && (shows[si].title === showTitle || this.cleanShowCompareKey(shows[si].showKey || shows[si].title) === wantK)) {
                     this.app.catSavedShowIdx = si;
                     break;
                 }
@@ -6828,7 +6909,16 @@ var UI = {
         this.app.catSubView = "episodes";
         this.app.catShowTitle = showTitle;
         this.app.catToken = (parseInt(this.app.catToken, 10) || 0) + 1;
-        this.app.catShowInfo = { title: showTitle };
+        this.app.catShowInfo = {
+            title: showTitle,
+            cover: (opts && opts.cover) ? opts.cover : "",
+            backdrop: (opts && opts.backdrop) ? opts.backdrop : "",
+            plot: (opts && opts.plot) ? opts.plot : "",
+            rating: (opts && opts.rating) ? opts.rating : 0,
+            year: (opts && opts.year) ? opts.year : 0,
+            tmdbGenre: (opts && opts.tmdbGenre) ? opts.tmdbGenre : "",
+            trailerId: (opts && opts.trailerId) ? opts.trailerId : ""
+        };
         this.app.cardIdx = 0;
         this.focusArea = "catGrid";
         this.renderApp(false);
@@ -6836,7 +6926,7 @@ var UI = {
         this.fetchShowStripMeta(showTitle);
     },
 
-    openItemDetails: function(it) {
+    openItemDetails: function(it, opts) {
         if (!it) return;
         this.stopHomeLive();
         this.stopDetailsTrailer();
@@ -6848,8 +6938,9 @@ var UI = {
         var isSer = !!(it.isShow || it.mediaType === "series" || (window.Main && Main.isSeriesEpisode && Main.isSeriesEpisode(it)));
         var disp = this.cardDisplay(it, false);
         var cleanTitle = (window.Main && Main.cleanDisplayTitle) ? Main.cleanDisplayTitle(it.title || "") : (it.title || "");
-        var showKey = isSer ? ((window.Main && Main.seriesShowKey) ? Main.seriesShowKey(it.title || "") : cleanTitle) : "";
-        showKey = (window.Main && Main.cleanDisplayTitle) ? Main.cleanDisplayTitle(showKey) : showKey;
+        var rawShowKey = isSer ? (it.showKey || ((window.Main && Main.seriesShowKey) ? Main.seriesShowKey(it.title || "") : (it.title || ""))) : "";
+        var showKey = (window.Main && Main.cleanDisplayTitle) ? Main.cleanDisplayTitle(rawShowKey) : rawShowKey;
+        var startSimilar = !!(opts && opts.showSimilar && (isSer || it.isVod || it.mediaType === "movie"));
 
         this.detailsData = {
             id: it.isShow ? "" : (it.id || ""),
@@ -6857,6 +6948,7 @@ var UI = {
             title: disp.title || cleanTitle,
             sub: (disp.sub && disp.sub !== disp.title) ? disp.sub : (it.group || ""),
             showTitle: showKey,
+            rawShowKey: rawShowKey,
             group: it.group || "",
             quality: it.quality || "",
             audio: it.audio || "",
@@ -6878,7 +6970,7 @@ var UI = {
             provider: (window.Main && Main.providerLabel) ? Main.providerLabel(it, it.streamUrl) : (it.provider || ""),
             mirrors: [],
             mirrorIdx: -1,
-            showSimilar: false,
+            showSimilar: startSimilar,
             similarLoaded: false,
             similarLoading: false,
             similarItems: [],
@@ -6888,6 +6980,9 @@ var UI = {
         var modal = document.getElementById("detailsModal");
         if (modal) modal.style.display = "block";
         this.renderDetailsModal();
+        if (startSimilar) {
+            this.loadDetailsSimilar();
+        }
         if (this.detailsData.trailerId) {
             this.startDetailsTrailer(this.detailsData.trailerId);
         }
@@ -7136,7 +7231,12 @@ var UI = {
 
         var actions = [];
         var inPlayerSame = !!(window.Main && Main.view === "player" && Main.currentChannelMeta && this.detailsSourceItem && Main.currentChannelMeta.id === this.detailsSourceItem.id && !this.detailsSourceItem.isShow);
-        var playLabel = (this.detailsSourceItem && this.detailsSourceItem.isShow) ? "Ver Episódios" : "Assistir agora";
+        var inSameEps = !!(this.screen === "app" && this.app && this.app.catSubView === "episodes" &&
+            this.detailsSourceItem && this.detailsSourceItem.isShow && this.app.catEpisodes && this.app.catEpisodes.length &&
+            this.cleanShowCompareKey(this.app.catShowTitle) === this.cleanShowCompareKey(d.rawShowKey || d.showTitle));
+        var playLabel = (this.detailsSourceItem && this.detailsSourceItem.isShow)
+            ? (inSameEps ? "Voltar aos episódios" : "Ver Episódios")
+            : "Assistir agora";
         if (inPlayerSame) {
             playLabel = "Continuar assistindo";
         } else if (this.detailsSourceItem && !this.detailsSourceItem.isShow && window.Main && Main.getResumePosition) {
@@ -7231,11 +7331,24 @@ var UI = {
         if (act.id === "play") {
             this.closeDetails();
             if (src && src.isShow) {
+                var targetShow = (d && (d.rawShowKey || d.showTitle)) ? (d.rawShowKey || d.showTitle) : (src.showKey || src.title);
+                if (this.screen === "app" && this.app && this.app.catSubView === "episodes" && this.app.catEpisodes && this.app.catEpisodes.length &&
+                    this.cleanShowCompareKey(this.app.catShowTitle) === this.cleanShowCompareKey(targetShow)) {
+                    return;
+                }
                 if (this.screen === "app" && this.app && this.app.catIsSeries && this.app.catShows) {
                     var idxS = this.app.catShows.indexOf(src);
                     if (idxS !== -1) { this.openSeriesShow(idxS); return; }
                 }
-                this.openShowByTitle(d.showTitle || src.title, d.group || "");
+                this.openShowByTitle(targetShow, d.group || "", {
+                    cover: d.cover,
+                    backdrop: d.backdrop,
+                    plot: d.showPlot || d.plot,
+                    rating: d.rating,
+                    year: d.year,
+                    tmdbGenre: d.tmdbGenre,
+                    trailerId: d.trailerId
+                });
                 return;
             }
             if (window.Main && Main.view === "player" && Main.currentChannelMeta && src && Main.currentChannelMeta.id === src.id) {
@@ -7278,8 +7391,16 @@ var UI = {
             this.cycleDetailsMirror();
             return;
         }
-        if (act.id === "episodes" && d && d.showTitle) {
-            this.openShowByTitle(d.showTitle, d.group || "");
+        if (act.id === "episodes" && d && (d.rawShowKey || d.showTitle)) {
+            this.openShowByTitle(d.rawShowKey || d.showTitle, d.group || "", {
+                cover: d.cover,
+                backdrop: d.backdrop,
+                plot: d.showPlot || d.plot,
+                rating: d.rating,
+                year: d.year,
+                tmdbGenre: d.tmdbGenre,
+                trailerId: d.trailerId
+            });
             return;
         }
         if (act.id === "trailer" && d && d.trailerId) {

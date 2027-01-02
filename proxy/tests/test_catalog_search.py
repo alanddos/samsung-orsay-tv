@@ -1441,7 +1441,9 @@ function mkEl(id) {
   "detailsModal", "detailsBackdrop", "detailsCover", "detailsTypeBadge",
   "detailsBadges", "detailsTitle", "detailsSub", "detailsMeta",
   "detailsPlot", "detailsCrew", "detailsSimilarWrap", "detailsActions",
-  "detailsVideo", "homeRows", "homeScroll", "homeRowSec-0", "homeRowSec-1",
+  "detailsVideo", "catShowBanner", "catFixedHead", "catFocusDock",
+  "appGridSec", "appGrid", "iptvMetaBar",
+  "homeRows", "homeScroll", "homeRowSec-0", "homeRowSec-1",
   "homeRowRail-1", "homeRowMeta-1", "homeRowLeft-1", "homeRowRight-1",
 ].forEach(id => { els[id] = mkEl(id); });
 
@@ -1571,6 +1573,38 @@ assert.strictEqual(UI.detailsData.similarFocusIdx, 1);
 UI.handleDetailsKey(false, false, false, false, true, false, false);
 assert.strictEqual(UI.detailsData.title, "Overgeared");
 assert.strictEqual(UI.detailsData.showSimilar, false);
+// 4) Show details -> Ver Episodios matches "- "-prefixed episodes via cleanShowCompareKey and renders header synopsis banner
+assert.strictEqual(UI.cleanShowCompareKey("- TSUKIMICHI -Moonlit Fantasy"), "tsukimichi -moonlit fantasy");
+UI.app.tab = 1;
+UI.app.iptvView = "cat";
+UI.app.catSubView = "episodes";
+UI.app.catName = "Séries | AnimesPLUS";
+UI.app.catShowTitle = "- TSUKIMICHI -Moonlit Fantasy";
+UI.app.catShowInfo = { title: "- TSUKIMICHI -Moonlit Fantasy", plot: "Sinopse no topo.", rating: 8.1, year: 2021, tmdbGenre: "Isekai" };
+UI.app.catEpisodes = [{ id: "ep1", title: "- TSUKIMICHI -Moonlit Fantasy S01E01", thumb: "http://t/1.jpg" }];
+UI.renderShowBanner();
+assert.ok(els.catShowBanner.innerHTML.indexOf("Sinopse no topo.") !== -1);
+assert.strictEqual(UI.hasCategoryDock(), false, "Bottom dock hidden when show header banner is active");
+assert.strictEqual(UI.categoryGridViewHeight(), 348);
+
+// loadShowEpisodes keeps episodes when title has no leading dash but channels have "- "
+sandbox.Main.mapIptvArray = (arr) => arr.map(c => ({ id: c.id, title: c.name, group: c.group, source: "iptv" }));
+sandbox.Main.seriesShowKey = (t) => String(t || "").replace(/\s+S\d+E\d+.*$/, "");
+let lastChUrl = "";
+sandbox.Main.xhrGet = (url, cb) => {
+  lastChUrl = url;
+  cb(200, JSON.stringify({
+    channels: [{ id: "e1", name: "- TSUKIMICHI -Moonlit Fantasy S01E01", group: "Séries | AnimesPLUS" }],
+    total: 1
+  }));
+};
+UI.renderCategoryGrid = () => {};
+UI.updateCategoryScroll = () => {};
+UI.app.catToken = 7;
+UI.app.catShowTitle = "TSUKIMICHI -Moonlit Fantasy";
+UI.loadShowEpisodes("TSUKIMICHI -Moonlit Fantasy", 0);
+assert.strictEqual(UI.app.catEpisodes.length, 1, "cleanShowCompareKey retains prefixed episodes");
+assert.ok(lastChUrl.indexOf("/api/iptv/channels") !== -1);
 console.log("UI_SIMILAR_VM_OK");
 """
         env = dict(os.environ, APP_ROOT=str(app_root))
