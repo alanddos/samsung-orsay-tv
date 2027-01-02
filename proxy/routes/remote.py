@@ -1833,14 +1833,21 @@ function applyGridWheelHold(win, UI, doc) {
   if (!kindOk) return;
   var scrollEl = doc.getElementById('appGridScroll');
   if (!scrollEl) return;
-  var contentH;
+  var gridSec = doc.getElementById('appGridSec');
+  var fallbackViewH = (wheelGridHold.kind === 'cat' && UI.categoryGridViewHeight) ? UI.categoryGridViewHeight() : 476;
+  var viewH = (gridSec && gridSec.clientHeight > 0) ? gridSec.clientHeight : fallbackViewH;
+  var fallbackH;
   if (wheelGridHold.kind === 'yt') {
-    contentH = Math.ceil((UI.app.items || []).length / 4) * 118 + 40;
+    fallbackH = Math.ceil((UI.app.items || []).length / 4) * 118 + 40;
+  } else if (UI.categoryGridContentHeight) {
+    fallbackH = UI.categoryGridContentHeight();
   } else {
     var catItems = UI.visibleCatItems ? UI.visibleCatItems() : (UI.app.catItems || []);
-    contentH = 30 + Math.ceil(catItems.length / 4) * 118 + 40;
+    fallbackH = Math.ceil(catItems.length / 4) * 118 + 20;
   }
-  var maxScroll = Math.max(0, contentH - 476);
+  var domH = scrollEl.offsetHeight || scrollEl.scrollHeight || 0;
+  var contentH = Math.max(domH, fallbackH);
+  var maxScroll = Math.max(0, contentH - viewH);
   var y = Math.min(wheelGridHold.y, maxScroll);
   scrollEl.style.top = (-y) + 'px';
   UI.app.gridScrollY = y;
@@ -1849,9 +1856,12 @@ function scrollYoutubeGrid(doc, UI, dy) {
   var scrollEl = doc.getElementById('appGridScroll');
   var items = UI.app.items || [];
   if (!scrollEl || !items.length) return false;
+  var gridSec = doc.getElementById('appGridSec');
+  var viewH = (gridSec && gridSec.clientHeight > 0) ? gridSec.clientHeight : 476;
   var totalRows = Math.ceil(items.length / 4);
-  var contentH = totalRows * 118 + 40;
-  var maxScroll = Math.max(0, contentH - 476);
+  var domH = scrollEl.offsetHeight || scrollEl.scrollHeight || 0;
+  var contentH = Math.max(domH, totalRows * 118 + 40);
+  var maxScroll = Math.max(0, contentH - viewH);
   var cur = Math.min(maxScroll, readScrollTop(scrollEl, UI.app.gridScrollY));
   var next = clampNum(cur + dy, 0, maxScroll);
   UI.app.gridScrollY = next;
@@ -1864,33 +1874,53 @@ function scrollYoutubeGrid(doc, UI, dy) {
     UI.app.cardIdx = Math.min(items.length - 1, newRow * 4 + col);
     if (UI.clearFocus) UI.clearFocus();
   }
-  if (dy > 0 && next + 476 >= contentH - 280) {
+  if (dy > 0 && next + viewH >= contentH - 280) {
     if (UI.maybeLoadMoreYt) UI.maybeLoadMoreYt();
   }
   return true;
 }
-function scrollCategoryGrid(doc, UI, dy) {
+function scrollCategoryGrid(doc, UI, dy, ev) {
   var scrollEl = doc.getElementById('appGridScroll');
   if (!scrollEl) return false;
   var items = UI.visibleCatItems ? UI.visibleCatItems() : (UI.app.catItems || []);
   if (!items.length) return false;
+  var gridSec = doc.getElementById('appGridSec');
+  var fallbackViewH = UI.categoryGridViewHeight ? UI.categoryGridViewHeight() : 350;
+  var viewH = (gridSec && gridSec.clientHeight > 0) ? gridSec.clientHeight : fallbackViewH;
   var totalRows = Math.ceil(items.length / 4);
-  var headerH = 30;
-  var contentH = headerH + totalRows * 118 + 40;
-  var maxScroll = Math.max(0, contentH - 476);
+  var domH = scrollEl.offsetHeight || scrollEl.scrollHeight || 0;
+  var fallbackH = UI.categoryGridContentHeight ? UI.categoryGridContentHeight() : (totalRows * 118 + 20);
+  var contentH = Math.max(domH, fallbackH);
+  var maxScroll = Math.max(0, contentH - viewH);
   var cur = Math.min(maxScroll, readScrollTop(scrollEl, UI.app.gridScrollY));
   var next = clampNum(cur + dy, 0, maxScroll);
   UI.app.gridScrollY = next;
   applyScroll(scrollEl, next);
   rememberGridWheel('cat', next);
-  var oldRow = Math.floor((parseInt(UI.app.cardIdx, 10) || 0) / 4);
-  var newRow = clampNum(Math.floor((next - headerH + 60) / 118), 0, Math.max(0, totalRows - 1));
-  if (newRow !== oldRow) {
-    var col = (parseInt(UI.app.cardIdx, 10) || 0) % 4;
-    UI.app.cardIdx = Math.min(items.length - 1, newRow * 4 + col);
-    if (UI.clearFocus) UI.clearFocus();
+  var hoveredIdx = -1;
+  if (ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number' && doc.elementFromPoint) {
+    try {
+      var hit = doc.elementFromPoint(ev.clientX, ev.clientY);
+      var cardEl = hit && hit.closest ? hit.closest('.mc-card') : null;
+      if (cardEl && cardEl.id && cardEl.id.indexOf('catGridCard-') === 0) {
+        var parsedIdx = parseInt(cardEl.id.substring(12), 10);
+        if (!isNaN(parsedIdx) && parsedIdx >= 0 && parsedIdx < items.length) hoveredIdx = parsedIdx;
+      }
+    } catch (eHit) {}
   }
-  if (dy > 0 && next + 476 >= contentH - 200) {
+  if (hoveredIdx >= 0 && UI.hoverCategoryCard) {
+    UI.hoverCategoryCard(hoveredIdx);
+  } else {
+    var oldRow = Math.floor((parseInt(UI.app.cardIdx, 10) || 0) / 4);
+    var newRow = clampNum(Math.floor((next + Math.floor(viewH / 2)) / 118), 0, Math.max(0, totalRows - 1));
+    if (newRow !== oldRow) {
+      var col = (parseInt(UI.app.cardIdx, 10) || 0) % 4;
+      UI.app.cardIdx = Math.min(items.length - 1, newRow * 4 + col);
+      if (UI.clearFocus) UI.clearFocus();
+      if (UI.updateCatFocusStrip) UI.updateCatFocusStrip();
+    }
+  }
+  if (dy > 0 && next + viewH >= contentH - 200) {
     if (UI.app.catSubView === 'episodes') {
       var eps = UI.app.catEpisodes || [];
       if ((items.length < eps.length || UI.app.catEpsHasMore) && !UI.app.catEpsLoading && !UI.app.catLoading && UI.showMoreEpisodes) {
@@ -1946,8 +1976,12 @@ function scrollIptvRows(doc, UI, dy) {
   if (!scrollEl) return false;
   var rows = UI.app.rows || [];
   if (!rows.length) return false;
-  var contentH = rows.length * 148 + 26;
-  var maxScroll = Math.max(0, contentH - 476);
+  var rowsSec = doc.getElementById('appRowsSec');
+  var fallbackViewH = (UI.app.tab === 1 && UI.app.iptvView !== 'cat') ? 438 : 476;
+  var viewH = (rowsSec && rowsSec.clientHeight > 0) ? rowsSec.clientHeight : fallbackViewH;
+  var domH = scrollEl.offsetHeight || scrollEl.scrollHeight || 0;
+  var contentH = Math.max(domH, rows.length * 148 + 26);
+  var maxScroll = Math.max(0, contentH - viewH);
   var cur = Math.min(maxScroll, readScrollTop(scrollEl, UI.app.rowScrollY));
   var next = clampNum(cur + dy, 0, maxScroll);
   UI.app.rowScrollY = next;
@@ -2002,7 +2036,7 @@ function onFrameWheel(ev) {
       var rowsVisible = rowsSec && rowsSec.style.display !== 'none';
       var railVisible = railSec && railSec.style.display !== 'none';
       if (tab === 0 && gridVisible) handled = scrollYoutubeGrid(doc, UI, dy);
-      else if (tab === 1 && UI.app.iptvView === 'cat' && gridVisible) handled = scrollCategoryGrid(doc, UI, dy);
+      else if (tab === 1 && UI.app.iptvView === 'cat' && gridVisible) handled = scrollCategoryGrid(doc, UI, dy, ev);
       else if (tab === 1 && rowsVisible) handled = scrollIptvRows(doc, UI, dy);
       else if (railVisible) handled = scrollAppRail(UI, dy);
     } else if (UI.screen === 'search') {
@@ -2051,7 +2085,7 @@ function attachFrameHooks() {
         '.mc-cfg-tab,.mc-cfg-btn,.mc-panel-action,.mc-kf-key,.mc-kb-key,' +
         '.mc-recent-pill,.mc-sr-card,.mc-search-clear,.mc-search-mic,.mc-po-ctl,.mc-po-voltar,.mc-po-icon,' +
         '.mc-epg-btn,.mc-app-tile,.mc-tray-card,.mc-tray-sec-btn,' +
-        '.mc-tray-empty-btn,.mc-grid-load,.mc-sec-head > span,video.video-player { cursor: pointer; }' +
+        '.mc-tray-empty-btn,.mc-grid-load,.mc-sec-head > span,.mc-card-info-btn,.mc-dock-btn,video.video-player { cursor: pointer; }' +
         '#searchBar { cursor: text; }' +
         '.mc-card:hover,.mc-sr-card:hover { border-color: rgba(248,250,252,0.85); box-shadow: 0 0 0 1px rgba(248,250,252,0.35); }' +
         '.mc-pill:hover,.mc-tb-btn:hover,.mc-tb-icon:hover,.mc-cfg-tab:hover,.mc-cfg-row:hover { border-color: #FFFFFF; color: #F8FAFC; }' +

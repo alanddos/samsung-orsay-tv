@@ -544,6 +544,75 @@ async function runTests() {
         Main.handleVodPlaybackFailure = origVodFail;
     }
 
+    // 9. Category fixed header, bottom synopsis dock, per-card Sinopse trigger, and exact bottom-row scroll bounds.
+    {
+        domMap["catFixedHead"] = { id: "catFixedHead", innerHTML: "", className: "", style: {} };
+        domMap["catFocusDock"] = { id: "catFocusDock", innerHTML: "", className: "", style: {} };
+        domMap["appGridSec"] = { id: "appGridSec", innerHTML: "", className: "", style: {}, clientHeight: 0 };
+        domMap["appGridScroll"] = { id: "appGridScroll", innerHTML: "", className: "", style: {}, offsetHeight: 0, scrollHeight: 0 };
+
+        const shows = [];
+        for (let si = 0; si < 20; si++) {
+            shows.push({
+                id: "show:Serie " + si,
+                title: "Série " + si,
+                sub: "12 episódios",
+                isShow: true,
+                count: 12,
+                rating: 8.4,
+                year: 2025,
+                tmdbGenre: "Ação",
+                plot: "Sinopse da série número " + si + " para ler direto no card.",
+                source: "iptv",
+                kind: "direct_ts"
+            });
+        }
+        UI.screen = "app";
+        UI.app.tab = 1;
+        UI.app.iptvView = "cat";
+        UI.app.catIsSeries = true;
+        UI.app.catSubView = "";
+        UI.app.catTitle = "Séries • Teste";
+        UI.app.catShows = shows;
+        UI.app.catShowLimit = 80;
+        UI.app.cardIdx = 12; // middle card (row 3)
+        UI.focusArea = "catGrid";
+        UI.renderCategoryGrid();
+
+        const headHtml = mkEl("catFixedHead").innerHTML;
+        const gridHtml = mkEl("appGrid").innerHTML;
+        const dockHtml = mkEl("catFocusDock").innerHTML;
+        assert.ok(headHtml.indexOf("catBackBtn") !== -1 && headHtml.indexOf("catDetailsBtn") !== -1, "Category toolbar must stay in fixed head");
+        assert.ok(gridHtml.indexOf("catBackBtn") === -1 && gridHtml.indexOf("catFocusStrip") === -1, "Header and synopsis strip must not live inside scroll grid");
+        assert.ok(gridHtml.indexOf("mc-card-info-btn") !== -1 && gridHtml.indexOf("oncontextmenu=") !== -1, "Each card must expose direct Sinopse button and right-click");
+        assert.ok(dockHtml.indexOf("mc-dock-plot") !== -1 && dockHtml.indexOf("Série 12") !== -1 && dockHtml.indexOf("Sinopse da série número 12") !== -1, "Bottom dock must show focused middle card synopsis");
+
+        // Clicking Sinopse directly on card 14 must stop propagation and open details for card 14 without crossing cards.
+        let detOpened = null;
+        let stopCalled = 0;
+        let prevCalled = 0;
+        const origDet = UI.openItemDetails;
+        UI.openItemDetails = (item) => { detOpened = item; };
+        UI.openCategoryCardDetails(14, {
+            stopPropagation: () => { stopCalled++; },
+            preventDefault: () => { prevCalled++; }
+        });
+        assert.strictEqual(stopCalled, 1);
+        assert.strictEqual(prevCalled, 1);
+        assert.strictEqual(detOpened && detOpened.title, "Série 14");
+        UI.openItemDetails = origDet;
+
+        // Scrolling to the very last row must expose the full card height (no hidden bottom row).
+        UI.app.cardIdx = 19; // row 4 (last of 5 rows)
+        UI.updateCategoryScroll();
+        const viewH = UI.categoryGridViewHeight();
+        const contentH = UI.categoryGridContentHeight();
+        assert.strictEqual(viewH, 350, "Category grid viewport must fit cleanly between fixed head and bottom dock");
+        assert.strictEqual(UI.app.gridScrollY, Math.max(0, contentH - viewH));
+        const lastRowBottom = 3 + 4 * 118 + 108 - UI.app.gridScrollY;
+        assert.ok(lastRowBottom <= viewH - 18, "Last card row must fit completely above bottom edge (got bottom=" + lastRowBottom + " vs viewH=" + viewH + ")");
+    }
+
     console.log("ALL_MSE_NODE_TESTS_OK");
 }
 

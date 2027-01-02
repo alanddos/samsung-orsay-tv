@@ -115,6 +115,10 @@ class CatalogSearchTests(unittest.TestCase):
                 self.assertIn("Math.min(vw / FRAME_W, vh / FRAME_H)", html)
                 self.assertNotIn("scale(' + sx + ',' + sy + ')", html)
                 self.assertIn("UI.scrollSearchBy", html)
+                self.assertIn("UI.categoryGridContentHeight", html)
+                self.assertIn("gridSec.clientHeight", html)
+                self.assertIn(".mc-card-info-btn", html)
+                self.assertIn("doc.elementFromPoint", html)
             finally:
                 if prev is None:
                     os.environ.pop("CACHE_DIR", None)
