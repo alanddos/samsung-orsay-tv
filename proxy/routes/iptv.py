@@ -1318,6 +1318,7 @@ def iptv_similar():
         limit = 12
 
     seed_titles: List[str] = []
+    seed_ids: List[str] = []
     exclude_titles: List[str] = []
     if mode == "home":
         device_id = device_from_request(request)
@@ -1325,17 +1326,35 @@ def iptv_similar():
         completed_map = get_completed(device_id)
         ranked_watched = sorted(
             watch_map.items(),
-            key=lambda kv: (-int(kv[1].get("watch_sec") or 0), -int(kv[1].get("last_at") or 0)),
+            key=lambda kv: (-int(kv[1].get("watch_sec") or 0), -int(kv[1].get("last_watched") or kv[1].get("last_at") or 0)),
         )
+        # Resolve watched IDs in bulk so live TV / radio watching never crowds out movie or series seeds.
+        watched_cids = [str(cid) for cid, _e in ranked_watched[:60] if cid]
+        ch_meta_map: Dict[str, Dict[str, Any]] = {}
+        if watched_cids:
+            for ch in catalog_db.get_channels_by_cids(watched_cids, include_fallbacks=False):
+                if ch.get("id"):
+                    ch_meta_map[str(ch["id"])] = ch
         seen_seed_norm: set = set()
         for cid, entry in ranked_watched:
-            nm = str(entry.get("name") or "").strip()
+            ch_row = ch_meta_map.get(str(cid))
+            if ch_row:
+                mt = str(ch_row.get("mediaType") or ch_row.get("kind") or "").lower()
+                if mt in ("live", "radio"):
+                    continue
+            else:
+                grp_l = catalog_db.norm_text(str(entry.get("group") or ""))
+                if not any(k in grp_l for k in ("filme", "vod", "cinema", "lancamento", "serie", "novela", "anime", "dorama", "crunch", "netflix", "coletanea", "4k", "uhd")):
+                    continue
+            nm = str((ch_row.get("name") if ch_row else "") or entry.get("name") or "").strip()
             sk = catalog_db.series_show_key(nm) or nm
             nk = catalog_db._strip_mirror_prefix(catalog_db.norm_text(sk))
             if nk and nk not in seen_seed_norm:
                 exclude_titles.append(sk)
                 if len(seed_titles) < 6:
                     seed_titles.append(sk)
+                    if cid:
+                        seed_ids.append(str(cid))
                     seen_seed_norm.add(nk)
         for _ck, cent in (completed_map or {}).items():
             cnm = str((cent or {}).get("t") or (cent or {}).get("name") or "").strip()
@@ -1355,6 +1374,7 @@ def iptv_similar():
         kind=kind,
         category=category,
         seed_titles=seed_titles,
+        seed_ids=seed_ids,
         exclude_titles=exclude_titles,
         limit=limit,
     )

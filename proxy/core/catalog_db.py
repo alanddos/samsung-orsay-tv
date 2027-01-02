@@ -4984,6 +4984,7 @@ def find_similar_items(
     kind: str = "",
     category: str = "",
     seed_titles: Sequence[str] = (),
+    seed_ids: Sequence[str] = (),
     exclude_titles: Sequence[str] = (),
     limit: int = 12,
     path: Optional[Path] = None,
@@ -4996,10 +4997,11 @@ def find_similar_items(
     raw_seeds = [str(s).strip() for s in seed_titles if str(s or "").strip()]
     if show_title and show_title.strip():
         raw_seeds.insert(0, show_title.strip())
+    clean_seed_ids = [str(sid).strip() for sid in seed_ids if str(sid or "").strip()]
+    if item_id and item_id.strip() and item_id.strip() not in clean_seed_ids:
+        clean_seed_ids.insert(0, item_id.strip())
 
-    excluded_ids: set = set()
-    if item_id and item_id.strip():
-        excluded_ids.add(item_id.strip())
+    excluded_ids: set = set(clean_seed_ids)
 
     excluded_cleans: set = set()
     for ex in list(raw_seeds) + [str(e).strip() for e in exclude_titles if str(e or "").strip()]:
@@ -5010,8 +5012,8 @@ def find_similar_items(
 
     seed_rm_rows: List[Dict[str, Any]] = []
     lookup_keys: List[str] = []
-    if item_id:
-        lookup_keys.extend([f"ep:{item_id}", f"vod:{item_id}"])
+    for sid in clean_seed_ids[:8]:
+        lookup_keys.extend([f"ep:{sid}", f"vod:{sid}"])
     for st in raw_seeds:
         sk = rich_meta_show_key(st)
         if sk:
@@ -5026,30 +5028,41 @@ def find_similar_items(
 
     seed_channel_genres: List[str] = []
     seed_channel_cats: List[str] = []
+    seed_ch_media_types: set = set()
     if category and category.strip():
         seed_channel_cats.append(category.strip())
     with _connect(path) as conn:
         seed_ch_rows: List[sqlite3.Row] = []
-        if item_id and item_id.strip():
-            sr = conn.execute(
-                "SELECT id, name, group_name, genre, media_type FROM channels WHERE id=? LIMIT 1",
-                (item_id.strip(),),
-            ).fetchone()
-            if sr:
-                seed_ch_rows.append(sr)
-        for st in raw_seeds[:4]:
+        if clean_seed_ids:
+            q_ids = clean_seed_ids[:8]
+            ph = ",".join("?" for _ in q_ids)
+            seed_ch_rows.extend(
+                conn.execute(
+                    f"SELECT id, name, group_name, genre, media_type FROM channels WHERE id IN ({ph})",
+                    q_ids,
+                ).fetchall()
+            )
+        for st in raw_seeds[:6]:
             sn = norm_text(st)
             if not sn:
                 continue
-            hi_s = _prefix_upper_bound(sn)
-            if not hi_s:
-                continue
-            sr2 = conn.execute(
-                "SELECT id, name, group_name, genre, media_type FROM channels WHERE active=1 AND name_norm >= ? AND name_norm < ? LIMIT 2",
-                (sn, hi_s),
-            ).fetchall()
-            seed_ch_rows.extend(sr2)
+            for pref in (sn, f"- {sn}"):
+                hi_s = _prefix_upper_bound(pref)
+                if not hi_s:
+                    continue
+                sr2 = conn.execute(
+                    "SELECT id, name, group_name, genre, media_type FROM channels WHERE active=1 AND name_norm >= ? AND name_norm < ? AND media_type IN ('series','movie') LIMIT 2",
+                    (pref, hi_s),
+                ).fetchall()
+                seed_ch_rows.extend(sr2)
+                if sr2:
+                    break
         for sr in seed_ch_rows:
+            mt = str(sr["media_type"] or "").lower()
+            if mt in ("live", "radio") and not kind:
+                continue
+            if mt in ("series", "movie"):
+                seed_ch_media_types.add(mt)
             sid = str(sr["id"] or "").strip()
             if sid:
                 excluded_ids.add(sid)
@@ -5092,6 +5105,9 @@ def find_similar_items(
                 seed_genre_weights[ntok] = (tok, w)
         seed_themes.update(_similar_theme_keys(srm_title, srm.get("plot") or ""))
 
+    if kind not in ("series", "movie"):
+        seed_kinds |= seed_ch_media_types
+
     for sg in seed_channel_genres:
         clean_sg = re.sub(r"plus$", "", sg.strip(), flags=re.I).strip()
         if clean_sg and norm_text(clean_sg) not in ("lancamentos", "legendados", "nacionais", "4k", "uhd", "uhd 4k", "cinema", "pedidos"):
@@ -5122,6 +5138,13 @@ def find_similar_items(
     scored_candidates: List[Tuple[float, Dict[str, Any], List[str]]] = []
     seen_cand_clean: set = set()
     results: List[Dict[str, Any]] = []
+    extra_shows: List[Dict[str, Any]] = []
+    reserve_movies = (
+        want_limit - max(2, want_limit // 3)
+        if ("movie" in seed_kinds and "series" in seed_kinds and want_limit >= 6)
+        else want_limit
+    )
+    show_added = 0
 
     with _connect(path) as conn:
         if seed_genre_weights or seed_themes:
@@ -5249,7 +5272,11 @@ def find_similar_items(
                     ch["trailerId"] = str(rm.get("trailerId") or "")
                     ch["backdrop"] = str(rm.get("backdrop") or "")
                     ch["sharedTags"] = tags
-                    results.append(ch)
+                    if show_added < reserve_movies:
+                        results.append(ch)
+                        show_added += 1
+                    else:
+                        extra_shows.append(ch)
                 else:
                     vid_id = str(cinfo["key"])[4:]
                     if vid_id in excluded_ids:
@@ -5277,7 +5304,11 @@ def find_similar_items(
                     ch["trailerId"] = str(rm.get("trailerId") or "")
                     ch["backdrop"] = str(rm.get("backdrop") or "")
                     ch["sharedTags"] = tags
-                    results.append(ch)
+                    if show_added < reserve_movies:
+                        results.append(ch)
+                        show_added += 1
+                    else:
+                        extra_shows.append(ch)
 
         if len(results) < want_limit and ("movie" in seed_kinds or kind == "movie"):
             fb_rows: List[sqlite3.Row] = []
@@ -5407,6 +5438,12 @@ def find_similar_items(
                     ch["backdrop"] = str(rm_f.get("backdrop") or "")
                 ch["sharedTags"] = ftags
                 results.append(ch)
+
+        if len(results) < want_limit and extra_shows:
+            for ech in extra_shows:
+                if len(results) >= want_limit:
+                    break
+                results.append(ech)
 
     return results
 

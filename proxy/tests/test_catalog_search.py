@@ -1265,6 +1265,10 @@ assert.ok(fetchedUrls.length === 2 && fetchedUrls[1].indexOf("min_rating=8") !==
         lines.append("http://good.example/movie/u/p/7002.mp4")
         lines.append('#EXTINF:-1 group-title="FILMES / ADULTOS",Proibido XXX (2024)')
         lines.append("http://good.example/movie/u/p/7003.mp4")
+        lines.append('#EXTINF:-1 group-title="Canais | Esportes",ESPN HD')
+        lines.append("http://good.example/live/u/p/8001.ts")
+        lines.append('#EXTINF:-1 group-title="Canais | Abertos",Globo HD')
+        lines.append("http://good.example/live/u/p/8002.ts")
 
         catalog_db.import_text("\n".join(lines), label="SimTest", source_key="test:sim", path=sim_db)
         catalog_db.mark_host_health("deadhost.example", port=80, status="bad", fail_count=3, path=sim_db)
@@ -1386,6 +1390,59 @@ assert.ok(fetchedUrls.length === 2 && fetchedUrls[1].indexOf("min_rating=8") !==
                 self.assertTrue(p2.get("ok"))
                 home_titles = [it.get("showKey") or it.get("title") for it in (p2.get("items") or [])]
                 self.assertIn("- TSUKIMICHI -Moonlit Fantasy", home_titles)
+
+            live_rows = catalog_db.list_channels(query="ESPN", limit=5, path=sim_db)["channels"]
+            live_id = live_rows[0]["id"]
+            # Live-only watch history produces empty Home recommendations (so the shelf hides automatically)
+            with app.test_client() as client, \
+                 mock.patch("routes.iptv._catalog_enabled", return_value=True), \
+                 mock.patch("core.access.has_active_admin", return_value=False), \
+                 mock.patch("routes.iptv.get_watch_map", return_value={live_id: {"name": "ESPN HD", "group": "Canais | Esportes", "watch_sec": 7200, "last_watched": 2000}}), \
+                 mock.patch("routes.iptv.get_completed", return_value={}):
+                r_live = client.get("/api/iptv/similar?mode=home&limit=8", base_url="http://192.168.100.73:7833")
+                self.assertEqual(r_live.status_code, 200)
+                p_live = r_live.get_json() or {}
+                self.assertEqual(p_live.get("items"), [])
+                self.assertEqual(p_live.get("seeds"), [])
+
+            # Heavy live TV hours + movie without rich_meta still recommends similar movies on Home
+            with app.test_client() as client, \
+                 mock.patch("routes.iptv._catalog_enabled", return_value=True), \
+                 mock.patch("core.access.has_active_admin", return_value=False), \
+                 mock.patch(
+                     "routes.iptv.get_watch_map",
+                     return_value={
+                         live_id: {"name": "ESPN HD", "group": "Canais | Esportes", "watch_sec": 14400, "last_watched": 3000},
+                         forja_id: {"name": "- A Forja (2024)", "group": "Filmes | FamiliaPLUS", "watch_sec": 5400, "last_watched": 2000},
+                     },
+                 ), \
+                 mock.patch("routes.iptv.get_completed", return_value={}):
+                r_mov = client.get("/api/iptv/similar?mode=home&limit=8", base_url="http://192.168.100.73:7833")
+                self.assertEqual(r_mov.status_code, 200)
+                p_mov = r_mov.get_json() or {}
+                mov_home_titles = [it.get("title") or it.get("name") for it in (p_mov.get("items") or [])]
+                self.assertIn("- Cartas para Deus (2026)", mov_home_titles)
+                self.assertNotIn("ESPN HD", mov_home_titles)
+                self.assertNotIn("- A Forja (2024)", mov_home_titles)
+
+            # Mixed series + movie history blends both series and movies on Home
+            with app.test_client() as client, \
+                 mock.patch("routes.iptv._catalog_enabled", return_value=True), \
+                 mock.patch("core.access.has_active_admin", return_value=False), \
+                 mock.patch(
+                     "routes.iptv.get_watch_map",
+                     return_value={
+                         "ep:1": {"name": "- How Not to Summon a Demon Lord S01E01", "group": "Séries | AnimesPLUS", "watch_sec": 3600, "last_watched": 3000},
+                         forja_id: {"name": "- A Forja (2024)", "group": "Filmes | FamiliaPLUS", "watch_sec": 3500, "last_watched": 2500},
+                     },
+                 ), \
+                 mock.patch("routes.iptv.get_completed", return_value={}):
+                r_mix = client.get("/api/iptv/similar?mode=home&limit=8", base_url="http://192.168.100.73:7833")
+                self.assertEqual(r_mix.status_code, 200)
+                p_mix = r_mix.get_json() or {}
+                mix_titles = [it.get("showKey") or it.get("title") for it in (p_mix.get("items") or [])]
+                self.assertIn("- TSUKIMICHI -Moonlit Fantasy", mix_titles)
+                self.assertIn("- Cartas para Deus (2026)", mix_titles)
         finally:
             if prev_db is None:
                 os.environ.pop("CATALOG_DB", None)
